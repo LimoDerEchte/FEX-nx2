@@ -2,24 +2,30 @@
 // Pure futex logic: keys, FUTEX_WAKE_OP math, PI word transitions and the
 // robust-list walk. No guest memory is touched here; callers pass readers.
 #pragma once
-#include <compare>
 #include <cstdint>
+#include <memory>
 #include <vector>
 
 namespace Switch2Guest {
 
 struct FutexKey {
-  uint64_t Address {};
+  uint64_t AddressOrOffset {};
   uint32_t Pid {};
-  auto operator<=>(const FutexKey&) const = default;
+  // Retain the ownership identity without pinning arena pages or blocking remaps.
+  std::weak_ptr<void> Backing;
+
+  bool operator==(const FutexKey& Other) const {
+    return AddressOrOffset == Other.AddressOrOffset && Pid == Other.Pid &&
+           !Backing.owner_before(Other.Backing) && !Other.Backing.owner_before(Backing);
+  }
 };
 
-// Pid is 0 when the address lies in a shared mapping (every process sees the
-// same host address, so the key is global); otherwise it is the owning
-// process. Private and shared ops on private memory give the same key, like
-// Linux (mm, address) keys.
-inline FutexKey MakeFutexKey(uint64_t Address, uint32_t Pid, bool AddressIsShared) {
-  return {Address, AddressIsShared ? 0u : Pid};
+inline FutexKey MakeFutexKey(uint64_t Address, uint32_t Pid) {
+  return {Address, Pid, {}};
+}
+
+inline FutexKey MakeSharedFutexKey(const std::weak_ptr<void>& Backing, uint64_t Offset) {
+  return {Offset, 0, Backing};
 }
 
 struct WakeOp {

@@ -43,7 +43,8 @@ struct DirectoryEntry {
 };
 class PackedFileExtents;
 const char* ReadElf(const char* Path, ElfImage& Image, uint64_t Limit = UINT64_MAX,
-                    const PackedFileExtents* Extents = nullptr);
+                    const PackedFileExtents* Extents = nullptr, GuestArena* Arena = nullptr,
+                    const ElfImage* Program = nullptr);
 // Reads the first Buffer.size() bytes (fewer for a shorter file); returns the
 // count, or a negative errno.
 int64_t ReadFileHead(const char* Path, std::span<char> Buffer, uint64_t Size, const PackedFileExtents* Extents);

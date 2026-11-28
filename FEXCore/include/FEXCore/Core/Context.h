@@ -23,6 +23,7 @@ class ThunkHandler;
 namespace FEXCore::Core {
 struct CPUState;
 struct InternalThreadState;
+class GuestMemory;
 } // namespace FEXCore::Core
 
 namespace FEXCore::HLE {
@@ -57,6 +58,8 @@ public:
    * @return a new context object
    */
   FEX_DEFAULT_VISIBILITY static fextl::unique_ptr<FEXCore::Context::Context> CreateNewContext(const FEXCore::HostFeatures& Features);
+  FEX_DEFAULT_VISIBILITY static fextl::unique_ptr<FEXCore::Context::Context>
+  CreateNewContext(const FEXCore::HostFeatures& Features, std::shared_ptr<Core::GuestMemory> Memory);
 
   /**
    * @brief Allows setting up in memory code and other things prior to launchign code execution

@@ -7,13 +7,16 @@
 #include <algorithm>
 #include <cstring>
 #include <elf.h>
+#include <map>
 #include <optional>
+#include <string>
 #include <utility>
 #include <vector>
 
 namespace Switch2Guest {
-// Guest addresses are directly usable host pointers. This table tracks Linux
-// page permissions and limits fixed overlays to allocations owned by the guest.
+// This table tracks Linux page permissions and limits fixed overlays to owned
+// allocations. Arena mappings use identity addresses. Prepared ELF regions
+// can carry separate guest and host bases.
 //
 // Owned memory comes from the GuestArena: Allocate reserves address space and
 // commits pages only while they are accessible. A CPU fault ends the app, so
@@ -48,12 +51,25 @@ public:
     Regions.emplace_back(Base, RoundUp(Start - Base + Size), Flags);
   }
 
+  // Image backing stays pinned while the guest region or a pipe reference exists.
+  bool RegisterImageBacking(uint64_t Guest, size_t Size, uint8_t Flags, std::shared_ptr<void> Host) {
+    if (!Host || !Guest || !Size || Guest % PageSize || Size % PageSize ||
+        Size > UINT64_MAX - Guest || reinterpret_cast<uintptr_t>(Host.get()) % PageSize) return false;
+    for (const auto& Region : Regions) {
+      if (Guest < Region.Base + Region.Size && Region.Base < Guest + Size) return false;
+    }
+    auto& Region = Regions.emplace_back(Guest, Size, Flags);
+    Region.HostBase = reinterpret_cast<uint64_t>(Host.get());
+    Region.ImageBacking = std::move(Host);
+    return true;
+  }
+
   // Reserves address space and commits it unless the mapping is inaccessible.
   uint64_t Allocate(size_t Size, uint8_t Flags, bool Shared = false, size_t Alignment = PageSize) {
     if (!Size || !Arena || Size > Arena->VirtualSize()) return 0;
     const size_t Rounded = RoundUp(Size);
     if (Flags && Rounded > MaxMapping()) return 0;
-    const auto Address = Arena->Reserve(Rounded, Alignment);
+    const auto Address = ReserveIdentity(Rounded, Alignment);
     if (!Address) return 0;
     if (Flags && !Arena->Commit(Address, Rounded)) {
       Arena->Release(Address, Rounded);
@@ -66,21 +82,29 @@ public:
   // Reserves address space whose pages all start unmapped (the brk area above
   // the break). The region stays reserved while every page is unmapped, so
   // pages can be mapped inside it later; the reservation goes with the table.
-  uint64_t ReserveUnmapped(size_t Size) {
+  uint64_t ReserveUnmapped(size_t Size, uint64_t Guest = 0) {
     if (!Size || !Arena || Size > Arena->VirtualSize()) return 0;
     const size_t Rounded = RoundUp(Size);
-    const auto Address = Arena->Reserve(Rounded, PageSize);
+    if (Guest) {
+      if (Guest % PageSize || Rounded > UINT64_MAX - Guest) return 0;
+      for (const auto& Region : Regions) {
+        if (Guest < Region.Base + Region.Size && Region.Base < Guest + Rounded) return 0;
+      }
+    }
+    const auto Address = Guest ? Arena->Reserve(Rounded) : ReserveIdentity(Rounded, PageSize);
     if (!Address) return 0;
     AddOwned(Address, Rounded, 0, false);
+    if (Guest) Regions.back().Base = Guest;
     std::fill(Regions.back().Pages.begin(), Regions.back().Pages.end(), static_cast<uint16_t>(Unmapped));
     Regions.back().KeepEmpty = true;
-    return Address;
+    return Guest ? Guest : Address;
   }
 
   // Maps a specific free range of the arena (MAP_FIXED outside owned memory).
   // Returns false when the range is not free arena address space.
   bool AllocateAt(uint64_t Address, size_t Size, uint8_t Flags, bool Shared = false) {
     if (!Size || !Arena || Address % PageSize || Size % PageSize) return false;
+    if (OverlappingRegionEnd(Address, Size)) return false;
     if (Flags && Size > MaxMapping()) return false;
     if (!Arena->ReserveAt(Address, Size)) return false;
     if (Flags && !Arena->Commit(Address, Size)) {
@@ -89,6 +113,42 @@ public:
     }
     AddOwned(Address, Size, Flags, Shared);
     return true;
+  }
+
+  // MAP_32BIT uses a guest interval while the arena supplies unrelated host addresses.
+  bool AllocateGuestAt(uint64_t Base, size_t Size, uint8_t Flags, bool Shared) {
+    if (!Base || !ReserveUnmapped(Size, Base)) return false;
+    Regions.back().KeepEmpty = false;
+    if (!Set(Base, Size, Flags, true)) {
+      Set(Base, Size, Unmapped, true);
+      return false;
+    }
+    if (Shared) ReplaceSharing(Base, Size, true);
+    return true;
+  }
+
+  uint64_t FindFree32(size_t Size) const {
+    constexpr uint64_t End = 0x80000000;
+    uint64_t Base = 0x40000000;
+    while (Size && Base < End && Size <= End - Base) {
+      auto Next = Base;
+      for (const auto& Region : Regions) {
+        if (Base < Region.Base + Region.Size && Region.Base < Base + Size) {
+          Next = std::max(Next, Region.Base + Region.Size);
+        }
+      }
+      if (Next != Base) {
+        Base = Next;
+        continue;
+      }
+      return Base;
+    }
+    return 0;
+  }
+
+  uint64_t Allocate32(size_t Size, uint8_t Flags, bool Shared) {
+    const auto Base = FindFree32(Size);
+    return AllocateGuestAt(Base, Size, Flags, Shared) ? Base : 0;
   }
 
   // True when any page of the range is mapped.
@@ -168,12 +228,15 @@ public:
     return std::any_of(Regions.begin(), Regions.end(), [&](const auto& Region) { return Region.Storage == Storage; });
   }
 
-  bool RegisterSharedFile(uint64_t Start, size_t Size, uint8_t Flags, std::shared_ptr<void> Storage, bool MayWrite = true) {
+  bool RegisterSharedFile(uint64_t Start, size_t Size, uint8_t Flags, std::shared_ptr<void> Storage, bool MayWrite = true,
+                          const std::shared_ptr<void>& Identity = {}, uint64_t Host = 0) {
     if (!Storage || !Size || Start % PageSize || Size % PageSize || Size > UINT64_MAX - Start) return false;
     for (const auto& Region : Regions) {
       if (Start < Region.Base + Region.Size && Region.Base < Start + Size) return false;
     }
     Regions.emplace_back(Start, Size, Flags | SharedPage);
+    if (Host) Regions.back().HostBase = Host;
+    Regions.back().FileIdentity = Identity ? Identity : Storage;
     Regions.back().Storage = std::move(Storage);
     Regions.back().FileBacked = true;
     Regions.back().MayWrite = MayWrite;
@@ -206,6 +269,42 @@ public:
     return AnyHave(Base, RoundUp(Start + Size - Base), SharedPage);
   }
 
+  struct SharedLocation {
+    std::weak_ptr<void> Storage;
+    uint64_t Offset;
+  };
+
+  std::optional<SharedLocation> SharedAt(uint64_t Address) const {
+    const auto Top = TopIndex(Address);
+    if (Top == NoRegion) return std::nullopt;
+    const auto& Region = Regions[Top];
+    const auto Page = (Address - Region.Base) / PageSize;
+    const auto Flags = Region.Pages[Page];
+    if ((Flags & Unmapped) || !(Flags & SharedPage)) return std::nullopt;
+    if (Region.FileBacked) {
+      return SharedLocation {Region.FileIdentity, Region.Host(Address) - reinterpret_cast<uint64_t>(Region.Storage.get())};
+    }
+    const auto It = Region.SharedReplacements.find(Page);
+    if (It != Region.SharedReplacements.end()) return SharedLocation {It->second, Address % PageSize};
+    return SharedLocation {Region.Storage, Region.Host(Address) - reinterpret_cast<uint64_t>(Region.Storage.get())};
+  }
+
+  // A fixed overlay can reuse the same arena reservation with fresh contents.
+  void ReplaceSharing(uint64_t Start, size_t Size, bool Shared) {
+    ChangeAttribute(Start, Size, SharedPage, Shared);
+    for (auto& Region : Regions) {
+      const auto [First, End] = Overlap(Region, Start, Size);
+      if (First == End) continue;
+      if (!Shared) {
+        auto& Replacements = Region.SharedReplacements;
+        Replacements.erase(Replacements.lower_bound(First), Replacements.lower_bound(End));
+        continue;
+      }
+      const auto Identity = std::make_shared<char>();
+      for (auto Page = First; Page < End; ++Page) Region.SharedReplacements[Page] = Identity;
+    }
+  }
+
   bool CanReplace(uint64_t Start, size_t Size, bool Shared) const {
     for (const auto& Region : Regions) {
       const auto [First, End] = Overlap(Region, Start, Size);
@@ -231,7 +330,7 @@ public:
       const auto Flags = It->Pages[(Address - It->Base) / PageSize];
       if ((Flags & Unmapped) || !Resident_(*It, Flags)) return {};
       Shared = Flags & SharedPage;
-      return {It->Storage, reinterpret_cast<const uint8_t*>(Address)};
+      return {It->ImageBacking ? It->ImageBacking : It->Storage, reinterpret_cast<const uint8_t*>(It->Host(Address))};
     }
     return {};
   }
@@ -322,6 +421,7 @@ public:
         if (First >= End) continue;
         ReleasePages(Region, First, End);
         for (auto Page = First; Page < End; ++Page) Region.Pages[Page] = Unmapped;
+        Region.SharedReplacements.erase(Region.SharedReplacements.lower_bound(First), Region.SharedReplacements.lower_bound(End));
       }
       std::erase_if(Regions, [&](const auto& Region) {
         return Region.Storage && !Region.KeepEmpty && std::all_of(Region.Pages.begin(), Region.Pages.end(), [](uint16_t Page) { return Page & Unmapped; });
@@ -362,7 +462,9 @@ public:
   // Zeroes committed pages of owned memory without changing the table.
   void Zero(uint64_t Start, size_t Size) {
     for (auto Address = Start & ~(PageSize - 1); Address < Start + Size; Address += PageSize) {
-      if (PageCommitted(Address) && Owns(Address, PageSize)) std::memset(reinterpret_cast<void*>(Address), 0, PageSize);
+      if (Owns(Address, PageSize)) {
+        if (auto* Host = Borrow(Address, PageSize, 0)) std::memset(Host, 0, PageSize);
+      }
     }
   }
 
@@ -454,6 +556,7 @@ public:
           for (auto Page = FirstPage; Page < FirstPage + Extra / PageSize; ++Page) {
             Region.Pages[Page] = Inherited(Head) | (Head & ProtMask) | (Head & ProtMask ? Resident : 0);
           }
+          if (Head & SharedPage) ReplaceSharing(OldEnd, Extra, true);
           NewAddress = OldStart;
           return RemapStatus::Ok;
         }
@@ -494,7 +597,8 @@ public:
         // contents and the per-page attributes go.
         if (!CanReplace(Target, NewSize, false)) return RemapStatus::NoMemory;
         Discard(Target, NewSize);
-        ChangeAttribute(Target, NewSize, DontFork | WipeOnFork | Locked | SharedPage, false);
+        ChangeAttribute(Target, NewSize, DontFork | WipeOnFork | Locked, false);
+        ReplaceSharing(Target, NewSize, false);
       }
     }
     if (!FixedStart) {
@@ -511,7 +615,7 @@ public:
     const auto Copy = std::min(OldSize, NewSize);
     for (size_t Offset = 0; Offset < Copy; Offset += PageSize) {
       if (PageCommitted(OldStart + Offset) && PageCommitted(Target + Offset)) {
-        std::memcpy(reinterpret_cast<void*>(Target + Offset), reinterpret_cast<const void*>(OldStart + Offset), PageSize);
+        std::memcpy(Borrow(Target + Offset, PageSize, 0), Borrow(OldStart + Offset, PageSize, 0), PageSize);
       }
     }
     if (DontUnmap) {
@@ -553,6 +657,37 @@ public:
     return Done;
   }
 
+  // The runtime lock must keep the checked region stable for the borrow.
+  uint8_t* Borrow(uint64_t Address, size_t Size, uint8_t Need) const {
+    if (!Size || Size > UINT64_MAX - Address) return nullptr;
+    const auto* First = Access(Address, 1, Need, true);
+    if (!First) return nullptr;
+    const auto Host = reinterpret_cast<uintptr_t>(First);
+    if (Size > UINTPTR_MAX - Host) return nullptr;
+    for (size_t Done = std::min(Size, PageSize - Address % PageSize); Done < Size; Done += PageSize) {
+      if (reinterpret_cast<uintptr_t>(Access(Address + Done, 1, Need, true)) != Host + Done) return nullptr;
+    }
+    return const_cast<uint8_t*>(First);
+  }
+
+  enum class StringStatus { Complete, Fault, TooLong };
+
+  StringStatus ReadString(uint64_t Address, size_t Limit, std::string& Out) const {
+    Out.clear();
+    size_t Done = 0;
+    while (Done < Limit && Done <= UINT64_MAX - Address) {
+      const auto Here = Address + Done;
+      const auto Count = std::min(Limit - Done, PageSize - Here % PageSize);
+      const auto* Host = Access(Here, Count, PF_R, true);
+      if (!Host) return StringStatus::Fault;
+      const auto* End = static_cast<const uint8_t*>(std::memchr(Host, 0, Count));
+      Out.append(reinterpret_cast<const char*>(Host), End ? End - Host : Count);
+      if (End) return StringStatus::Complete;
+      Done += Count;
+    }
+    return Done == Limit ? StringStatus::TooLong : StringStatus::Fault;
+  }
+
   // The address space a fork child starts with: DONTFORK pages are absent,
   // WIPEONFORK pages read zero, and nothing is locked. Take it after
   // SavePrivatePages so the child's saved copy exists.
@@ -588,6 +723,75 @@ public:
     return Child;
   }
 
+  // The parent must be quiescent. Each private run gets a new reservation.
+  // Shared runs retain the parent allocation at the same backing offset.
+  std::optional<GuestAddressSpace> ForkIndependent() const {
+    if (!Arena) return std::nullopt;
+    GuestAddressSpace Child {*Arena};
+    for (const auto& Source : Regions) {
+      const auto IsSharedPage = [&](size_t Page) {
+        return (Source.Pages[Page] & (SharedPage | Unmapped | DontFork)) == SharedPage;
+      };
+      for (size_t First = 0; First < Source.Pages.size();) {
+        const bool Shared = IsSharedPage(First);
+        size_t Last = First + 1;
+        while (Last < Source.Pages.size() && IsSharedPage(Last) == Shared) ++Last;
+        const auto Guest = Source.Base + First * PageSize;
+        const auto Size = (Last - First) * PageSize;
+        if (Shared) {
+          auto& Dest = Child.Regions.emplace_back(Guest, Size, 0);
+          Dest.HostBase = Source.Host(Guest);
+          Dest.Storage = Source.Storage;
+          Dest.ImageBacking = Source.ImageBacking;
+          Dest.FileIdentity = Source.FileIdentity;
+          Dest.FileBacked = Source.FileBacked;
+          Dest.MayWrite = Source.MayWrite;
+          Dest.Arena = Source.Arena;
+          for (size_t Page = First; Page < Last; ++Page) {
+            Dest.Pages[Page - First] = Source.Pages[Page] & ~Locked;
+            if (const auto It = Source.SharedReplacements.find(Page); It != Source.SharedReplacements.end()) {
+              Dest.SharedReplacements.emplace(Page - First, It->second);
+            }
+          }
+        } else {
+          const auto InheritedPage = [](uint16_t Flags) { return !(Flags & (Unmapped | DontFork)); };
+          if (Source.KeepEmpty || std::any_of(Source.Pages.begin() + First, Source.Pages.begin() + Last, InheritedPage)) {
+            const auto Host = Arena->Reserve(Size);
+            if (!Host) return std::nullopt;
+            Child.AddOwned(Host, Size, 0, false);
+            auto& Dest = Child.Regions.back();
+            Dest.Base = Guest;
+            Dest.KeepEmpty = Source.KeepEmpty;
+            for (size_t Page = First; Page < Last;) {
+              const auto Flags = Source.Pages[Page];
+              if (!InheritedPage(Flags)) {
+                Dest.Pages[Page++ - First] = Unmapped;
+                continue;
+              }
+              if (!Resident_(Source, Flags)) {
+                Dest.Pages[Page++ - First] = Flags & ~Locked;
+                continue;
+              }
+              const auto Run = Page++;
+              while (Page < Last && Source.Pages[Page] == Flags) ++Page;
+              const auto Bytes = (Page - Run) * PageSize;
+              const auto Target = Host + (Run - First) * PageSize;
+              if (!Arena->Commit(Target, Bytes)) return std::nullopt;
+              if (!(Flags & WipeOnFork)) {
+                const auto From = Source.HostBase + Run * PageSize;
+                std::memcpy(reinterpret_cast<void*>(Target), reinterpret_cast<const void*>(From), Bytes);
+              }
+              std::fill(Dest.Pages.begin() + (Run - First), Dest.Pages.begin() + (Page - First),
+                        (Flags & ~Locked) | Resident);
+            }
+          }
+        }
+        First = Last;
+      }
+    }
+    return Child;
+  }
+
   // Horizon guest pointers are direct host addresses. Save private bytes at
   // process switches so fork retains virtual addresses and independent data.
   // Pages that are not committed hold nothing and are skipped.
@@ -607,11 +811,12 @@ public:
         while (Page < Region.Pages.size() && NeedsSave(Page)) ++Page;
         const auto Start = Region.Base + First * PageSize;
         const size_t Size = (Page - First) * PageSize;
-        if (Validate && !Validate(Start, Size)) return false;
+        const auto Host = Region.Host(Start);
+        if (Validate && !Validate(Host, Size)) return false;
         std::shared_ptr<void> Bytes {std::malloc(Size), &std::free};
         if (!Bytes) return false;
-        std::memcpy(Bytes.get(), reinterpret_cast<const void*>(Start), Size);
-        New.push_back({Start, Size, std::move(Bytes)});
+        std::memcpy(Bytes.get(), reinterpret_cast<const void*>(Host), Size);
+        New.push_back({Start, Size, std::move(Bytes), Host != Start});
       }
     }
     Saved = std::move(New);
@@ -620,17 +825,51 @@ public:
 
   void RestorePrivatePages() const {
     for (const auto& Range : Saved) {
-      std::memcpy(reinterpret_cast<void*>(Range.Start), Range.Bytes.get(), Range.Size);
+      if (!Range.Translated) {
+        std::memcpy(reinterpret_cast<void*>(Range.Start), Range.Bytes.get(), Range.Size);
+        continue;
+      }
+      // Saved ranges can include pages removed by DONTFORK or a later unmap.
+      for (size_t Offset = 0; Offset < Range.Size; Offset += PageSize) {
+        const auto Address = Range.Start + Offset;
+        if (const auto* Host = Access(Address, PageSize, 0, true)) {
+          std::memcpy(const_cast<uint8_t*>(Host), static_cast<const uint8_t*>(Range.Bytes.get()) + Offset, PageSize);
+        }
+      }
     }
   }
 
   static constexpr size_t RoundUp(size_t Size) { return (Size + PageSize - 1) & ~(PageSize - 1); }
 
 private:
+  uint64_t OverlappingRegionEnd(uint64_t Address, size_t Size) const {
+    uint64_t End = 0;
+    for (const auto& Region : Regions) {
+      if (Address < Region.Base + Region.Size && Region.Base < Address + Size) {
+        End = std::max(End, Region.Base + Region.Size);
+      }
+    }
+    return End;
+  }
+
+  uint64_t ReserveIdentity(size_t Size, size_t Alignment) {
+    uint64_t Minimum = 0;
+    while (const auto Address = Arena->Reserve(Size, Alignment, Minimum)) {
+      // A forked mapping can retain a guest address after its original arena backing is freed.
+      Minimum = OverlappingRegionEnd(Address, Size);
+      if (!Minimum) return Address;
+      Arena->Release(Address, Size);
+    }
+    return 0;
+  }
+
+  friend class CheckedGuestMemory;
+
   static constexpr size_t NoRegion = SIZE_MAX;
   struct Region {
     Region(uint64_t Base, size_t Size, uint16_t Flags)
       : Base {Base}
+      , HostBase {Base}
       , Size {Size}
       , Pages(Size / PageSize, Flags) {}
 
@@ -638,10 +877,16 @@ private:
       return Start >= Base && Start - Base <= Size && Length <= Size - (Start - Base);
     }
 
+    uint64_t Host(uint64_t Guest) const { return HostBase + (Guest - Base); }
+
     uint64_t Base;
+    uint64_t HostBase;
     size_t Size;
     std::vector<uint16_t> Pages;
     std::shared_ptr<void> Storage;
+    std::shared_ptr<void> ImageBacking;
+    std::weak_ptr<void> FileIdentity;
+    std::map<size_t, std::shared_ptr<void>> SharedReplacements;
     bool FileBacked {};
     bool MayWrite {};
     bool Arena {}; // address space and commitment come from the GuestArena
@@ -651,6 +896,7 @@ private:
     uint64_t Start;
     size_t Size;
     std::shared_ptr<void> Bytes;
+    bool Translated {};
   };
 
   static constexpr uint16_t Prot(uint16_t Byte) { return Byte & (ProtMask | Unmapped); }
@@ -761,7 +1007,7 @@ private:
         }
         const auto RunFirst = Page;
         while (Page < End && !(Region.Pages[Page] & Resident)) ++Page;
-        Run New {Region.Base + RunFirst * PageSize, (Page - RunFirst) * PageSize, {}};
+        Run New {Region.HostBase + RunFirst * PageSize, (Page - RunFirst) * PageSize, {}};
         // Pages the arena already holds were committed through another view.
         std::vector<std::pair<uint64_t, bool>> Held;
         for (auto Address = New.Start; Address < New.Start + New.Size; Address += PageSize) {
@@ -775,7 +1021,7 @@ private:
           if (!Was) {
             if (!New.Fresh.empty() && New.Fresh.back().first + New.Fresh.back().second == Address) New.Fresh.back().second += PageSize;
             else New.Fresh.emplace_back(Address, PageSize);
-          } else if (!(Region.Pages[(Address - Region.Base) / PageSize] & SharedPage)) {
+          } else if (!(Region.Pages[(Address - Region.HostBase) / PageSize] & SharedPage)) {
             std::memset(reinterpret_cast<void*>(Address), 0, PageSize);
           }
         }
@@ -800,7 +1046,7 @@ private:
         Region.Pages[Page] &= ~Resident;
         ++Page;
       }
-      if (Give && Arena) Arena->Decommit(Region.Base + Run * PageSize, (Page - Run) * PageSize);
+      if (Give && Arena) Arena->Decommit(Region.HostBase + Run * PageSize, (Page - Run) * PageSize);
     }
   }
 
@@ -811,7 +1057,7 @@ private:
     const auto& Region = Regions[Top];
     const auto Byte = Region.Pages[(Address - Region.Base) / PageSize];
     if ((Byte & Unmapped) || (Byte & Need) != Need || !Resident_(Region, Byte)) return nullptr;
-    if (Live || (Byte & SharedPage)) return reinterpret_cast<const uint8_t*>(Address);
+    if (Live || (Byte & SharedPage)) return reinterpret_cast<const uint8_t*>(Region.Host(Address));
     for (const auto& Range : Saved) {
       if (Address >= Range.Start && Address - Range.Start + Chunk <= Range.Size) {
         auto* Bytes = const_cast<SavedRange&>(Range).Bytes.get();

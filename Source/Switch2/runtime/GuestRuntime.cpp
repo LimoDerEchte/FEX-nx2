@@ -2,7 +2,8 @@
 #include "SdPath.h"
 #include "GuestRuntime.h"
 #include "GuestService.h"
-#include "GuestAddressSpace.h"
+#include "CheckedGuestMemory.h"
+#include "GuestMemoryView.h"
 #include "GuestVmaList.h"
 #include "GuestClocks.h"
 #include "GuestCredentials.h"
@@ -59,6 +60,7 @@
 #include <new>
 #include <variant>
 #include <bit>
+#include <cassert>
 #include <charconv>
 #include <csetjmp>
 #include <cstdio>
@@ -538,13 +540,16 @@ public:
     }
   }
 
-  const char* ReadRootfsElfFile(std::string_view Name, ElfImage& Image, std::string* Resolved = nullptr, uint64_t* Inode = nullptr) {
+  const char* ReadRootfsElfFile(std::string_view Name, ElfImage& Image, std::string* Resolved = nullptr,
+                               uint64_t* Inode = nullptr, GuestArena* Arena = nullptr,
+                               const ElfImage* Program = nullptr) {
     LinuxStat Info {};
     std::string Path;
     if (PathStat(CurrentDirectory, Name, Info, &Path) < 0 || Path.empty() || (Info.Mode & 0170000) != 0100000) {
       return "Could not resolve the guest ELF file.";
     }
-    if (const char* Error = ReadElf(FileBackingPath(Path).c_str(), Image, Info.Size, FileExtents(Info.Inode))) return Error;
+    if (const char* Error = ReadElf(FileBackingPath(Path).c_str(), Image, Info.Size, FileExtents(Info.Inode),
+                                    Arena, Program)) return Error;
     Image.Path = Path;
     Image.Inode = Info.Inode;
     Image.Device = Info.Device;
@@ -646,10 +651,14 @@ public:
     }
   }
 
+  static void TrackStack(Switch2Guest::VmaList& Vmas, uint64_t Start, size_t Size) {
+    Vmas.Map({.Start = Start, .End = Start + GuestAddressSpace::RoundUp(Size), .Prot = 3,
+              .Special = Switch2Guest::Vma::Stack, .GrowsDown = true, .Accounted = true});
+  }
+
   uint64_t CreateStack(size_t Size) {
     const auto Start = Task->Memory.Allocate(Size, PF_R | PF_W);
-    if (Start) Task->Vmas.Map({.Start = Start, .End = Start + GuestAddressSpace::RoundUp(Size), .Prot = 3,
-                              .Special = Switch2Guest::Vma::Stack, .GrowsDown = true, .Accounted = true});
+    if (Start) TrackStack(Task->Vmas, Start, Size);
     return Start;
   }
   bool InitMain(FEXCore::Core::CPUState& State) {
@@ -857,6 +866,12 @@ public:
     std::vector<std::string> Environment;
   };
 
+  struct PendingExecutable {
+    ExecImage Image;
+    GuestAddressSpace Memory;
+    uint64_t Stack {};
+  };
+
   struct FsState {
     std::string Folder;
     std::string WorkingDirectory;
@@ -891,20 +906,24 @@ public:
   // Loads the program of a launch into Image. The calling Task is the new process (its root and mounts), so paths resolve as they
   // do for the guest. Returns an error text or nullptr.
   const char* LoadLaunchImage(const Switch2Guest::SessionLaunch& Launch, ExecImage& Image) {
+    auto* Arena = Task->Memory.GetArena();
+    if (!Arena) return "Could not initialize checked guest memory.";
     Image.Path = Launch.Program;
     Image.ProgramPath = Launch.Program;
     if (Launch.OnCard) {
       Image.ResolvedPath = Launch.Program;
-      if (const char* Error = ReadElf(Launch.Program.c_str(), Image.Program)) return Error;
+      if (const char* Error = ReadElf(Launch.Program.c_str(), Image.Program, UINT64_MAX, nullptr, Arena)) return Error;
       Image.Inode = Image.Program.Inode = SdInode(Launch.Program);
       Image.Program.Path = Launch.Program;
       Image.Program.Device = CardDevice;
     } else {
-      if (const char* Error = ReadRootfsElfFile(Launch.Program, Image.Program, &Image.ResolvedPath, &Image.Inode)) return Error;
+      if (const char* Error = ReadRootfsElfFile(Launch.Program, Image.Program, &Image.ResolvedPath, &Image.Inode,
+                                               Arena)) return Error;
     }
     // The interpreter is a guest path in both cases (a symlink chain on Ubuntu: /lib64 is a link), so the guest namespace resolves it.
     if (!Image.Program.Interpreter.empty()) {
-      if (const char* Error = ReadRootfsElfFile(Image.Program.Interpreter, Image.Interpreter)) return Error;
+      if (const char* Error = ReadRootfsElfFile(Image.Program.Interpreter, Image.Interpreter, nullptr, nullptr, Arena,
+                                               Arena ? &Image.Program : nullptr)) return Error;
       if (!Image.Interpreter.Interpreter.empty()) return "An ELF interpreter cannot have its own interpreter.";
     }
     return nullptr;
@@ -985,7 +1004,13 @@ public:
       const auto Base = Image.Path.substr(Image.Path.find_last_of('/') == std::string::npos ? 0 : Image.Path.find_last_of('/') + 1);
       std::memcpy(Child.Name.data(), Base.data(), std::min<size_t>(Base.size(), Child.Name.size() - 1));
     }
-    RegisterExecImage(Child, Image);
+    if (!InstallExecMappings(Child.Memory, *Child.Image)) {
+      Task = SavedTask;
+      Current = SavedCurrent;
+      Tty->Master.reset();
+      return Fail("Could not install the guest image.");
+    }
+    TrackExecImage(Child, Image);
     FEXCore::Core::CPUState State {};
     InitializeExecCPU(Child, State);
     State.rip = Image.Interpreter.Entry ? Image.Interpreter.Entry : Image.Program.Entry;
@@ -996,7 +1021,7 @@ public:
     if (Ok) {
       State.gregs[FEXCore::X86State::REG_RSP] =
         InitialStack(Stack, Image.Path, Argv, Launch.Environment, &Image.Program, Image.Interpreter.Base);
-      Ok = InitializeProcessContext(Child) && AddThread(*Child.Context, State, PID, 0, PID);
+      Ok = InitializeProcessContext(Child, true) && AddThread(*Child.Context, State, PID, 0, PID);
     }
     Task = SavedTask;
     Current = SavedCurrent;
@@ -1013,6 +1038,7 @@ public:
     Child.TraceFirstDispatch = true;
     Child.HasDispatched = false;
     Child.SerialGuest = Launch.SingleThread;
+    Child.IndependentFork = true;
     Child.NoTso = Launch.NoTso;
     Child.Profile = Launch.Profile;
     if (Launch.Profile) ProfileMappings = true;
@@ -1203,6 +1229,7 @@ public:
     std::optional<FsHook> Hook;
     if (!Denied && InotifyWatching()) Hook = BeforeFs(Registers[REG_RAX], Arguments);
     int64_t Result = Denied.value_or(LinuxEnosys);
+    bool Redispatch = false;
     const auto PerfStart = armGetSystemTick();
     const auto PerfNumber = Registers[REG_RAX] & 511;
     if (!Denied) switch (Registers[REG_RAX]) {
@@ -1222,9 +1249,7 @@ public:
     case 77: Result = TruncateDescriptor(A, B); break;
     case 319: Result = CreateMemoryFile(A, B); break;
     case 29: Result = ShmGet(A, B, C); break;
-    case 30: Result = ShmAttachGuest(A, B, C); break;
     case 31: Result = ShmControl(A, B, C); break;
-    case 67: Result = ShmDetachGuest(Frame, A); break;
     case 64: Result = SemGet(A, B, C); break;
     case 65: Result = SemOperate(A, B, C, 0); break;
     case 66: Result = SemControl(A, B, C, Registers[REG_R10]); break;
@@ -1239,20 +1264,16 @@ public:
     case 243: Result = MqueueReceive(A, B, C, Registers[REG_R10], Registers[REG_R8]); break;
     case 244: Result = MqueueNotifyRegister(A, B); break;
     case 245: Result = MqueueAttributes(A, B, C); break;
-    case 9:
-      Result = MapGuest(Frame, A, B, C, Registers[REG_R10], Registers[REG_R8], Registers[REG_R9]);
+    case 9: case 10: case 11: case 12: case 25: case 28: case 30: case 67:
+    case 149: case 150: case 151: case 152: case 325: case 329: case 462: {
+      Redispatch = Task->CheckedMemory;
+      const auto Changed = RunMappingSyscall(Frame, Registers[REG_RAX], Arguments);
+      if (!Changed) ReturnToHostLoop();
+      Result = *Changed;
       break;
-    case 10: Result = ProtectGuest(Frame, A, B, C); break;
-    case 11: Result = UnmapGuest(Frame, A, B); break;
-    case 12: Result = SetHeapEnd(A); break;
-    case 25: Result = RemapGuest(Frame, A, B, C, Registers[REG_R10], Registers[REG_R8]); break;
+    }
     case 26: Result = SyncMemory(A, B, C); break;
     case 27: Result = MincoreMemory(A, B, C); break;
-    case 149: Result = LockMemory(A, B, false); break;
-    case 150: Result = LockMemory(A, B, true); break;
-    case 151: Result = LockAll(A); break;
-    case 152: Result = UnlockAll(); break;
-    case 325: Result = (C & ~1ULL) ? Invalid : LockMemory(A, B, false); break; // mlock2: only MLOCK_ONFAULT
     // remap_file_pages (216), userfaultfd (323), memfd_secret (447) and cachestat (451)
     // stay ENOSYS: see CommunicationInventory.md.
     case 237: Result = BindMemory(A, B, C, Registers[REG_R10], Registers[REG_R8], Registers[REG_R9]); break;
@@ -1264,16 +1285,12 @@ public:
       Result = ProcessVm(Registers[REG_RAX] == 311, A, B, C, Registers[REG_R10], Registers[REG_R8], Registers[REG_R9]);
       break;
     case 324: Result = Membarrier(A, B, C); break;
-    case 329: // pkey_mprotect: no protection keys, so only pkey -1 (plain mprotect) is valid
-      Result = static_cast<int32_t>(Registers[REG_R10]) == -1 ? ProtectGuest(Frame, A, B, C) : Invalid;
-      break;
     case 330: Result = A || (B & ~uint64_t {3}) ? Invalid : -28; break; // pkey_alloc: no PKU in CPUID, ENOSPC
     case 331: Result = Invalid; break; // pkey_free: no key is allocated
     case 440: Result = ProcessAdvise(A, B, C, Registers[REG_R10], Registers[REG_R8]); break;
     case 448: Result = ProcessRelease(A, B); break;
     case 450: Result = SetHomeNode(A, B, C, Registers[REG_R10]); break;
     case 453: Result = NotSupported; break; // map_shadow_stack: no CET
-    case 462: Result = SealMemory(A, B, C); break;
     case 13: Result = SignalAction(A, B, C, Registers[REG_R10]); break;
     case 14: Result = SignalMask(A, B, C, Registers[REG_R10]); break;
     case 15:
@@ -1297,7 +1314,6 @@ public:
     case 21: Result = AccessGuest(CurrentDirectory, A, B, 0); break;
     case 22: Result = CreatePipe(A, 0); break;
     case 24: Result = 0; YieldRequested = true; break;
-    case 28: Result = AdviseGuest(A, B, C); break;
     case 32: Result = FileControl(A, 0, 0); break;
     case 33: Result = DuplicateDescriptor(A, B, false); break;
     case 40: Result = SendFile(A, B, C, Registers[REG_R10]); break;
@@ -1562,8 +1578,7 @@ public:
       case 0: case 17: case 45: InvalidateExecutableStores(B, Result); break;
       case 19: case 295: case 327: InvalidateExecutableIovecs(B, C, Result); break;
       case 47:
-        if (uint64_t Message[4] {}; Available(B, PF_R) >= sizeof(Message)) {
-          std::memcpy(Message, reinterpret_cast<const void*>(B), sizeof(Message));
+        if (uint64_t Message[4] {}; CopyIn(B, Message, sizeof(Message))) {
           InvalidateExecutableIovecs(Message[2], Message[3], Result);
         }
         break;
@@ -1572,9 +1587,8 @@ public:
           const auto Entry = B + Index * MultiMessageSize;
           uint64_t Message[4] {};
           uint32_t Length {};
-          if (Available(Entry, PF_R) < MultiMessageSize) break;
-          std::memcpy(Message, reinterpret_cast<const void*>(Entry), sizeof(Message));
-          std::memcpy(&Length, reinterpret_cast<const void*>(Entry + sizeof(LinuxMessage)), sizeof(Length));
+          if (!CopyIn(Entry, Message, sizeof(Message)) ||
+              !CopyIn(Entry + sizeof(LinuxMessage), &Length, sizeof(Length))) break;
           InvalidateExecutableIovecs(Message[2], Message[3], Length);
         }
         break;
@@ -1639,7 +1653,7 @@ public:
     Frame->State.rip += 2;
     // Other threads of the process run on host threads of their own, so a ready sibling no longer needs this thread
     // to leave the JIT. It leaves when something needs it out: a signal, an exit, a stop request.
-    if (NeedsStop(*Current) || (Task->SerialGuest && SerialSiblingInGuest(*Current))) ReturnToHostLoop();
+    if (Redispatch || NeedsStop(*Current) || (Task->SerialGuest && SiblingInGuest(*Current))) ReturnToHostLoop();
     const bool Yield = YieldRequested; // sched_yield: give the core up once the lock is back
     if (Yield && Task->SerialGuest && SerialSiblingWaiting(*Current)) {
       Task->SerialYielder = Current->TID; // the call is done (rip and rax are set): the host loop passes the turn on
@@ -1664,6 +1678,18 @@ public:
     if (Logging == LogLevel::Trace) {
       WriteLog("FEXCore entered guest compilation.");
     }
+  }
+
+  void InvalidateGuestCodeRange(FEXCore::Core::InternalThreadState* Thread, uint64_t Start, uint64_t Length) override {
+    // An instruction checksum changed. Leave the JIT so redispatch cannot
+    // reuse the stale block or a return link into it.
+    auto& Slot = *HostSlot;
+    LockRuntime();
+    LeftGuest(Slot);
+    CommitCpuTime(Slot);
+    Enter(Slot);
+    DropTranslations(*Thread->CTX, Slot.PID, Start, Length);
+    ReturnToHostLoop();
   }
 
   // FEX asks while it compiles, on the host thread of the slot that owns Thread and without the lock: the answer is
@@ -1814,6 +1840,11 @@ private:
     bool WaitRequeuePi {};     // FUTEX_WAIT_REQUEUE_PI: waits on WaitKey for a requeue to WaitTarget
     FutexKey WaitTarget {};
     std::vector<FutexKey> WaitKeys; // futex_waitv
+    void ClearFutexKeys() {
+      WaitKey = {};
+      WaitTarget = {};
+      WaitKeys.clear();
+    }
     uint64_t WaitSeq {};
     enum class FutexInterrupt : uint8_t { Linux, Restart, Eintr, Again } WaitInterrupt {};
     uint64_t RobustHead {};
@@ -1989,8 +2020,8 @@ private:
            (!Slot.SignalRerunDone && HasActionableSignal(Slot, true));
   }
 
-  // Another thread of a process that runs one thread at a time is in guest code.
-  bool SerialSiblingInGuest(const GuestThread& Slot) const {
+  // Another thread of this process is in guest code.
+  bool SiblingInGuest(const GuestThread& Slot) const {
     return std::any_of(Threads.begin(), Threads.end(), [&](const auto& Other) {
       return &Other != &Slot && Other.Core && Other.PID == Slot.PID && Other.HostState == GuestThread::HostRun::InGuest;
     });
@@ -2003,7 +2034,7 @@ private:
     if (Owner.StopRequests) return false;
     if (!Owner.SerialGuest) return true;
     if (Owner.SerialYielder == Slot.TID && SerialSiblingWaiting(Slot)) return false;
-    return !SerialSiblingInGuest(Slot);
+    return !SiblingInGuest(Slot);
   }
 
   // Another thread of a SerialGuest process waits only for its turn (its host thread sleeps with nothing else to wait for).
@@ -2157,6 +2188,7 @@ private:
   // Marks a slot ended. Its own host thread destroys its Core (Slot ownership); nothing else may.
   static void MarkSlotExited(GuestThread& Slot) {
     Slot.Exited = true;
+    Slot.ClearFutexKeys();
     Slot.Descriptors.reset();
     Slot.PendingFifo.reset();
   }
@@ -2417,7 +2449,9 @@ private:
       LockSite = 0;
       LeftGuest(Slot);
       Enter(Slot);
-      if (!ResumeAfterPreemption()) {
+      if (Frame->SynchronousFaultData.ReturnToFrontend) {
+        DeliverSynchronousFault(Frame);
+      } else if (!ResumeAfterPreemption()) {
         DispatchFailed = true;
         PrintStage("Dispatcher returned before the guest reached its syscall.");
       } else {
@@ -2504,6 +2538,17 @@ private:
     Slot.StopArmed = false;
     mutexUnlock(&Preempt.Lock);
     Slot.HostState = GuestThread::HostRun::InGuest;
+    auto& Owner = Processes.at(Slot.PID);
+    if (Owner.IndependentFork && !Owner.ForkOverlapLogged) {
+      for (const auto& Other : Threads) {
+        if (!Other.Core || Other.PID == Slot.PID || Other.HostState != GuestThread::HostRun::InGuest) continue;
+        const auto& Peer = Processes.at(Other.PID);
+        if (Owner.ParentPID != Peer.PID && Peer.ParentPID != Owner.PID) continue;
+        Owner.ForkOverlapLogged = true;
+        WriteLog("Independent fork: parent and child overlap in guest dispatch.");
+        break;
+      }
+    }
   }
 
   // The slot's thread is back from guest code and holds the lock again. Nothing that waits for it to leave
@@ -2639,9 +2684,7 @@ private:
       return true;
     }
     if (Thread.Waiting == WaitKind::Futex && Expired) {
-      Thread.Core->CurrentFrame->State.gregs[FEXCore::X86State::REG_RAX] = -110;
-      Thread.Deadline = 0;
-      Thread.Waiting = WaitKind::None;
+      WakeThread(Thread, -110);
       return true;
     }
     const bool InputAvailable = Thread.Waiting == WaitKind::Terminal && TerminalClosed;
@@ -2666,8 +2709,7 @@ private:
 
   bool ReadTimespec(uint64_t Address, uint64_t& Duration) const {
     int64_t Time[2];
-    if (Available(Address, PF_R) < sizeof(Time)) return false;
-    std::memcpy(Time, reinterpret_cast<const void*>(Address), sizeof(Time));
+    if (!CopyIn(Address, Time, sizeof(Time))) return false;
     if (Time[0] < 0 || Time[1] < 0 || Time[1] >= 1'000'000'000) return false;
     Duration = Time[0] > static_cast<int64_t>((MaxDeadline - Time[1]) / 1'000'000'000)
       ? MaxDeadline : Time[0] * 1'000'000'000ULL + Time[1];
@@ -2887,8 +2929,8 @@ private:
       Switch2Guest::Sched::ForkInherit(Born.Sched, Unused);
       if (Born.IoContext && !(Flags & CloneIo)) Born.IoContext = ++NextIoContext; // copy_io: CLONE_IO shares it
     }
-    if (Flags & ParentSetTid) std::memcpy(reinterpret_cast<void*>(ParentTid), &Local, sizeof(Local));
-    if (Flags & ChildSetTid) std::memcpy(reinterpret_cast<void*>(ChildTid), &Local, sizeof(Local));
+    if (Flags & ParentSetTid) CopyOut(ParentTid, Local);
+    if (Flags & ChildSetTid) CopyOut(ChildTid, Local);
     return Local;
   }
 
@@ -2898,21 +2940,27 @@ private:
   }
 
   // ---- Futex ----
-  // Waiters are keyed by (address, pid), pid 0 for shared mappings, so a
-  // shared futex wakes waiters in any process. WaitSeq keeps queues FIFO.
+  // WaitSeq keeps queues FIFO across private and shared futexes.
   uint64_t FutexSequence {};
 
   FutexKey KeyFor(uint64_t Address, bool Private = false) const {
-    return MakeFutexKey(Address, Task->PID, !Private && Task->Memory.IsShared(Address, sizeof(uint32_t)));
+    if (!Private) {
+      if (const auto Shared = Task->Memory.SharedAt(Address)) return MakeSharedFutexKey(Shared->Storage, Shared->Offset);
+    }
+    return MakeFutexKey(Address, Task->PID);
   }
 
   bool LoadWord(uint64_t Address, uint32_t& Word) const {
-    if (Available(Address, PF_R) < sizeof(Word)) return false;
-    std::memcpy(&Word, reinterpret_cast<const void*>(Address), sizeof(Word));
+    const auto* Host = Task->Memory.Borrow(Address, sizeof(Word), PF_R);
+    if (!Host) return false;
+    Word = __atomic_load_n(reinterpret_cast<const uint32_t*>(Host), __ATOMIC_SEQ_CST);
     return true;
   }
 
-  void StoreWord(uint64_t Address, uint32_t Word) { std::memcpy(reinterpret_cast<void*>(Address), &Word, sizeof(Word)); }
+  void StoreWord(uint64_t Address, uint32_t Word) {
+    auto* Host = Task->Memory.Borrow(Address, sizeof(Word), PF_W);
+    if (Host) __atomic_store_n(reinterpret_cast<uint32_t*>(Host), Word, __ATOMIC_SEQ_CST);
+  }
 
   // The owner number in a futex word is the thread's number in its PID namespace (gettid there).
   bool ThreadAlive(uint32_t TID) const {
@@ -2951,6 +2999,7 @@ private:
     Thread.Deadline = 0;
     Thread.WaitPi = false;
     Thread.WaitRequeuePi = false;
+    Thread.ClearFutexKeys();
   }
 
   // Linux futex_wake: a count of zero or less still wakes one waiter.
@@ -3005,8 +3054,8 @@ private:
   // Parks the current thread. The syscall completes through WakeThread or Ready.
   int64_t BlockFutex(const FutexKey& Key, uint32_t Bitset, uint64_t Deadline, bool Pi, GuestThread::FutexInterrupt Interrupt) {
     Current->Waiting = WaitKind::Futex;
+    Current->ClearFutexKeys();
     Current->WaitKey = Key;
-    Current->WaitKeys.clear();
     Current->WaitBitset = Bitset;
     Current->WaitPi = Pi;
     Current->WaitRequeuePi = false;
@@ -3187,11 +3236,15 @@ private:
     }
     case 5: {
       if (const auto Error = TwoAddresses(true)) return Error;
-      uint32_t Word {}, Old {};
-      LoadWord(Address2, Word);
+      auto* Target = reinterpret_cast<uint32_t*>(Task->Memory.Borrow(Address2, sizeof(uint32_t), PF_R | PF_W));
+      if (!Target) return Fault;
+      auto Old = __atomic_load_n(Target, __ATOMIC_SEQ_CST);
       const auto Decoded = DecodeWakeOp(Value3);
-      if (ApplyWakeOp(Decoded, Word, Old) < 0) return -38;
-      StoreWord(Address2, Word);
+      uint32_t Word {};
+      do {
+        Word = Old;
+        if (ApplyWakeOp(Decoded, Word, Old) < 0) return -38;
+      } while (!__atomic_compare_exchange_n(Target, &Old, Word, false, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST));
       int64_t Woken = WakeKey(KeyFor(Address, Private), static_cast<int32_t>(Value), UINT32_MAX);
       if (CompareWakeOp(Decoded, Old)) Woken += WakeKey(KeyFor(Address2, Private), Second, UINT32_MAX);
       return Woken;
@@ -3271,7 +3324,7 @@ private:
     if (const auto Error = FutexDeadline(Timeout, true, Clock == 0, Deadline, Expired)) return Error;
     if (AccessiblePrefix(Waiters, Count * sizeof(Futex2Entry), PF_R) < Count * sizeof(Futex2Entry)) return Fault;
     std::vector<Futex2Entry> Entries(Count);
-    std::memcpy(Entries.data(), reinterpret_cast<const void*>(Waiters), Count * sizeof(Futex2Entry));
+    if (!CopyIn(Waiters, Entries.data(), Count * sizeof(Futex2Entry))) return Fault;
     std::vector<FutexKey> Keys;
     for (const auto& Entry : Entries) {
       bool Private {};
@@ -3286,6 +3339,7 @@ private:
     }
     if (Expired) return -110;
     BlockFutex(Keys.front(), UINT32_MAX, Deadline, false, GuestThread::FutexInterrupt::Eintr);
+    Current->WaitKey = {};
     Current->WaitKeys = std::move(Keys);
     return RetrySyscall;
   }
@@ -3295,7 +3349,7 @@ private:
     if (static_cast<int32_t>(NrWake) < 0 || static_cast<int32_t>(NrRequeue) < 0) return Invalid;
     Futex2Entry Entries[2];
     if (AccessiblePrefix(Waiters, sizeof(Entries), PF_R) < sizeof(Entries)) return Fault;
-    std::memcpy(Entries, reinterpret_cast<const void*>(Waiters), sizeof(Entries));
+    if (!CopyIn(Waiters, Entries, sizeof(Entries))) return Fault;
     bool Private[2] {};
     for (int I = 0; I < 2; ++I) {
       if (const auto Error = ParseFutex2Entry(Entries[I], Private[I])) return Error;
@@ -3343,33 +3397,40 @@ private:
   void RunRobustList(GuestThread& Thread) {
     const auto Head = std::exchange(Thread.RobustHead, 0);
     if (!Head) return;
-    const auto Read = [this](uint64_t Address, uint64_t& Out) {
-      if (Address > UINT64_MAX - 8 || Available(Address, PF_R) < sizeof(Out)) return false;
-      std::memcpy(&Out, reinterpret_cast<const void*>(Address), sizeof(Out));
-      return true;
-    };
+    const auto Read = [this](uint64_t Address, uint64_t& Out) { return CopyIn(Address, &Out, sizeof(Out)); };
     for (const auto& Entry : WalkRobustList(Head, Read)) {
       if ((Entry.WordAddress & 3) || Available(Entry.WordAddress, PF_R | PF_W) < sizeof(uint32_t)) continue;
       uint32_t Word {};
       LoadWord(Entry.WordAddress, Word);
       bool Wake {};
-      if (!FutexDeath(Word, OwnTid(Thread), Wake)) continue;
-      const auto Key = KeyFor(Entry.WordAddress);
-      if (Entry.Pi && Wake) HandOffPi(Key, Word);
-      StoreWord(Entry.WordAddress, Word);
-      if (!Entry.Pi && Wake) WakeKey(Key, 1, UINT32_MAX);
+      const auto Tid = OwnTid(Thread);
+      if (Entry.Pi) {
+        if (!FutexDeath(Word, Tid, Wake)) continue;
+        if (Wake) HandOffPi(KeyFor(Entry.WordAddress), Word);
+        StoreWord(Entry.WordAddress, Word);
+        continue;
+      }
+      auto* Target = reinterpret_cast<uint32_t*>(Task->Memory.Borrow(Entry.WordAddress, sizeof(uint32_t), PF_R | PF_W));
+      if (!Target) continue;
+      auto Old = Word;
+      do {
+        Word = Old;
+        if (!FutexDeath(Word, Tid, Wake)) break;
+        if (!__atomic_compare_exchange_n(Target, &Old, Word, false, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST)) continue;
+        if (Wake) WakeKey(KeyFor(Entry.WordAddress), 1, UINT32_MAX);
+        break;
+      } while (true);
     }
   }
 
   // mm_release: robust futexes first, then clear_child_tid.
   void ReleaseThreadMemory(GuestThread& Thread) {
     RunRobustList(Thread);
-    const uint32_t Zero {};
-    if (Thread.ClearTid && Available(Thread.ClearTid, PF_W) >= sizeof(Zero)) {
-      std::memcpy(reinterpret_cast<void*>(Thread.ClearTid), &Zero, sizeof(Zero));
+    if (Thread.ClearTid && CopyOut(Thread.ClearTid, uint32_t {}) == 0) {
       WakeFutex(Thread.ClearTid, 1, UINT32_MAX);
     }
     Thread.ClearTid = 0;
+    Thread.ClearFutexKeys();
   }
 
   void ExitThread() {
@@ -3618,16 +3679,13 @@ private:
 
   template<typename T>
   bool ReadStruct(uint64_t Address, T& Out) const {
-    if (AccessiblePrefix(Address, sizeof(T), PF_R) < sizeof(T)) return false;
-    std::memcpy(&Out, reinterpret_cast<const void*>(Address), sizeof(T));
-    return true;
+    return Task->Memory.CopyFromProcess(Address, &Out, sizeof(T), true) == sizeof(T);
   }
 
   template<typename T>
   bool WriteStruct(uint64_t Address, const T& Value) {
     if (AccessiblePrefix(Address, sizeof(T), PF_W) < sizeof(T)) return false;
-    std::memcpy(reinterpret_cast<void*>(Address), &Value, sizeof(T));
-    return true;
+    return Task->Memory.CopyToProcess(Address, &Value, sizeof(T), true) == sizeof(T);
   }
 
   // ipcctl_obtain_check: the owner, the creator or CAP_SYS_ADMIN.
@@ -3890,7 +3948,7 @@ private:
     std::vector<SemOp> Ops(Count);
     for (size_t Index = 0; Index < Count; ++Index) {
       Switch2Guest::LinuxSembuf Raw {};
-      std::memcpy(&Raw, reinterpret_cast<const void*>(OpsAddress + Index * sizeof(Raw)), sizeof(Raw));
+      if (!CopyIn(OpsAddress + Index * sizeof(Raw), &Raw, sizeof(Raw))) return Fault;
       Ops[Index] = {Raw.Num, Raw.Op, Raw.Flags};
     }
     uint64_t Relative {};
@@ -4013,7 +4071,7 @@ private:
       if (!IpcAllowed(Set->Perm, IpcCredentials(), 4)) return -13;
       const auto Bytes = Set->Values.size() * sizeof(uint16_t);
       if (AccessiblePrefix(Argument, Bytes, PF_W) < Bytes) return Fault;
-      std::memcpy(reinterpret_cast<void*>(Argument), Set->Values.data(), Bytes);
+      CopyOutBytes(Argument, Set->Values.data(), Bytes);
       return 0;
     }
     case SetAll: {
@@ -4021,7 +4079,7 @@ private:
       const auto Bytes = Set->Values.size() * sizeof(uint16_t);
       if (AccessiblePrefix(Argument, Bytes, PF_R) < Bytes) return Fault;
       std::vector<uint16_t> Values(Set->Values.size());
-      std::memcpy(Values.data(), reinterpret_cast<const void*>(Argument), Bytes);
+      if (!CopyIn(Argument, Values.data(), Bytes)) return Fault;
       if (std::any_of(Values.begin(), Values.end(), [](uint16_t Value) { return Value > Switch2Guest::SemVmx; })) return -34;
       Set->Values = std::move(Values);
       std::fill(Set->Pids.begin(), Set->Pids.end(), Task->PID);
@@ -4084,7 +4142,7 @@ private:
       return BlockIpc(2, Id);
     }
     Switch2Guest::Message Entry {Type, std::vector<uint8_t>(Size)};
-    if (Size) std::memcpy(Entry.Text.data(), reinterpret_cast<const void*>(Address + sizeof(Type)), Size);
+    if (!CopyIn(Address + sizeof(Type), Entry.Text.data(), Size)) return Fault;
     Queue->Messages.push_back(std::move(Entry));
     Queue->Bytes += Size;
     Queue->Lspid = Task->PID;
@@ -4119,8 +4177,8 @@ private:
     // do_msgrcv unlinks the message before store_msg: on EFAULT it is lost.
     const bool Writable = AccessiblePrefix(Address, sizeof(int64_t) + Copied, PF_W) >= sizeof(int64_t) + Copied;
     if (Writable) {
-      std::memcpy(reinterpret_cast<void*>(Address), &Entry.Type, sizeof(int64_t));
-      if (Copied) std::memcpy(reinterpret_cast<void*>(Address + sizeof(int64_t)), Entry.Text.data(), Copied);
+      CopyOutBytes(Address, &Entry.Type, sizeof(int64_t));
+      if (Copied && !CopyOutBytes(Address + sizeof(int64_t), Entry.Text.data(), Copied)) return Fault;
       InvalidateExecutableStores(Address, sizeof(int64_t) + Copied);
     }
     if (!(Flags & Copy)) {
@@ -4373,7 +4431,9 @@ private:
       return WaitForIO();
     }
     const bool WasEmpty = State.Queue.Empty();
-    State.Queue.Send({reinterpret_cast<const uint8_t*>(Address), static_cast<size_t>(Length)}, static_cast<uint32_t>(Priority));
+    const auto* Host = Task->Memory.Borrow(Address, Length, PF_R);
+    if (Length && !Host) return Fault;
+    State.Queue.Send({Host, static_cast<size_t>(Length)}, static_cast<uint32_t>(Priority));
     ++State.Changes;
     ++IOEpoch;
     if (WasEmpty) NotifyMqueue(State);
@@ -4400,7 +4460,9 @@ private:
     if (AccessiblePrefix(Address, Front, PF_W) < Front) return Fault;
     if (PriorityAddress && Available(PriorityAddress, PF_W) < sizeof(uint32_t)) return Fault;
     uint32_t Priority {};
-    const auto Received = State.Queue.Receive({reinterpret_cast<uint8_t*>(Address), static_cast<size_t>(Length)}, Priority);
+    std::vector<uint8_t> Message(State.Queue.MessageSize());
+    const auto Received = State.Queue.Receive(Message, Priority);
+    if (Received > 0 && !CopyOutBytes(Address, Message.data(), Received)) return Fault;
     if (PriorityAddress) CopyOut(PriorityAddress, Priority);
     InvalidateExecutableStores(Address, Received);
     ++State.Changes;
@@ -4682,9 +4744,10 @@ private:
   }
 
   struct GuestProcess {
-    GuestAddressSpace Memory;
+    const std::shared_ptr<GuestAddressSpace> Mm {std::make_shared<GuestAddressSpace>()};
+    GuestAddressSpace& Memory {*Mm};
     Switch2Guest::VmaList Vmas;
-    std::vector<std::weak_ptr<StreamSocket::PinnedPage>> PrivatePipePages;
+    std::vector<std::pair<uint64_t, std::weak_ptr<StreamSocket::PinnedPage>>> PrivatePipePages;
     std::array<FEXCore::Core::CPUState::gdt_segment, 32> GDT {};
     // Only fork descendants can share a private host address view. Exec
     // builds a fresh address space with independently owned backing.
@@ -4692,6 +4755,9 @@ private:
     // Task 1B runs the process's threads one at a time (<program>.single-thread). Inherited by fork and clone
     // children and kept across exec.
     bool SerialGuest {};
+    bool CheckedMemory {};
+    bool IndependentFork {};
+    bool ForkOverlapLogged {};
     bool NoTso {}; // EXPERIMENT: the session's .no-tso sidecar; its processes' contexts translate without TSO
     // x86 memory ordering (TSO) is emulated once another thread can watch this process's memory while it runs: from
     // its second thread, or from a mapping of memory another process can run against (memfd, tmpfs, System V shm).
@@ -4793,7 +4859,7 @@ private:
     uint64_t LastStartupSyscall {};
     uint32_t Status {};
     uint32_t TerminatingSignal {};
-    std::optional<ExecImage> PendingExec;
+    std::optional<PendingExecutable> PendingExec;
     std::shared_ptr<ExecImage> Image;
     std::vector<std::shared_ptr<ExecImage>> InheritedImages;
     FEXCore::SignalDelegator Signals;
@@ -5246,9 +5312,9 @@ private:
     MountText Out;
     if (!Address) return Out;
     Out.Present = true;
-    const auto* Data = reinterpret_cast<const char*>(Address);
     const size_t Readable = std::min<size_t>(Available(Address, PF_R), Limit);
-    if (!Readable) {
+    const auto* Data = reinterpret_cast<const char*>(Task->Memory.Borrow(Address, Readable, PF_R));
+    if (!Data) {
       Out.Error = Fault;
       return Out;
     }
@@ -5522,7 +5588,7 @@ private:
     Code->L = 1;
   }
 
-  bool InitializeProcessContext(GuestProcess& Process) {
+  bool InitializeProcessContext(GuestProcess& Process, bool CheckedMemory = false) {
     FEXCore::HostFeatures Features {};
     Features.ProcessFeatures.Is64BitMode = true;
     Features.DCacheLineLog2 = 4;
@@ -5538,7 +5604,10 @@ private:
     Features.CPUMIDRs.assign(HostCpuCount(), 0x410f'd4b0u);
     // FEX reads its configuration when it creates the context.
     FEXCore::Config::Set(FEXCore::Config::CONFIG_TSOENABLED, Process.NoTso ? "0" : "1");
-    Process.Context = ContextType::CreateNewContext(Features);
+    Process.CheckedMemory = CheckedMemory;
+    Process.Context = CheckedMemory
+      ? ContextType::CreateNewContext(Features, std::make_shared<Switch2Guest::CheckedGuestMemory>(Process.Mm))
+      : ContextType::CreateNewContext(Features);
     Process.Context->SetSignalDelegator(&Process.Signals);
     Process.Context->SetSyscallHandler(this);
     // Interrupt-page checks let the watchdog preempt CPU-bound guest code.
@@ -5584,10 +5653,10 @@ private:
   }
 
   void SuspendPipePages(GuestProcess& Process, uint64_t Address = 0, uint64_t Size = UINT64_MAX, bool Detach = false) {
-    std::erase_if(Process.PrivatePipePages, [&](const auto& Weak) {
+    std::erase_if(Process.PrivatePipePages, [&](const auto& Entry) {
+      const auto& [Start, Weak] = Entry;
       const auto Pin = Weak.lock();
       if (!Pin) return true;
-      const auto Start = reinterpret_cast<uint64_t>(Pin->Live);
       if (Start >= Address + Size || Address >= Start + Pin->Size) return false;
       Pin->Suspend();
       return Detach;
@@ -5615,7 +5684,7 @@ private:
       Next.Memory.RestorePrivatePages();
       Next.RestorePending = false;
     }
-    for (const auto& Weak : Next.PrivatePipePages) {
+    for (const auto& [Address, Weak] : Next.PrivatePipePages) {
       if (const auto Pin = Weak.lock()) Pin->Suspended = false;
     }
     View.Resident = PID;
@@ -5803,9 +5872,11 @@ private:
     if (Size > 4096) return -7; // E2BIG
     CloneArgs Args {};
     if (Available(Address, PF_R) < Size) return Fault;
-    std::memcpy(&Args, reinterpret_cast<const void*>(Address), std::min<uint64_t>(Size, sizeof(Args)));
+    if (!CopyIn(Address, &Args, std::min<uint64_t>(Size, sizeof(Args)))) return Fault;
     for (uint64_t Offset = sizeof(Args); Offset < Size; ++Offset) {
-      if (reinterpret_cast<const uint8_t*>(Address)[Offset]) return -7;
+      uint8_t Byte;
+      if (!CopyIn(Address + Offset, &Byte, sizeof(Byte))) return Fault;
+      if (Byte) return -7;
     }
     if ((Args.ExitSignal & ~0xffULL) || Args.ExitSignal > SigMax) return Invalid;
     if (Args.Flags & ~(~0xffULL & (0xffffffffULL | CloneClearSighand | CloneIntoCgroup))) return Invalid;
@@ -5897,9 +5968,15 @@ private:
   int64_t ForkGuest(CoreFrame* Frame, const ForkRequest& Request) {
     const auto Flags = Request.Flags, ChildTid = Request.ChildTid;
     constexpr uint64_t ChildSetTid = CloneChildSettid, ChildClearTid = CloneChildCleartid;
-    ProcessCheckpoint("Fork request, saving parent memory");
-    if (!Task->Memory.SavePrivatePages(ValidateSnapshotRange)) return -11;
-    ProcessCheckpoint("Fork request, parent memory saved");
+    std::optional<GuestAddressSpace> Independent;
+    if (Task->IndependentFork) {
+      Independent = Task->Memory.ForkIndependent();
+      if (!Independent) return -12;
+    } else {
+      ProcessCheckpoint("Fork request, saving parent memory");
+      if (!Task->Memory.SavePrivatePages(ValidateSnapshotRange)) return -11;
+      ProcessCheckpoint("Fork request, parent memory saved");
+    }
 
     // The child's namespaces: the parent's, with the CLONE_NEW* ones replaced. It lives in the parent's
     // pid_for_children (a new namespace under CLONE_NEWPID).
@@ -5947,7 +6024,7 @@ private:
     Child.Creds = Task->Creds;
     Child.SupplementaryGroups = Task->SupplementaryGroups;
     if (NewUser) Ns::EnterUserNs(Child.Creds, NewUser);
-    Child.Memory = Task->Memory.ForkChild();
+    Child.Memory = Independent ? std::move(*Independent) : Task->Memory.ForkChild();
     Child.Vmas = Task->Vmas;
     for (const auto& Range : Task->Vmas.Ranges()) DropUnmappedVmas(Child, Range.Start, Range.End - Range.Start);
     Child.Vmas.ResetPeak();
@@ -5956,12 +6033,14 @@ private:
     Child.ShmAttached = Task->ShmAttached;
     if (Flags & 0x40000) Child.SemUndo = Task->SemUndo;
     Child.GDT = Task->GDT;
-    Child.ForkView = Task->ForkView; // Resident stays the parent until the first swap to the child
+    if (Independent) Child.ForkView->Resident = PID;
+    else Child.ForkView = Task->ForkView; // Resident stays the parent until the first swap to the child
+    Child.IndependentFork = Task->IndependentFork;
     Child.SerialGuest = Task->SerialGuest;
     Child.NoTso = Task->NoTso;
     Child.Tso = Task->Tso; // its shared mappings stay; one thread alone may be enough, but this stays safe
     Child.Profile = Task->Profile;
-    Child.RestorePending = true;
+    Child.RestorePending = !Independent;
     if (Flags & CloneFiles) Child.PendingDescriptors = Current->Descriptors; // one table, two processes
     else *Child.PendingDescriptors = Descriptors();
     Child.SignalActions = Task->SignalActions;
@@ -5986,7 +6065,7 @@ private:
     if (Request.Stack) State.gregs[FEXCore::X86State::REG_RSP] = Request.Stack;
     if (Flags & CloneSettls) State.fs_cached = Request.TLS;
     ProcessCheckpoint("Fork request, creating child FEX context");
-    if (!InitializeProcessContext(Child) ||
+    if (!InitializeProcessContext(Child, Task->CheckedMemory) ||
         !AddThread(*Child.Context, State, PID, Flags & ChildClearTid ? ChildTid : 0, PID)) {
       ChildNs.Pid->Release(PID);
       Processes.erase(PID);
@@ -6124,14 +6203,17 @@ private:
     const auto Result = WaitGeneric(Selector, Options, true);
     if (const auto* Error = std::get_if<int64_t>(&Result)) {
       // WNOHANG with nothing to report clears the reported fields.
-      if (*Error == 0 && InfoAddress) std::memset(reinterpret_cast<void*>(InfoAddress), 0, WaitIdInfoBytes);
+      if (*Error == 0 && InfoAddress) {
+        const std::array<uint8_t, WaitIdInfoBytes> Zero {};
+        if (!CopyOutBytes(InfoAddress, Zero.data(), Zero.size())) return Fault;
+      }
       return *Error;
     }
     const auto& Report = std::get<WaitReport>(Result);
     if (InfoAddress) {
       SigInfo Info = MakeSigInfo(SigChld, Report.Code, PidOut(Report.PID), UidOut(Report.Uid));
       Info.Child.Status = Report.Value;
-      std::memcpy(reinterpret_cast<void*>(InfoAddress), &Info, WaitIdInfoBytes);
+      CopyOutBytes(InfoAddress, &Info, WaitIdInfoBytes);
     }
     if (Usage) CopyUsage(Usage, Report.Ticks);
     return 0;
@@ -6431,7 +6513,7 @@ private:
     SigInfo Info = MakeSigInfo(Signal, SiUser, Task->PID, Task->Creds.Uid[0]);
     if (InfoAddress) {
       if (Available(InfoAddress, PF_R) < sizeof(Info)) return Fault;
-      std::memcpy(&Info, reinterpret_cast<const void*>(InfoAddress), sizeof(Info));
+      if (!CopyIn(InfoAddress, &Info, sizeof(Info))) return Fault;
       if (static_cast<uint32_t>(Info.Signo) != Signal) return Invalid;
       if (Target != Task && (Info.Code >= 0 || Info.Code == SiTkill)) return -1;
     }
@@ -6544,8 +6626,7 @@ private:
     for (size_t Index = 0; Index < 256; ++Index) {
       const uint64_t Slot = Address + Index * sizeof(uint64_t);
       uint64_t StringAddress {};
-      if (Available(Slot, PF_R) < sizeof(StringAddress)) return Fault;
-      std::memcpy(&StringAddress, reinterpret_cast<const void*>(Slot), sizeof(StringAddress));
+      if (!CopyIn(Slot, &StringAddress, sizeof(StringAddress))) return Fault;
       if (!StringAddress) return 0;
       const auto Text = GuestString(StringAddress, 32 * 4096, -7); // MAX_ARG_STRLEN
       if (!Text) return Text.Error;
@@ -6629,7 +6710,8 @@ private:
       if (Info.Mode & 04000) Request.EffectiveUID = Info.Uid;
       if ((Info.Mode & 02010) == 02010) Request.EffectiveGID = Info.Gid;
     }
-    if (ReadElf(FileBackingPath(Path).c_str(), Request.Program, Info.Size, FileExtents(Info.Inode))) return -8;
+    auto* Arena = Task->CheckedMemory ? Task->Memory.GetArena() : nullptr;
+    if (ReadElf(FileBackingPath(Path).c_str(), Request.Program, Info.Size, FileExtents(Info.Inode), Arena)) return -8;
     Request.Program.Path = Path;
     Request.Program.Inode = Info.Inode;
     Request.Program.Device = Info.Device;
@@ -6641,13 +6723,20 @@ private:
       }
       if ((InterpreterInfo.Mode & 0170000) != 0100000 || Interpreter.empty()) return -13;
       if (StatMount && (StatMount->Flags & Switch2Guest::Mounts::MntNoexec)) return -13;
-      if (ReadElf(FileBackingPath(Interpreter).c_str(), Request.Interpreter, InterpreterInfo.Size, FileExtents(InterpreterInfo.Inode)) ||
+      if (ReadElf(FileBackingPath(Interpreter).c_str(), Request.Interpreter, InterpreterInfo.Size,
+                  FileExtents(InterpreterInfo.Inode), Arena, Arena ? &Request.Program : nullptr) ||
           !Request.Interpreter.Interpreter.empty()) return -80; // ELIBBAD
       Request.Interpreter.Path = std::move(Interpreter);
       Request.Interpreter.Inode = InterpreterInfo.Inode;
       Request.Interpreter.Device = InterpreterInfo.Device;
     }
-    Task->PendingExec = std::move(Request);
+    // Reserve writable stack backing before publishing exec: if allocation fails,
+    // the caller and its sibling threads retain their current address space.
+    GuestAddressSpace Memory;
+    if (!InstallExecMappings(Memory, Request)) return -12;
+    const auto Stack = Memory.Allocate(MainStackSize, PF_R | PF_W);
+    if (!Stack) return -12;
+    Task->PendingExec = PendingExecutable {std::move(Request), std::move(Memory), Stack};
     Task->ExecBy = Current;
     return 0;
   }
@@ -6718,7 +6807,8 @@ private:
     SuspendPipePages(*Task, 0, UINT64_MAX, true);
     InitializeExecCPU(*Task, State);
     FlushViewsMappedBy(Task->Memory);
-    Task->Memory = {};
+    auto Candidate = std::move(*Task->PendingExec);
+    Task->Memory = std::move(Candidate.Memory);
     Task->Vmas = {};
     Task->RssPeak = 0;
     Task->LockFuture = false;
@@ -6728,7 +6818,7 @@ private:
     Task->ForkView->Resident = Task->PID;
     Task->RestorePending = false;
     Task->HeapStart = Task->HeapEnd = 0;
-    Task->Image = std::make_shared<ExecImage>(std::move(*Task->PendingExec));
+    Task->Image = std::make_shared<ExecImage>(std::move(Candidate.Image));
     Task->ExecutableInode = Task->Image->Inode;
     Task->ExecutablePath = Task->Image->ResolvedPath;
     {
@@ -6755,16 +6845,12 @@ private:
     Switch2Guest::ApplyExecCaps(Task->Creds, Image.EffectiveUID, Task->NoNewPrivileges, false, Image.EffectiveGID);
     Task->Creds.Uid[2] = Task->Creds.Uid[3] = Task->Creds.Uid[1];
     Task->Creds.Gid[2] = Task->Creds.Gid[3] = Task->Creds.Gid[1];
-    RegisterExecImage(*Task, Image);
+    TrackExecImage(*Task, Image);
     State.rip = Image.Interpreter.Entry ? Image.Interpreter.Entry : Image.Program.Entry;
-    const auto Base = CreateStack(MainStackSize);
-    if (!Base) {
-      Self->Exited = true;
-      return false;
-    }
+    TrackStack(Task->Vmas, Candidate.Stack, MainStackSize);
     ++Task->ExecGeneration;
     State.gregs[FEXCore::X86State::REG_RSP] =
-      InitialStack(Base, Image.Path, Image.Arguments, Image.Environment, &Image.Program, Image.Interpreter.Base);
+      InitialStack(Candidate.Stack, Image.Path, Image.Arguments, Image.Environment, &Image.Program, Image.Interpreter.Base);
     if (!AddThread(*Task->Context, State, PID, 0, PID, Self)) {
       Self->Exited = true;
       return false;
@@ -6815,12 +6901,19 @@ private:
     }
   }
 
-  void RegisterExecImage(GuestProcess& Process, const ExecImage& Image) {
+  static bool InstallExecMappings(GuestAddressSpace& Memory, ExecImage& Image) {
+    if (Image.Program.View) return Image.Program.View->InstallImage(Memory);
+    for (const auto* ELF : {&Image.Program, &Image.Interpreter}) {
+      for (const auto& Segment : ELF->GetSegments()) Memory.Register(Segment.Start, Segment.Size, Segment.Flags);
+    }
+    return true;
+  }
+
+  void TrackExecImage(GuestProcess& Process, const ExecImage& Image) {
     for (const auto* ELF : {&Image.Program, &Image.Interpreter}) {
       const bool Main = ELF == &Image.Program;
       const std::string_view Name = Main ? Image.ProgramPath : Image.Program.Interpreter;
       for (const auto& Segment : ELF->GetSegments()) {
-        Process.Memory.Register(Segment.Start, Segment.Size, Segment.Flags);
         RecordMapping(Segment.Start, Segment.Size, Segment.Start - ELF->Base, Name);
       }
       TrackElfSegments(Process, ELF->GetSegments(), ELF->Path, MappingName(ELF->Path, Name), ELF->Device, ELF->Inode, Main);
@@ -7237,7 +7330,7 @@ private:
     GuestITimerval New {};
     if (NewAddress) {
       if (Available(NewAddress, PF_R) < sizeof(New)) return Fault;
-      std::memcpy(&New, reinterpret_cast<const void*>(NewAddress), sizeof(New));
+      if (!CopyIn(NewAddress, &New, sizeof(New))) return Fault;
     }
     if (Which > 2) return Invalid;
     auto Valid = [](const GuestTimeval& Time) {
@@ -7282,7 +7375,7 @@ private:
     GuestSigevent Event {};
     if (EventAddress) {
       if (Available(EventAddress, PF_R) < sizeof(Event)) return Fault;
-      std::memcpy(&Event, reinterpret_cast<const void*>(EventAddress), sizeof(Event));
+      if (!CopyIn(EventAddress, &Event, sizeof(Event))) return Fault;
     }
     using Switch2Guest::ClockKind;
     const auto Clock = Switch2Guest::DecodeClock(static_cast<int32_t>(ClockId));
@@ -7352,7 +7445,7 @@ private:
     if (!NewAddress) return Invalid;
     GuestITimerspec New {};
     if (Available(NewAddress, PF_R) < sizeof(New)) return Fault;
-    std::memcpy(&New, reinterpret_cast<const void*>(NewAddress), sizeof(New));
+    if (!CopyIn(NewAddress, &New, sizeof(New))) return Fault;
     if (!ValidTimespec(New.Interval) || !ValidTimespec(New.Value)) return Invalid;
     auto* Timer = FindTimer(Id);
     if (!Timer) return Invalid;
@@ -7433,7 +7526,7 @@ private:
     constexpr uint64_t CancelOnSet = 2;
     GuestITimerspec New {};
     if (Available(NewAddress, PF_R) < sizeof(New)) return Fault;
-    std::memcpy(&New, reinterpret_cast<const void*>(NewAddress), sizeof(New));
+    if (!CopyIn(NewAddress, &New, sizeof(New))) return Fault;
     if ((Flags & ~(TimerAbsolute | CancelOnSet)) || !ValidTimespec(New.Interval) || !ValidTimespec(New.Value)) return Invalid;
     TimerFdState* State {};
     if (const auto Error = TimerFdOf(FD, State)) return Error;
@@ -7506,7 +7599,7 @@ private:
     if (MaskSize != sizeof(uint64_t)) return Invalid;
     uint64_t Mask {};
     if (Available(MaskAddress, PF_R) < sizeof(Mask)) return Fault;
-    std::memcpy(&Mask, reinterpret_cast<const void*>(MaskAddress), sizeof(Mask));
+    if (!CopyIn(MaskAddress, &Mask, sizeof(Mask))) return Fault;
     if (Flags & ~(AnonNonblock | AnonCloseOnExec)) return Invalid;
     Mask &= ~Unblockable;
     if (static_cast<int32_t>(FD) == -1) {
@@ -7563,7 +7656,7 @@ private:
     if (File.TimerFd && Command == SetTicks) {
       uint64_t Ticks {};
       if (Available(Argument, PF_R) < sizeof(Ticks)) return Fault;
-      std::memcpy(&Ticks, reinterpret_cast<const void*>(Argument), sizeof(Ticks));
+      if (!CopyIn(Argument, &Ticks, sizeof(Ticks))) return Fault;
       if (!Ticks) return Invalid;
       File.TimerFd->Ticks = Ticks;
       ++File.TimerFd->Changes;
@@ -7670,7 +7763,7 @@ private:
     EpollEvent Event {};
     if (Op != EpollCtlDel) {
       if (Available(EventAddress, PF_R) < sizeof(Event)) return Fault;
-      std::memcpy(&Event, reinterpret_cast<const void*>(EventAddress), sizeof(Event));
+      if (!CopyIn(EventAddress, &Event, sizeof(Event))) return Fault;
     }
     auto* Epoll = GetFile(EpFd);
     if (!Epoll || Epoll->PathOnly()) return BadFile;
@@ -7740,8 +7833,7 @@ private:
       [&](const EpollKey& Key) { const auto Target = Key.File.lock(); return Target ? ReadinessGeneration(*Target) : 0; });
     if (Count) {
       const auto Bytes = Count * sizeof(EpollEvent);
-      if (AccessiblePrefix(Events, Bytes, PF_W) != Bytes) return Fault;
-      std::memcpy(reinterpret_cast<void*>(Events), Ready.data(), Bytes);
+      if (!CopyOutBytes(Events, Ready.data(), Bytes)) return Fault;
       return static_cast<int64_t>(Count);
     }
     if (Duration == 0) return 0;
@@ -7938,7 +8030,7 @@ private:
     case 257: Hook.First = Subject(Args[0], Args[1], !(Args[2] & OpenNoFollow)); Hook.Flags = Args[2]; break;
     case 437: {
       uint64_t How {};
-      if (Available(Args[2], PF_R) >= sizeof(How)) std::memcpy(&How, reinterpret_cast<const void*>(Args[2]), sizeof(How));
+      ReadStruct(Args[2], How);
       Hook.First = Subject(Args[0], Args[1], !(How & OpenNoFollow));
       Hook.Flags = How;
       break;
@@ -8126,11 +8218,11 @@ private:
 
   // A NUL-terminated guest string, or the Linux error for it.
   struct GuestText {
-    std::string_view Value;
+    std::string Value;
     int64_t Error {};
     explicit operator bool() const { return !Error; }
-    const std::string_view& operator*() const { return Value; }
-    const std::string_view* operator->() const { return &Value; }
+    const std::string& operator*() const { return Value; }
+    const std::string* operator->() const { return &Value; }
   };
 
   // Like getname() and strncpy_from_user: the NUL must appear within
@@ -8171,11 +8263,13 @@ private:
   }
 
   GuestText GuestString(uint64_t Address, size_t Limit = GuestPathMax, int64_t TooLong = -36) const {
-    const auto* Data = reinterpret_cast<const char*>(Address);
-    const size_t Readable = std::min<size_t>(Available(Address, PF_R), Limit);
-    const auto* End = Readable ? static_cast<const char*>(std::memchr(Data, 0, Readable)) : nullptr;
-    if (End) return {std::string_view {Data, static_cast<size_t>(End - Data)}};
-    return {{}, Readable == Limit ? TooLong : Fault};
+    GuestText Text;
+    switch (Task->Memory.ReadString(Address, Limit, Text.Value)) {
+    case GuestAddressSpace::StringStatus::Complete: return Text;
+    case GuestAddressSpace::StringStatus::Fault: return {{}, Fault};
+    case GuestAddressSpace::StringStatus::TooLong: return {{}, TooLong};
+    }
+    return {{}, Fault};
   }
 
   static uint64_t VirtualInode(std::string_view Path) {
@@ -8200,7 +8294,7 @@ private:
     constexpr uint32_t Version1 = 0x19980330, Version2 = 0x20071026, Version3 = 0x20080522;
     uint32_t Version {};
     if (Available(Header, PF_R) < 8) return Fault;
-    std::memcpy(&Version, reinterpret_cast<const void*>(Header), sizeof(Version));
+    if (!CopyIn(Header, &Version, sizeof(Version))) return Fault;
     if (Version == Version1) return 1;
     if (Version == Version2 || Version == Version3) return 2;
     if (CopyOut(Header, Version3)) return Fault; // only the version word is written
@@ -8212,7 +8306,7 @@ private:
     if (Words < 0) return !Data && Words == Invalid ? 0 : Words;
     if (!Data) return 0;
     int32_t PID {};
-    std::memcpy(&PID, reinterpret_cast<const void*>(Header + 4), sizeof(PID));
+    if (!CopyIn(Header + 4, &PID, sizeof(PID))) return Fault;
     if (PID < 0) return Invalid;
     const GuestProcess* Target = Task;
     if (PID && static_cast<uint32_t>(PID) != PidOut(Task->PID) && static_cast<uint32_t>(PID) != PidOut(Current->TID)) {
@@ -8227,21 +8321,19 @@ private:
       Out[Word * 3 + 2] = static_cast<uint32_t>(C.CapInheritable >> (32 * Word));
     }
     const size_t Bytes = Words * 3 * sizeof(uint32_t);
-    if (Available(Data, PF_W) < Bytes) return Fault;
-    std::memcpy(reinterpret_cast<void*>(Data), Out.data(), Bytes);
-    return 0;
+    return CopyOutBytes(Data, Out.data(), Bytes) ? 0 : Fault;
   }
 
   int64_t SetCapabilities(uint64_t Header, uint64_t Data) {
     const auto Words = CapabilityWords(Header);
     if (Words < 0) return Words;
     int32_t PID {};
-    std::memcpy(&PID, reinterpret_cast<const void*>(Header + 4), sizeof(PID));
+    if (!CopyIn(Header + 4, &PID, sizeof(PID))) return Fault;
     if (PID && static_cast<uint32_t>(PID) != PidOut(Task->PID) && static_cast<uint32_t>(PID) != PidOut(Current->TID)) return -1;
     const size_t Bytes = Words * 3 * sizeof(uint32_t);
     if (!Data || Available(Data, PF_R) < Bytes) return Fault;
     std::array<uint32_t, 6> In {};
-    std::memcpy(In.data(), reinterpret_cast<const void*>(Data), Bytes);
+    if (!CopyIn(Data, In.data(), Bytes)) return Fault;
     // mk_kernel_cap: bits above CAP_LAST_CAP are dropped, not rejected.
     const auto Gather = [&](int Kind) {
       return (static_cast<uint64_t>(In[3 + Kind]) << 32 | In[Kind]) & Switch2Guest::CapFull;
@@ -8334,7 +8426,7 @@ private:
       if (Flags) return Invalid;
       uint32_t Action {};
       if (Available(Arguments, PF_R) < sizeof(Action)) return Fault;
-      std::memcpy(&Action, reinterpret_cast<const void*>(Arguments), sizeof(Action));
+      if (!CopyIn(Arguments, &Action, sizeof(Action))) return Fault;
       return Sc::ActionKnown(Action) && Action != Sc::RetUserNotif ? 0 : -95; // EOPNOTSUPP
     }
     case Sc::OpGetNotifSizes: return Flags ? Invalid : CopyOut(Arguments, Sc::NotifSizes {});
@@ -8351,13 +8443,13 @@ private:
     if (Available(Address, PF_R) < 16) return Fault;
     uint16_t Length {};
     uint64_t Pointer {};
-    std::memcpy(&Length, reinterpret_cast<const void*>(Address), sizeof(Length));
-    std::memcpy(&Pointer, reinterpret_cast<const void*>(Address + 8), sizeof(Pointer));
+    if (!CopyIn(Address, &Length, sizeof(Length))) return Fault;
+    if (!CopyIn(Address + 8, &Pointer, sizeof(Pointer))) return Fault;
     if (!Length || Length > Sc::MaxProgram) return Invalid;
     if (!Task->NoNewPrivileges && !Task->Creds.OwnCapable(CapSysAdmin)) return -13; // EACCES
     if (Available(Pointer, PF_R) < Length * sizeof(Sc::Insn)) return Fault;
     std::vector<Sc::Insn> Program(Length);
-    std::memcpy(Program.data(), reinterpret_cast<const void*>(Pointer), Length * sizeof(Sc::Insn));
+    if (!CopyIn(Pointer, Program.data(), Length * sizeof(Sc::Insn))) return Fault;
     if (!Sc::Validate(Program)) return Invalid;
     if (State.Mode == Sc::ModeStrict) return Invalid; // seccomp_may_assign_mode
     std::vector<GuestThread*> Others;
@@ -8393,7 +8485,7 @@ private:
       std::array<char, 16> Name {};
       const auto Size = AccessiblePrefix(Value, Name.size() - 1, PF_R);
       if (!Size) return Fault;
-      std::memcpy(Name.data(), reinterpret_cast<const void*>(Value), Size);
+      if (!CopyIn(Value, Name.data(), Size)) return Fault;
       Name[std::strlen(Name.data())] = 0;
       Task->Name = Name;
       return 0;
@@ -8474,7 +8566,7 @@ private:
     if (Bytes && AccessiblePrefix(Address, Bytes, Set ? PF_R : PF_W) < Bytes) return Fault;
     if (Set) {
       std::vector<uint32_t> New(Count);
-      if (Bytes) std::memcpy(New.data(), reinterpret_cast<const void*>(Address), Bytes);
+      if (!CopyIn(Address, New.data(), Bytes)) return Fault;
       if (std::ranges::find(New, UINT32_MAX) != New.end()) return Invalid;
       for (auto& Group : New) {
         const auto Kernel = KgidIn(Group);
@@ -8486,10 +8578,9 @@ private:
       return 0;
     }
     if (Bytes) {
-      auto* Out = reinterpret_cast<uint32_t*>(Address);
       for (size_t Index = 0; Index < Groups.size(); ++Index) {
         const uint32_t Value = GidOut(Groups[Index]);
-        std::memcpy(Out + Index, &Value, sizeof(Value));
+        if (CopyOut(Address + Index * sizeof(Value), Value)) return Fault;
       }
     }
     return Groups.size();
@@ -9365,7 +9456,7 @@ private:
       std::memcpy(Arg.data(), &Value, sizeof(Value));
     } else if ((IocDir(Command) & IocWrite) || Command == EVIOCGMASK) {
       if (AccessiblePrefix(Argument, Arg.size(), PF_R) < Arg.size()) return Fault;
-      if (!Arg.empty()) std::memcpy(Arg.data(), reinterpret_cast<const void*>(Argument), Arg.size());
+      if (!CopyIn(Argument, Arg.data(), Arg.size())) return Fault;
     }
 
     InputMask Mask {};
@@ -9382,7 +9473,7 @@ private:
         const auto Size = Get ? CodesSize : Mask.CodesSize;
         if (AccessiblePrefix(Mask.CodesPtr, Size, Get ? PF_W : PF_R) < Size) return Fault;
         Codes.resize(Mask.CodesSize);
-        if (!Get) std::memcpy(Codes.data(), reinterpret_cast<const void*>(Mask.CodesPtr), Codes.size());
+        if (!Get && !CopyIn(Mask.CodesPtr, Codes.data(), Codes.size())) return Fault;
         std::memcpy(Arg.data(), &Mask, sizeof(Mask));
       }
     }
@@ -9410,10 +9501,11 @@ private:
     }
     if (Copy) {
       if (AccessiblePrefix(Argument, Copy, PF_W) < Copy) return Fault;
-      std::memcpy(reinterpret_cast<void*>(Argument), Arg.data(), Copy);
+      CopyOutBytes(Argument, Arg.data(), Copy);
     }
     if (Command == EVIOCGMASK && CodesSize) {
-      auto* Out = reinterpret_cast<uint8_t*>(Mask.CodesPtr);
+      auto* Out = Task->Memory.Borrow(Mask.CodesPtr, CodesSize, PF_W);
+      if (!Out) return Fault;
       if (!Codes.empty()) std::memcpy(Out, Codes.data(), Codes.size());
       std::memset(Out + Codes.size(), 0, CodesSize - Codes.size());
     }
@@ -10377,7 +10469,8 @@ private:
     const uint64_t Limit = Kind == OpenFile::ProcWriter::Comm ? Target->Name.size() - 1 : 63;
     Count = std::min<uint64_t>(Count, Limit);
     if (Count && AccessiblePrefix(Address, Count, PF_R) < Count) return Fault;
-    const std::string_view Text {reinterpret_cast<const char*>(Address), static_cast<size_t>(Count)};
+    std::string Text(Count, '\0');
+    if (!CopyIn(Address, Text.data(), Text.size())) return Fault;
     if (Kind == OpenFile::ProcWriter::Comm) {
       // Only the process itself (its thread group) renames; another writer is accepted and ignored, as Linux does.
       if (Target->PID != Task->PID) return static_cast<int64_t>(Count);
@@ -10420,7 +10513,9 @@ private:
     if (Count && AccessiblePrefix(Address, Count, PF_R) < Count) return Fault;
     const auto* Node = KernelNode(File.Path);
     if (!Node || !Node->Data.Write) return -5; // the file went away (a removed device): EIO
-    const auto Result = Node->Data.Write(std::string_view {reinterpret_cast<const char*>(Address), static_cast<size_t>(Count)});
+    std::string Text(Count, '\0');
+    if (!CopyIn(Address, Text.data(), Text.size())) return Fault;
+    const auto Result = Node->Data.Write(Text);
     if (Result > 0) File.Offset += Result;
     return Result;
   }
@@ -10432,7 +10527,8 @@ private:
     if (Count && AccessiblePrefix(Address, Count, PF_R) < Count) return Fault;
     auto* Target = FindProcess(File.ProcWrite->PID);
     if (!Target) return -3;
-    const std::string_view Text {reinterpret_cast<const char*>(Address), static_cast<size_t>(Count)};
+    std::string Text(Count, '\0');
+    if (!CopyIn(Address, Text.data(), Text.size())) return Fault;
     auto& UserNs = *Target->Ns.User;
     const auto Result = File.ProcWrite->Kind == 2 ? Ns::WriteSetgroups(UserNs, File.Offset, Text)
                                                   : Ns::WriteIdMap(UserNs, File.ProcWrite->Kind == 1, File.ProcWrite->Opener, SubjectOf(*Task), File.Offset, Text);
@@ -10901,12 +10997,12 @@ private:
       if (Format == TimeInput::Seconds) {
         int64_t Seconds[2];
         if (AccessiblePrefix(Values, sizeof(Seconds), PF_R) != sizeof(Seconds)) return Fault;
-        std::memcpy(Seconds, reinterpret_cast<const void*>(Values), sizeof(Seconds));
+        if (!CopyIn(Values, Seconds, sizeof(Seconds))) return Fault;
         Times[0] = {Seconds[0], 0};
         Times[1] = {Seconds[1], 0};
       } else {
         if (AccessiblePrefix(Values, sizeof(Times), PF_R) != sizeof(Times)) return Fault;
-        std::memcpy(Times, reinterpret_cast<const void*>(Values), sizeof(Times));
+        if (!CopyIn(Values, Times, sizeof(Times))) return Fault;
         for (auto& Stamp : Times) {
           if (Format == TimeInput::Microseconds) {
             if (Stamp.Nanoseconds < 0 || Stamp.Nanoseconds >= 1'000'000) return Invalid;
@@ -10990,7 +11086,6 @@ private:
     Count = static_cast<uint32_t>(Count);
     size_t Used {};
     const auto AvailableOutput = Available(Output, PF_W);
-    auto* Bytes = reinterpret_cast<char*>(Output);
     if (File->RemovedDirectory) return -2;
     if (!File->DirectorySnapshot) {
       std::vector<DirectoryEntry> Entries { {".", true}, {"..", true} };
@@ -11124,8 +11219,14 @@ private:
       const auto Inode = Entry.Inode ? Entry.Inode :
                          ShmEntry && ShmFiles.contains(*ShmEntry) ? ShmFiles.find(*ShmEntry)->second.Inode :
                          VirtualMount(Path) ? VirtualInode(std::string_view(Path).substr(RootPath.size())) : SdInode(Path);
+      auto* EntryBytes = Task->CheckedMemory
+        ? reinterpret_cast<char*>(Task->Memory.Borrow(Output + Used, Length, PF_W))
+        : reinterpret_cast<char*>(Output + Used);
+      if (!EntryBytes) {
+        if (!Used) return Fault;
+        break;
+      }
       const uint64_t Next = ++File->Offset;
-      auto* EntryBytes = Bytes + Used;
       std::memset(EntryBytes, 0, Length);
       std::memcpy(EntryBytes, &Inode, 8);
       std::memcpy(EntryBytes + 8, &Next, 8);
@@ -11205,8 +11306,8 @@ private:
     const auto Text = WorkingDirectoryText(*Task);
     const auto Bytes = Text.size() + 1;
     if (Size < Bytes) return -34;
-    if (Available(Output, PF_W) < Bytes) return Fault;
-    std::memcpy(reinterpret_cast<void*>(Output), Text.c_str(), Bytes);
+    if (AccessiblePrefix(Output, Bytes, PF_W) < Bytes ||
+        Task->Memory.CopyToProcess(Output, Text.c_str(), Bytes, true) != Bytes) return Fault;
     return Bytes;
   }
 
@@ -12454,8 +12555,8 @@ private:
     if (!SyntheticTarget.empty()) Target = &SyntheticTarget;
     if (!Target) return Name->empty() ? -2 : Invalid;
     const auto Bytes = std::min<uint64_t>(Capacity, Target->size());
-    if (Available(Output, PF_W) < Bytes) return Fault;
-    std::memcpy(reinterpret_cast<void*>(Output), Target->data(), Bytes);
+    if (AccessiblePrefix(Output, Bytes, PF_W) < Bytes) return Fault;
+    if (Task->Memory.CopyToProcess(Output, Target->data(), Bytes, true) != Bytes) return Fault;
     return Bytes;
   }
 
@@ -12867,7 +12968,7 @@ private:
     const bool Query = Command == 5 || Command == 36;
     const bool Blocking = Command == 7 || Command == 38;
     if (AccessiblePrefix(Address, sizeof(Request), PF_R) != sizeof(Request)) return Fault;
-    std::memcpy(&Request, reinterpret_cast<const void*>(Address), sizeof(Request));
+    if (!CopyIn(Address, &Request, sizeof(Request))) return Fault;
     if (Request.Type < ReadLock || Request.Type > Unlock ||
         (Query && Request.Type == Unlock) || (OFD && Request.PID)) return Invalid;
 
@@ -12916,7 +13017,7 @@ private:
       }
       if (Locks.empty()) RecordLocks.erase(File.Inode);
       if (AccessiblePrefix(Address, sizeof(Request), PF_W) != sizeof(Request)) return Fault;
-      std::memcpy(reinterpret_cast<void*>(Address), &Request, sizeof(Request));
+      CopyOutBytes(Address, &Request, sizeof(Request));
       return 0;
     }
     if (Conflict != Locks.end()) {
@@ -13934,7 +14035,7 @@ private:
     if ((!Decodable && !(Flags & Fid)) || (Flags & Connectable)) return -95;
     struct { uint32_t Bytes; int32_t Type; } Header {};
     if (AccessiblePrefix(Handle, sizeof(Header), PF_R) != sizeof(Header)) return Fault;
-    std::memcpy(&Header, reinterpret_cast<const void*>(Handle), sizeof(Header));
+    if (!CopyIn(Handle, &Header, sizeof(Header))) return Fault;
     if (Header.Bytes > 128) return Invalid;
     const uint32_t Needed = 12;
     std::array<uint32_t, 3> Words {static_cast<uint32_t>(Info.Inode), static_cast<uint32_t>(Info.Inode >> 32), 0};
@@ -13957,8 +14058,8 @@ private:
     else if (Unique) CopyOut(MountID, ReportedMount);
     else CopyOut(MountID, static_cast<int32_t>(ReportedMount));
     if (Available(Handle, PF_W) < sizeof(Header) + Copied) return Fault;
-    std::memcpy(reinterpret_cast<void*>(Handle), &Header, sizeof(Header));
-    std::memcpy(reinterpret_cast<void*>(Handle + sizeof(Header)), Words.data(), Copied);
+    if (CopyOut(Handle, Header)) return Fault;
+    if (Copied && !CopyOutBytes(Handle + sizeof(Header), Words.data(), Copied)) return Fault;
     return Result;
   }
 
@@ -13974,14 +14075,14 @@ private:
     if (!Task->Creds.Capable(CapDacReadSearch)) return -1;
     struct { uint32_t Bytes; int32_t Type; } Header {};
     if (AccessiblePrefix(Handle, sizeof(Header), PF_R) != sizeof(Header)) return Fault;
-    std::memcpy(&Header, reinterpret_cast<const void*>(Handle), sizeof(Header));
+    if (!CopyIn(Handle, &Header, sizeof(Header))) return Fault;
     if (Header.Bytes > 128 || !Header.Bytes) return Invalid;
     if (Header.Type < 0 || (static_cast<uint32_t>(Header.Type) & 0xffff0000u & ~(HandleConnectable | HandleDirectory))) {
       return Invalid;
     }
     if (AccessiblePrefix(Handle + sizeof(Header), Header.Bytes, PF_R) != Header.Bytes) return Fault;
     std::array<uint32_t, 32> Words {};
-    std::memcpy(Words.data(), reinterpret_cast<const void*>(Handle + sizeof(Header)), Header.Bytes);
+    if (!CopyIn(Handle + sizeof(Header), Words.data(), Header.Bytes)) return Fault;
     if (!SdMount || (Header.Type & 0xffff) != HandleInoGen || Header.Bytes < 12 || Words[0]) return -116; // ESTALE
     const auto Inode = Words[1] | static_cast<uint64_t>(Words[2]) << 32;
     if (IsUnlinked(Inode)) return -116;
@@ -14289,7 +14390,7 @@ private:
     InstallSocket(First, std::move(A), Type);
     InstallSocket(Second, std::move(B), Type);
     const uint32_t FDs[] {static_cast<uint32_t>(First), static_cast<uint32_t>(Second)};
-    std::memcpy(reinterpret_cast<void*>(Output), FDs, sizeof(FDs));
+    CopyOutBytes(Output, FDs, sizeof(FDs));
     return 0;
   }
 
@@ -14310,7 +14411,7 @@ private:
     if (Size < 0 || Size > 128) return Invalid;
     if (Size && Available(Address, PF_R) < static_cast<size_t>(Size)) return Fault;
     uint16_t Family {};
-    if (Size >= 2) std::memcpy(&Family, reinterpret_cast<const void*>(Address), sizeof(Family));
+    if (Size >= 2 && !ReadStruct(Address, Family)) return Fault;
     if (AllowUnspec && Size >= 2 && Family == 0) {
       Out.Unspec = true;
       return 0;
@@ -14322,7 +14423,9 @@ private:
       return 0;
     }
     if (static_cast<size_t>(Size) > SocketAddressMax) return Invalid;
-    const auto* Path = reinterpret_cast<const char*>(Address) + 2;
+    std::array<char, SocketAddressMax> Raw {};
+    if (!CopyIn(Address + 2, Raw.data(), Size - 2)) return Fault;
+    const auto* Path = Raw.data();
     Out.Abstract = Path[0] == 0;
     Out.Name.assign(Path, Out.Abstract ? static_cast<size_t>(Size) - 2 : strnlen(Path, static_cast<size_t>(Size) - 2));
     return 0;
@@ -14351,11 +14454,11 @@ private:
   int64_t WriteSocketAddress(uint64_t Address, uint64_t Length, std::span<const uint8_t> Bytes) {
     if (Available(Length, PF_R | PF_W) < sizeof(uint32_t)) return Fault;
     uint32_t Space {};
-    std::memcpy(&Space, reinterpret_cast<const void*>(Length), sizeof(Space));
+    if (!ReadStruct(Length, Space)) return Fault;
     if (static_cast<int32_t>(Space) < 0) return Invalid;
     const auto Copy = std::min<size_t>(Space, Bytes.size());
     if (Copy && Available(Address, PF_W) < Copy) return Fault;
-    if (Copy) std::memcpy(reinterpret_cast<void*>(Address), Bytes.data(), Copy);
+    if (Copy && !CopyOutBytes(Address, Bytes.data(), Copy)) return Fault;
     return CopyOut(Length, static_cast<uint32_t>(Bytes.size()));
   }
 
@@ -14364,7 +14467,7 @@ private:
     if (!Address) return 0;
     if (Available(Length, PF_R | PF_W) < 4) return Fault;
     uint32_t Space {};
-    std::memcpy(&Space, reinterpret_cast<const void*>(Length), 4);
+    if (!CopyIn(Length, &Space, 4)) return Fault;
     if (static_cast<int32_t>(Space) < 0) return Invalid;
     return Available(Address, PF_W) >= std::min(Space, 2u) ? 0 : Fault;
   }
@@ -14703,13 +14806,16 @@ private:
   // clipped to MAX_RW_COUNT as Linux does.
   int64_t ReadVectors(const LinuxMessage& Message, bool Writing, SocketIo& Io) {
     if (Message.VectorCount > UioMaxIov) return -90;
-    if (Message.VectorCount && Available(Message.Vectors, PF_R) < Message.VectorCount * sizeof(SocketVector)) return Fault;
     Io.Vectors.resize(Message.VectorCount);
-    if (!Io.Vectors.empty()) std::memcpy(Io.Vectors.data(), reinterpret_cast<const void*>(Message.Vectors), Io.Vectors.size() * sizeof(SocketVector));
+    if (!CopyIn(Message.Vectors, Io.Vectors.data(), Io.Vectors.size() * sizeof(SocketVector))) return Fault;
     Io.Total = 0;
     for (auto& Vector : Io.Vectors) {
       Vector.Length = std::min<uint64_t>(Vector.Length, MaxRWCount - Io.Total);
-      if (Vector.Length && Available(Vector.Base, Writing ? PF_W : PF_R) < Vector.Length) return Fault;
+      if (Vector.Length) {
+        auto* Host = Task->Memory.Borrow(Vector.Base, Vector.Length, Writing ? PF_W : PF_R);
+        if (!Host) return Fault;
+        Vector.Base = reinterpret_cast<uint64_t>(Host);
+      }
       Io.Total += Vector.Length;
     }
     return 0;
@@ -14770,24 +14876,24 @@ private:
     if (Io.ControlLength > Available(Io.Control, PF_R)) return Fault;
     constexpr size_t Alignment = 8;
     for (size_t Offset = 0; Io.ControlLength - Offset >= sizeof(LinuxControl);) {
-      const auto* Data = reinterpret_cast<const char*>(Io.Control + Offset);
       LinuxControl Header {};
-      std::memcpy(&Header, Data, sizeof(Header));
+      if (!ReadStruct(Io.Control + Offset, Header)) return Fault;
       if (Header.Length < sizeof(Header) || Header.Length > Io.ControlLength - Offset) return Invalid;
+      const auto Data = Io.Control + Offset + sizeof(Header);
       if (Header.Level == 1) {
         if (Header.Type == 1) {
           const auto Count = (Header.Length - sizeof(Header)) / sizeof(int32_t);
           if (Count > 253 - Out.Files.size()) return Invalid;
           for (size_t Index = 0; Index < Count; ++Index) {
             int32_t FD {};
-            std::memcpy(&FD, Data + sizeof(Header) + Index * sizeof(FD), sizeof(FD));
+            if (!ReadStruct(Data + Index * sizeof(FD), FD)) return Fault;
             if (!GetFile(FD)) return BadFile;
             Out.Files.push_back(Descriptors().Files[FD]);
           }
         } else if (Header.Type == 2) {
           if (Header.Length != sizeof(Header) + sizeof(int32_t) * 3) return Invalid;
           int32_t Parts[3];
-          std::memcpy(Parts, Data + sizeof(Header), sizeof(Parts));
+          if (!CopyIn(Data, Parts, sizeof(Parts))) return Fault;
           // scm_check_creds: the claimed pid, uid and gid are of the caller's namespaces.
           const auto& Creds = Task->Creds;
           const auto ClaimedUid = KuidIn(static_cast<uint32_t>(Parts[1])), ClaimedGid = KgidIn(static_cast<uint32_t>(Parts[2]));
@@ -14826,8 +14932,8 @@ private:
       Length = Left;
     }
     const LinuxControl Header {Length, Level, Type};
-    std::memcpy(reinterpret_cast<void*>(Writer.Address + Writer.Used), &Header, sizeof(Header));
-    std::memcpy(reinterpret_cast<void*>(Writer.Address + Writer.Used + sizeof(Header)), Data, Length - sizeof(Header));
+    CopyOutBytes(Writer.Address + Writer.Used, &Header, sizeof(Header));
+    CopyOutBytes(Writer.Address + Writer.Used + sizeof(Header), Data, Length - sizeof(Header));
     Writer.Used += std::min<uint64_t>((Length + 7) & ~uint64_t {7}, Left);
   }
 
@@ -15113,7 +15219,7 @@ private:
     if (Size < 0 || Size > 128) return Invalid;
     if (Size && Available(Address, PF_R) < static_cast<size_t>(Size)) return Fault;
     uint8_t Raw[128] {};
-    if (Size) std::memcpy(Raw, reinterpret_cast<const void*>(Address), static_cast<size_t>(Size));
+    if (Size && !CopyIn(Address, Raw, static_cast<size_t>(Size))) return Fault;
     const uint16_t Family = Size >= 2 ? static_cast<uint16_t>(Raw[0] | Raw[1] << 8) : 0xffff;
     if (AllowUnspec && Size >= 2 && Family == 0) {
       Out.Unspec = true;
@@ -15598,7 +15704,7 @@ private:
       if (Opt != 25 && static_cast<size_t>(OptLen) < Need) return Invalid;
       const auto Read = Opt == 25 ? Need : std::min<size_t>(Need, sizeof(Raw));
       if (Read && Available(Value, PF_R) < Read) return Fault;
-      if (Read) std::memcpy(Raw, reinterpret_cast<const void*>(Value), Read);
+      if (Read && !CopyIn(Value, Raw, Read)) return Fault;
       if (const auto Result = StoreEmulated(Socket.Extra, Lvl, Opt, Raw, Read); Result != Unhandled) return Result;
       const auto Result = Switch2Guest::SetSocketOption(Socket, Opt, Raw, static_cast<size_t>(OptLen), Task->Creds.Capable(CapNetAdmin));
       if (Result != 0) return Result;
@@ -15606,7 +15712,7 @@ private:
       return ForwardInetOption(Socket, Lvl, Opt, Raw, Read);
     }
     if (Size && Available(Value, PF_R) < Size) return Fault;
-    if (Size) std::memcpy(Raw, reinterpret_cast<const void*>(Value), Size);
+    if (Size && !CopyIn(Value, Raw, Size)) return Fault;
     if (Lvl == LinuxIpprotoIp && (Opt == 1 || Opt == 2)) {
       // ip_setsockopt reads an int, or one byte when optlen is 1 to 3 (0 when
       // optlen is 0). IP_TTL needs optlen >= 1 and -1 or 1..255 (-1 is the
@@ -15782,7 +15888,7 @@ private:
     using namespace Switch2Guest::Inet;
     if (Available(Length, PF_R | PF_W) < sizeof(int32_t)) return Fault;
     int32_t Space {};
-    std::memcpy(&Space, reinterpret_cast<const void*>(Length), sizeof(Space));
+    if (!CopyIn(Length, &Space, sizeof(Space))) return Fault;
     if (Space < 0) return Invalid;
     const auto Lvl = static_cast<int32_t>(Level);
     // ip_getsockopt and tcp_getsockopt: a level the protocol does not have is EOPNOTSUPP.
@@ -15794,7 +15900,7 @@ private:
     const size_t Size = Large.empty() ? Option.Size : Large.size();
     const auto Copy = std::min<size_t>(static_cast<size_t>(Space), Size);
     if (Copy && Available(Value, PF_W) < Copy) return Fault;
-    if (Copy) std::memcpy(reinterpret_cast<void*>(Value), Data, Copy);
+    if (Copy && !CopyOutBytes(Value, Data, Copy)) return Fault;
     return CopyOut(Length, static_cast<uint32_t>(Copy));
   }
 
@@ -15895,9 +16001,10 @@ private:
       if (const auto Result = CheckSocketAddress(PeerAddress, PeerLength); Result) return Result;
     }
     Count = std::min<uint64_t>(Count, MaxRWCount);
-    if (Count && Available(Address, Write ? PF_R : PF_W) < Count) return Fault;
+    auto* Host = Task->Memory.Borrow(Address, Count, Write ? PF_R : PF_W);
+    if (Count && !Host) return Fault;
     SocketIo Io;
-    Io.Vectors.push_back({Address, Count});
+    Io.Vectors.push_back({reinterpret_cast<uint64_t>(Host), Count});
     Io.Total = Count;
     if (Write) {
       Io.Name = PeerAddress;
@@ -15922,8 +16029,8 @@ private:
     auto* File = LookupSocket(FD, Error);
     if (!File) return Error;
     LinuxMessage Message {};
-    if (Available(Address, Send ? PF_R : PF_R | PF_W) < sizeof(Message)) return Fault;
-    std::memcpy(&Message, reinterpret_cast<const void*>(Address), sizeof(Message));
+    if (!Send && AccessiblePrefix(Address, sizeof(Message), PF_W) != sizeof(Message)) return Fault;
+    if (!CopyIn(Address, &Message, sizeof(Message))) return Fault;
     SocketIo Io;
     if (const auto Result = ReadVectors(Message, !Send, Io); Result) return Result;
     Io.Name = Message.Name;
@@ -15945,7 +16052,7 @@ private:
     const auto PutName = [&](const uint8_t* Data, size_t Size) {
       const auto Count = std::min<size_t>(NameSpace, Size);
       if (Count && Available(Message.Name, PF_W) < Count) return false;
-      std::memcpy(reinterpret_cast<void*>(Message.Name), Data, Count);
+      if (Count && !CopyOutBytes(Message.Name, Data, Count)) return false;
       Message.NameLength = static_cast<uint32_t>(Size);
       return true;
     };
@@ -16067,7 +16174,7 @@ private:
     if (static_cast<size_t>(OptLen) < Need) return Invalid;
     uint8_t Raw[16] {};
     if (Available(Value, PF_R) < Need) return Fault;
-    std::memcpy(Raw, reinterpret_cast<const void*>(Value), Need);
+    if (!CopyIn(Value, Raw, Need)) return Fault;
     const auto Result = Switch2Guest::SetSocketOption(*File->Socket, Option, Raw, OptLen, Task->Creds.Capable(CapNetAdmin));
     if (Result == 0) ++IOEpoch;
     return Result;
@@ -16082,7 +16189,7 @@ private:
     if (static_cast<int32_t>(Level) != 1) return -95;
     if (Available(Length, PF_R | PF_W) < sizeof(int32_t)) return Fault;
     int32_t Space {};
-    std::memcpy(&Space, reinterpret_cast<const void*>(Length), sizeof(Space));
+    if (!CopyIn(Length, &Space, sizeof(Space))) return Fault;
     if (Space < 0) return Invalid;
     auto& Socket = *File->Socket;
     Switch2Guest::OptionValue Option;
@@ -16114,8 +16221,7 @@ private:
         CopyOut(Length, Needed);
         return -34;
       }
-      if (Needed && Available(Value, PF_W) < Needed) return Fault;
-      if (Needed) std::memcpy(reinterpret_cast<void*>(Value), Socket.PeerGroups.data(), Needed);
+      if (Needed && !CopyOutBytes(Value, Socket.PeerGroups.data(), Needed)) return Fault;
       return CopyOut(Length, Needed);
     }
     case SockOpt::PeerPidfd: {
@@ -16133,8 +16239,7 @@ private:
       break;
     }
     const auto Copy = std::min<size_t>(static_cast<size_t>(Space), Option.Size);
-    if (Copy && Available(Value, PF_W) < Copy) return Fault;
-    if (Copy) std::memcpy(reinterpret_cast<void*>(Value), Option.Data.data(), Copy);
+    if (Copy && !CopyOutBytes(Value, Option.Data.data(), Copy)) return Fault;
     return CopyOut(Length, static_cast<uint32_t>(Copy));
   }
 
@@ -16168,7 +16273,7 @@ private:
     if (Size != sizeof(uint64_t)) return Invalid;
     uint64_t Value {};
     if (Available(Address, PF_R) < sizeof(Value)) return Fault;
-    std::memcpy(&Value, reinterpret_cast<const void*>(Address), sizeof(Value));
+    if (!CopyIn(Address, &Value, sizeof(Value))) return Fault;
     Mask = Value;
     return 0;
   }
@@ -16219,9 +16324,9 @@ private:
     if (Interactive) PollTerminalInput();
     int64_t ReadyCount {};
     for (size_t Index = 0; Index < Count; ++Index) {
-      auto* Position = reinterpret_cast<void*>(Address + Index * sizeof(PollFD));
+      const auto Position = Address + Index * sizeof(PollFD);
       PollFD Entry {};
-      std::memcpy(&Entry, Position, sizeof(Entry));
+      if (!ReadStruct(Position, Entry)) return Fault;
       Entry.Revents = 0;
       if (Entry.FD >= 0) {
         const auto* File = GetFile(Entry.FD);
@@ -16230,7 +16335,7 @@ private:
         else Entry.Revents = static_cast<int16_t>(Readiness(*File, static_cast<uint16_t>(Entry.Events)) & (static_cast<uint16_t>(Entry.Events) | 0x18));
       }
       ReadyCount += Entry.Revents != 0;
-      std::memcpy(Position, &Entry, sizeof(Entry));
+      if (!WriteStruct(Position, Entry)) return Fault;
     }
     if (ReadyCount || Duration == 0) return ReadyCount;
     if (Duration) {
@@ -16296,7 +16401,7 @@ private:
     if (Timeout) {
       GuestTimeval Value {};
       if (Available(Timeout, PF_R) < sizeof(Value)) return Fault;
-      std::memcpy(&Value, reinterpret_cast<const void*>(Timeout), sizeof(Value));
+      if (!CopyIn(Timeout, &Value, sizeof(Value))) return Fault;
       // poll_select_set_timeout after normalizing the microseconds.
       const GuestTimespec Time {Value.Seconds + Value.Microseconds / 1'000'000, Value.Microseconds % 1'000'000 * 1000};
       if (!ValidTimespec(Time)) return Invalid;
@@ -16314,7 +16419,7 @@ private:
     if (SigData) {
       uint64_t SignalMaskArgs[2];
       if (Available(SigData, PF_R) < sizeof(SignalMaskArgs)) return Fault;
-      std::memcpy(SignalMaskArgs, reinterpret_cast<const void*>(SigData), sizeof(SignalMaskArgs));
+      if (!CopyIn(SigData, SignalMaskArgs, sizeof(SignalMaskArgs))) return Fault;
       if (const auto Error = ReadWaitMask(SignalMaskArgs[0], SignalMaskArgs[1], WaitMask)) return Error;
     }
     InstallWaitMask(WaitMask);
@@ -16336,7 +16441,7 @@ private:
     for (size_t Set = 0; Set < Requested.size(); ++Set) {
       if (!Addresses[Set] || !Size) continue;
       if (Available(Addresses[Set], PF_R | PF_W) < Size) return Fault;
-      std::memcpy(Requested[Set].data(), reinterpret_cast<const void*>(Addresses[Set]), Size);
+      if (!CopyIn(Addresses[Set], Requested[Set].data(), Size)) return Fault;
     }
     if (Duration && !Current->Deadline) Current->Deadline = AddDeadline(MonotonicNs(), *Duration);
     if (Interactive) PollTerminalInput();
@@ -16361,18 +16466,26 @@ private:
     const auto Now = MonotonicNs();
     if (ReadyCount || (Duration && Now >= Current->Deadline) || TerminalClosed) {
       for (size_t Set = 0; Set < ReadySets.size(); ++Set) {
-        if (Addresses[Set] && Size) std::memcpy(reinterpret_cast<void*>(Addresses[Set]), ReadySets[Set].data(), Size);
+        if (Addresses[Set] && Size && !CopyOutBytes(Addresses[Set], ReadySets[Set].data(), Size)) return Fault;
       }
       return ReadyCount;
     }
     return BlockPoll();
   }
 
+  bool CopyIn(uint64_t Address, void* Destination, size_t Size) const {
+    return !Size || (IsGuestUserRange(Address, Size) &&
+                     Task->Memory.CopyFromProcess(Address, Destination, Size, true) == Size);
+  }
+
+  bool CopyOutBytes(uint64_t Address, const void* Source, size_t Size) {
+    return IsGuestUserRange(Address, Size) && AccessiblePrefix(Address, Size, PF_W) == Size &&
+           Task->Memory.CopyToProcess(Address, Source, Size, true) == Size;
+  }
+
   template<typename T>
   int64_t CopyOut(uint64_t Address, const T& Value) {
-    if (Available(Address, PF_W) < sizeof(Value)) return Fault;
-    std::memcpy(reinterpret_cast<void*>(Address), &Value, sizeof(Value));
-    return 0;
+    return CopyOutBytes(Address, &Value, sizeof(Value)) ? 0 : Fault;
   }
 
   // A default terminate or core action kills every thread of the current
@@ -16607,8 +16720,7 @@ private:
   int64_t QueueSignalInfo(uint64_t TGID, uint64_t TID, uint64_t Signal, uint64_t Address, bool ThreadDirected) {
     if (ThreadDirected && (static_cast<int32_t>(TGID) <= 0 || static_cast<int32_t>(TID) <= 0)) return Invalid;
     SigInfo Info;
-    if (Available(Address, PF_R) < sizeof(Info)) return Fault;
-    std::memcpy(&Info, reinterpret_cast<const void*>(Address), sizeof(Info));
+    if (!ReadStruct(Address, Info)) return Fault;
     if ((Info.Code >= 0 || Info.Code == SiTkill) && static_cast<uint32_t>(TID) != PidOut(Current->TID)) return -1;
     Info.Signo = static_cast<int32_t>(Signal);
     const auto Saved = std::exchange(RawSigInfo, true);
@@ -16637,8 +16749,7 @@ private:
     if (Size > sizeof(uint64_t)) return Invalid;
     const auto Pending = (Current->Pending.Set() | Task->SharedPending.Set()) & Current->SignalMask;
     if (Available(Address, PF_W) < Size) return Fault;
-    std::memcpy(reinterpret_cast<void*>(Address), &Pending, Size);
-    return 0;
+    return Task->Memory.CopyToProcess(Address, &Pending, Size, true) == Size ? 0 : Fault;
   }
 
   // pause and rt_sigsuspend wait until delivery interrupts them (EINTR).
@@ -16650,8 +16761,7 @@ private:
   int64_t SuspendGuest(uint64_t Address, uint64_t Size) {
     if (Size != sizeof(uint64_t)) return Invalid;
     uint64_t Mask {};
-    if (Available(Address, PF_R) < sizeof(Mask)) return Fault;
-    std::memcpy(&Mask, reinterpret_cast<const void*>(Address), sizeof(Mask));
+    if (!ReadStruct(Address, Mask)) return Fault;
     if (!Current->SuspendMask) {
       Current->SuspendMask = Current->SignalMask;
       Current->SignalMask = Mask & ~Unblockable;
@@ -16662,8 +16772,7 @@ private:
   int64_t TimedWaitSignal(uint64_t SetAddress, uint64_t InfoAddress, uint64_t Timeout, uint64_t Size) {
     if (Size != sizeof(uint64_t)) return Invalid;
     uint64_t Set {};
-    if (Available(SetAddress, PF_R) < sizeof(Set)) return Fault;
-    std::memcpy(&Set, reinterpret_cast<const void*>(SetAddress), sizeof(Set));
+    if (!ReadStruct(SetAddress, Set)) return Fault;
     Set &= ~Unblockable;
     uint64_t Duration {};
     if (Timeout && Available(Timeout, PF_R) < 2 * sizeof(int64_t)) return Fault;
@@ -16719,6 +16828,7 @@ private:
     case WaitKind::Sleep: InterruptSleep(Thread); break;
     case WaitKind::Vfork: break; // vfork already returned the child's pid
     case WaitKind::Futex:
+      Thread.ClearFutexKeys();
       // The wait already advanced rip; RAX still holds the syscall number.
       // LOCK_PI and WAIT_REQUEUE_PI before the requeue restart unconditionally
       // (-ERESTARTNOINTR, verified natively); a WAIT_REQUEUE_PI waiter already
@@ -16744,7 +16854,7 @@ private:
         if (const auto Partial = std::exchange(Thread.StreamProgress, 0)) {
           const auto Length = static_cast<uint32_t>(Partial);
           if (Available(Thread.BatchEntry, PF_W) >= sizeof(Length)) {
-            std::memcpy(reinterpret_cast<void*>(Thread.BatchEntry), &Length, sizeof(Length));
+            CopyOutBytes(Thread.BatchEntry, &Length, sizeof(Length));
             ++Messages;
           }
         }
@@ -16815,7 +16925,24 @@ private:
                        std::pair {X87FLAG_C3_LOC, 14}};
   }();
 
-  bool EnterSignalHandler(CoreFrame* Frame, const SigInfo& Info) {
+  void DeliverSynchronousFault(CoreFrame* Frame) {
+    const auto Fault = std::exchange(Frame->SynchronousFaultData, {});
+    if (Current->Exited) return;
+    const auto Signal = Fault.Signal;
+    const auto Handler = Task->SignalActions[Signal - 1][0];
+    // Linux forces SIG_DFL if the faulting thread blocks or ignores a synchronous signal.
+    if ((Current->SignalMask & SignalBit(Signal)) || Handler == SigIgnore || Handler == SigDefault) {
+      TerminateForSignal(Signal);
+      return;
+    }
+
+    auto Info = MakeSigInfo(Signal, Fault.si_code);
+    Info.Fault.Address = Signal == SigIll ? Frame->State.rip : Fault.FaultAddress;
+    if (!EnterSignalHandler(Frame, Info, &Fault)) TerminateForSignal(SigSegv);
+  }
+
+  bool EnterSignalHandler(CoreFrame* Frame, const SigInfo& Info,
+                          const CoreFrame::SynchronousFaultDataStruct* Fault = nullptr) {
     using namespace FEXCore::X86State;
     auto& State = Frame->State;
     const auto Signal = static_cast<uint32_t>(Info.Signo);
@@ -16841,6 +16968,11 @@ private:
     for (size_t I = 0; I < SignalRegisters.size(); ++I) Context.Registers[I] = State.gregs[SignalRegisters[I]];
     Context.Registers[16] = State.rip;
     Context.Registers[17] = Current->Core->CTX->ReconstructCompactedEFLAGS(Current->Core, false, nullptr, 0);
+    if (Fault) {
+      Context.Registers[19] = Fault->err_code;
+      Context.Registers[20] = Fault->TrapNo;
+      if (Fault->TrapNo == X86_TRAPNO_PF) Context.Registers[22] = Fault->FaultAddress;
+    }
     Context.FP = Address + offsetof(GuestSignalFrame, FP);
     std::array<__uint128_t, 16> XMM {}, YMM {};
     Current->Core->CTX->ReconstructXMMRegisters(Current->Core, XMM.data(), YMM.data());
@@ -16873,10 +17005,9 @@ private:
     using namespace FEXCore::X86State;
     if (Current->SignalFrames.empty()) return false;
     const auto& Saved = Current->SignalFrames.back();
-    if (Frame->State.gregs[REG_RSP] != Saved.FrameAddress + 8 ||
-        Available(Saved.FrameAddress, PF_R) < sizeof(GuestSignalFrame)) return false;
+    if (Frame->State.gregs[REG_RSP] != Saved.FrameAddress + 8) return false;
     GuestSignalFrame Guest {};
-    std::memcpy(&Guest, reinterpret_cast<const void*>(Saved.FrameAddress), sizeof(Guest));
+    if (!CopyIn(Saved.FrameAddress, &Guest, sizeof(Guest))) return false;
     auto& State = Frame->State;
     std::array<__uint128_t, 16> XMM {};
     std::memcpy(XMM.data(), Guest.FP.XMM, sizeof(XMM));
@@ -16903,8 +17034,7 @@ private:
     auto& Action = Task->SignalActions[Number - 1];
     auto New = Action;
     if (Input) {
-      if (Available(Input, PF_R) < sizeof(New)) return Fault;
-      std::memcpy(New.data(), reinterpret_cast<const void*>(Input), sizeof(New));
+      if (!ReadStruct(Input, New)) return Fault;
     }
     if (Output && CopyOut(Output, Action)) return Fault;
     New[3] &= ~Unblockable; // sigdelsetmask(SIGKILL, SIGSTOP)
@@ -16924,8 +17054,7 @@ private:
     auto& Mask = Current->SignalMask;
     uint64_t New {};
     if (Input) {
-      if (Available(Input, PF_R) < sizeof(New)) return Fault;
-      std::memcpy(&New, reinterpret_cast<const void*>(Input), sizeof(New));
+      if (!ReadStruct(Input, New)) return Fault;
       if (How == 0) New |= Mask;
       if (How == 1) New = Mask & ~New;
       New &= ~((1ULL << 8) | (1ULL << 18));
@@ -16939,8 +17068,7 @@ private:
     auto& Stack = Current->AltStack;
     auto New = Stack;
     if (Input) {
-      if (Available(Input, PF_R) < sizeof(New)) return Fault;
-      std::memcpy(New.data(), reinterpret_cast<const void*>(Input), sizeof(New));
+      if (!ReadStruct(Input, New)) return Fault;
       New[1] &= UINT32_MAX;
       if (New[1] != 0 && New[1] != 2) return Invalid;
       if (New[1] == 0 && New[2] < 2048) return -12;
@@ -16969,7 +17097,9 @@ private:
     const auto Size = Switch2Guest::Ns::CheckSetName(SubjectOf(*Task), Uts, Length);
     if (Size < 0) return Size;
     if (Size && AccessiblePrefix(Address, static_cast<size_t>(Size), PF_R) < static_cast<size_t>(Size)) return Fault;
-    (Domain ? Uts.Domainname : Uts.Hostname).assign(Size ? reinterpret_cast<const char*>(Address) : "", static_cast<size_t>(Size));
+    std::string Text(Size, '\0');
+    if (!CopyIn(Address, Text.data(), Text.size())) return Fault;
+    (Domain ? Uts.Domainname : Uts.Hostname) = std::move(Text);
     return 0;
   }
 
@@ -16992,7 +17122,7 @@ private:
     std::array<uint64_t, 2> New {};
     if (Input) {
       if (Available(Input, PF_R) < sizeof(New)) return Fault;
-      std::memcpy(New.data(), reinterpret_cast<const void*>(Input), sizeof(New));
+      if (!CopyIn(Input, New.data(), sizeof(New))) return Fault;
     }
     GuestProcess* Target = Task;
     const auto Id = Pid ? PidIn(static_cast<uint32_t>(Pid)) : 0;
@@ -17112,7 +17242,7 @@ private:
     if (!ParamAddress || Pid < 0) return Invalid;
     int32_t Priority {};
     if (Available(ParamAddress, PF_R) < sizeof(Priority)) return Fault;
-    std::memcpy(&Priority, reinterpret_cast<const void*>(ParamAddress), sizeof(Priority));
+    if (!CopyIn(ParamAddress, &Priority, sizeof(Priority))) return Fault;
     Request Change;
     if (!Param) {
       const auto Policy = static_cast<int32_t>(PolicyArgument);
@@ -17161,7 +17291,7 @@ private:
     if (!Address || Pid < 0 || Flags) return Invalid;
     uint32_t Size {};
     if (Available(Address, PF_R) < sizeof(Size)) return Fault;
-    std::memcpy(&Size, reinterpret_cast<const void*>(Address), sizeof(Size));
+    if (!CopyIn(Address, &Size, sizeof(Size))) return Fault;
     const auto Used = Size ? Size : AttrSizeVer0;
     Attr Decoded;
     if (Used < AttrSizeVer0 || Used > AttrSizeMax) {
@@ -17170,7 +17300,7 @@ private:
     }
     if (Available(Address, PF_R) < Used) return Fault;
     std::vector<uint8_t> Raw(Used);
-    std::memcpy(Raw.data(), reinterpret_cast<const void*>(Address), Used);
+    if (!CopyIn(Address, Raw.data(), Used)) return Fault;
     if (const auto Error = DecodeAttr(Raw.data(), Size, Decoded)) {
       if (Error == Err2big) CopyOut(Address, static_cast<uint32_t>(sizeof(Attr)));
       return Error;
@@ -17204,7 +17334,7 @@ private:
     if (Available(Address, PF_W) < Usize) return Fault;
     std::vector<uint8_t> Out(Usize, 0); // the part past our structure reads as zero
     std::memcpy(Out.data(), &Reported, std::min<size_t>(Usize, sizeof(Reported)));
-    std::memcpy(reinterpret_cast<void*>(Address), Out.data(), Out.size());
+    CopyOutBytes(Address, Out.data(), Out.size());
     return 0;
   }
 
@@ -17217,7 +17347,7 @@ private:
     if (!Thread) return -3;
     const uint64_t Mask = Thread->CpuMask & AllCpus(Count);
     if (Available(Address, PF_W) < static_cast<size_t>(Bytes)) return Fault;
-    std::memcpy(reinterpret_cast<void*>(Address), &Mask, Bytes);
+    CopyOutBytes(Address, &Mask, Bytes);
     return Bytes;
   }
 
@@ -17229,7 +17359,7 @@ private:
     uint64_t Requested {};
     if (Read) {
       if (Available(Address, PF_R) < Read) return Fault;
-      std::memcpy(&Requested, reinterpret_cast<const void*>(Address), Read);
+      if (!CopyIn(Address, &Requested, Read)) return Fault;
     }
     auto* Thread = SchedTarget(static_cast<int32_t>(Tid));
     auto* Owner = Thread ? FindProcess(Thread->PID) : nullptr;
@@ -17367,7 +17497,7 @@ private:
       // idx1 is a descriptor of the first task; idx2 points to {efd, tfd, toff} naming an epoll item of the second.
       uint32_t Slot[3] {};
       if (Available(Index2, PF_R) < sizeof(Slot)) return Fault;
-      std::memcpy(Slot, reinterpret_cast<const void*>(Index2), sizeof(Slot));
+      if (!CopyIn(Index2, Slot, sizeof(Slot))) return Fault;
       const auto* File = FileIn(*First, Index1);
       const auto* Epoll = FileIn(*Second, Slot[0]);
       if (!File || !Epoll) return Switch2Guest::ErrBadf;
@@ -17441,12 +17571,12 @@ private:
     int32_t Zone[2] {};
     if (TimeValue) {
       if (Available(TimeValue, PF_R) < sizeof(Value)) return Fault;
-      std::memcpy(Value, reinterpret_cast<const void*>(TimeValue), sizeof(Value));
+      if (!CopyIn(TimeValue, Value, sizeof(Value))) return Fault;
       if (static_cast<uint64_t>(Value[1]) >= 1'000'000) return Invalid;
     }
     if (Timezone) {
       if (Available(Timezone, PF_R) < sizeof(Zone)) return Fault;
-      std::memcpy(Zone, reinterpret_cast<const void*>(Timezone), sizeof(Zone));
+      if (!CopyIn(Timezone, Zone, sizeof(Zone))) return Fault;
     }
     if (TimeValue && (Value[0] < 0 || Value[0] > MaxClockSeconds)) return Invalid;
     if (!Task->Creds.Capable(Switch2Guest::CapSysTime)) return NotPermitted;
@@ -17467,8 +17597,7 @@ private:
     if (static_cast<int32_t>(ClockId) < 0 && Clock.Kind != Switch2Guest::ClockKind::Invalid) return CpuClockValid(Clock) ? NotPermitted : Invalid;
     if (Clock.Kind != Switch2Guest::ClockKind::Realtime) return Invalid;
     int64_t Time[2] {};
-    if (Available(Address, PF_R) < sizeof(Time)) return Fault;
-    std::memcpy(Time, reinterpret_cast<const void*>(Address), sizeof(Time));
+    if (!CopyIn(Address, Time, sizeof(Time))) return Fault;
     return SetRealtime(Time[0], Time[1]);
   }
 
@@ -17495,8 +17624,7 @@ private:
     constexpr int32_t StaNano = 0x2000, StaReadOnly = 0xff00, StaUnsync = 0x40;
     constexpr int64_t MaxFrequency = 500 * 65536, MaxPhase = 500'000'000;
     GuestTimex Request {};
-    if (Available(Address, PF_R) < sizeof(Request)) return Fault;
-    std::memcpy(&Request, reinterpret_cast<const void*>(Address), sizeof(Request));
+    if (!ReadStruct(Address, Request)) return Fault;
     const bool CanSet = Task->Creds.Capable(Switch2Guest::CapSysTime);
     const auto Modes = Request.Modes;
     if (Modes & AdjAdjtime) {
@@ -17578,7 +17706,8 @@ private:
     if (Bytes < sizeof(Args)) return Invalid;
     if (Bytes > GuestPageSize) return -7;
     if (Available(Arguments, PF_R) < Bytes) return Fault;
-    const auto* Data = reinterpret_cast<const uint8_t*>(Arguments);
+    const auto* Data = Task->Memory.Borrow(Arguments, Bytes, PF_R);
+    if (!Data) return Fault;
     std::memcpy(&Args, Data, sizeof(Args));
     if (std::any_of(Data + sizeof(Args), Data + Bytes, [](uint8_t Byte) { return Byte != 0; })) return -7;
     return Xattr(Setting ? XattrOp::Set : XattrOp::Get, FD, Path, AtFlags, Name, Args.Value, Args.Size, Args.Flags);
@@ -17595,7 +17724,8 @@ private:
       constexpr size_t NameBytes = 256;
       const auto Count = std::min<size_t>(NameBytes, Available(NameAddress, PF_R));
       if (!Count) return Fault;
-      const auto* Start = reinterpret_cast<const char*>(NameAddress);
+      const auto* Start = reinterpret_cast<const char*>(Task->Memory.Borrow(NameAddress, Count, PF_R));
+      if (!Start) return Fault;
       const auto* End = static_cast<const char*>(std::memchr(Start, 0, Count));
       if (!End) return Count == NameBytes ? -34 : Fault;
       if (End == Start) return -34;
@@ -17607,8 +17737,8 @@ private:
     }
     LinuxStat Info {};
     int64_t Error;
-    const bool Empty = !PathAddress ||
-      (Available(PathAddress, PF_R) && *reinterpret_cast<const char*>(PathAddress) == 0);
+    char First {};
+    const bool Empty = !PathAddress || (ReadStruct(PathAddress, First) && First == 0);
     if (Empty && (AtFlags & EmptyPath)) {
       if (IsCwd(FD)) {
         Error = PathStat(FD, ".", Info);
@@ -17629,7 +17759,7 @@ private:
       if (!Size || Data.empty()) return Data.size();
       if (Size < Data.size()) return -34;
       if (Available(Value, PF_W) < Data.size()) return Fault;
-      std::memcpy(reinterpret_cast<void*>(Value), Data.data(), Data.size());
+      CopyOutBytes(Value, Data.data(), Data.size());
       return Data.size();
     };
     const bool Evdev = IsEvdevStat(Info);
@@ -17659,7 +17789,8 @@ private:
       if (Size < Bytes) return -34;
       if (Bytes > MaxValue) return -7;
       if (Available(Value, PF_W) < Bytes) return Fault;
-      auto* Output = reinterpret_cast<char*>(Value);
+      auto* Output = reinterpret_cast<char*>(Task->Memory.Borrow(Value, Bytes, PF_W));
+      if (!Output) return Fault;
       if (SeatUser) {
         std::memcpy(Output, AccessAcl.data(), AccessAcl.size() + 1);
         Output += AccessAcl.size() + 1;
@@ -17700,7 +17831,8 @@ private:
     if (Operation == XattrOp::Set) {
       if (!ACL && (Flags & 1) && Present) return -17;
       if (!ACL && (Flags & 2) && !Present) return -61;
-      const std::string_view Bytes {Size ? reinterpret_cast<const char*>(Value) : "", static_cast<size_t>(Size)};
+      std::string Bytes(Size, '\0');
+      if (!CopyIn(Value, Bytes.data(), Bytes.size())) return Fault;
       if (ACL) {
         if (!Bytes.empty()) {
           if (Bytes.size() < 4) return Invalid;
@@ -17752,7 +17884,7 @@ private:
     if (Command == 0x5421) { // FIONBIO
       int32_t Enable {};
       if (Available(Argument, PF_R) < sizeof(Enable)) return Fault;
-      std::memcpy(&Enable, reinterpret_cast<const void*>(Argument), sizeof(Enable));
+      if (!CopyIn(Argument, &Enable, sizeof(Enable))) return Fault;
       return FileControl(FD, 4, (File->StatusFlags & ~04000u) | (Enable ? 04000u : 0));
     }
     if (File->InputClient) return InputIoctl(*File, Command, Argument);
@@ -17806,7 +17938,7 @@ private:
       if (!HasFasync) return Io::Enotty;
       int32_t Enable {};
       if (Available(Argument, PF_R) < sizeof(Enable)) return Fault;
-      std::memcpy(&Enable, reinterpret_cast<const void*>(Argument), sizeof(Enable));
+      if (!CopyIn(Argument, &Enable, sizeof(Enable))) return Fault;
       return FileControl(FD, 4, (File.StatusFlags & ~020000u) | (Enable ? 020000u : 0));
     }
     case Io::FIONREAD: {
@@ -17831,7 +17963,7 @@ private:
       if (Command == Io::FS_IOC_GETFLAGS) return CopyOut(Argument, int64_t {0});
       int64_t Flags {};
       if (Available(Argument, PF_R) < sizeof(Flags)) return Fault;
-      std::memcpy(&Flags, reinterpret_cast<const void*>(Argument), sizeof(Flags));
+      if (!CopyIn(Argument, &Flags, sizeof(Flags))) return Fault;
       const bool OwnerOrCapable = OwnsInodeOrRoot(File.Inode) || Task->Creds.Capable(CapFowner);
       return Io::SetFlagsResult(static_cast<uint64_t>(Flags), OwnerOrCapable);
     }
@@ -17842,7 +17974,7 @@ private:
         Source = static_cast<int32_t>(Argument);
       } else {
         if (Available(Argument, PF_R) < sizeof(Source)) return Fault;
-        std::memcpy(&Source, reinterpret_cast<const void*>(Argument), sizeof(Source));
+        if (!CopyIn(Argument, &Source, sizeof(Source))) return Fault;
       }
       const auto* From = Source >= 0 ? GetFile(static_cast<uint64_t>(Source)) : nullptr;
       if (!From || From->PathOnly()) return BadFile;
@@ -17865,7 +17997,7 @@ private:
           // has no pool to feed).
           int32_t Header[2] {};
           if (Available(Argument, PF_R) < sizeof(Header)) return Fault;
-          std::memcpy(Header, reinterpret_cast<const void*>(Argument), sizeof(Header));
+          if (!CopyIn(Argument, Header, sizeof(Header))) return Fault;
           if (Header[1] < 0 || Available(Argument + sizeof(Header), PF_R) < static_cast<uint64_t>(Header[1])) return Fault;
         }
         return 0;
@@ -17900,7 +18032,7 @@ private:
       if (const auto Access = TerminalAccess(Tty, SigTtou)) return Access;
       TerminalAttributes New;
       if (Available(Argument, PF_R) < sizeof(New)) return Fault;
-      std::memcpy(&New, reinterpret_cast<const void*>(Argument), sizeof(New));
+      if (!CopyIn(Argument, &New, sizeof(New))) return Fault;
       if (Tty.Pty) New.Control = (New.Control & ~0x130u) | 0xb0; // pty_set_termios: CS8 | CREAD, no parity
       Tty.SetAttributes(New, Command == 0x5404);
       ++IOEpoch;
@@ -17911,7 +18043,7 @@ private:
       if (const auto Access = TerminalAccess(Tty, SigTtou)) return Access;
       TerminalAttributes2 New;
       if (Available(Argument, PF_R) < sizeof(New)) return Fault;
-      std::memcpy(&New, reinterpret_cast<const void*>(Argument), sizeof(New));
+      if (!CopyIn(Argument, &New, sizeof(New))) return Fault;
       if (Tty.Pty) New.Base.Control = (New.Base.Control & ~0x130u) | 0xb0;
       Tty.SetAttributes2(New, Command == 0x402c542d);
       ++IOEpoch;
@@ -17957,7 +18089,7 @@ private:
       if (const auto Access = TerminalAccess(Tty, SigTtou)) return Access;
       int32_t Group {};
       if (Available(Argument, PF_R) < sizeof(Group)) return Fault;
-      std::memcpy(&Group, reinterpret_cast<const void*>(Argument), sizeof(Group));
+      if (!CopyIn(Argument, &Group, sizeof(Group))) return Fault;
       if (Group < 0) return Invalid;
       const auto Global = PidIn(static_cast<uint32_t>(Group));
       // find_vpid: a group member, a process of that number, or the virtual init (pid 1 of the root PID namespace). The
@@ -18015,7 +18147,7 @@ private:
       if (Available(Argument, PF_R) < sizeof(Size)) return Fault;
       // The physical console has a fixed geometry.
       if (!Tty.Pty) return 0;
-      std::memcpy(Size.data(), reinterpret_cast<const void*>(Argument), sizeof(Size));
+      if (!CopyIn(Argument, Size.data(), sizeof(Size))) return Fault;
       if (Tty.Resize(Size) && Tty.Foreground) SignalGroup(Tty.Foreground, 28); // SIGWINCH
       return 0;
     }
@@ -18027,14 +18159,14 @@ private:
     case 0x5424: { // TIOCSETD
       int32_t Line {};
       if (Available(Argument, PF_R) < sizeof(Line)) return Fault;
-      std::memcpy(&Line, reinterpret_cast<const void*>(Argument), sizeof(Line));
+      if (!CopyIn(Argument, &Line, sizeof(Line))) return Fault;
       return Line == 0 ? 0 : Invalid;
     }
     case 0x5420: { // TIOCPKT
       if (!Master) return -25;
       int32_t On {};
       if (Available(Argument, PF_R) < sizeof(On)) return Fault;
-      std::memcpy(&On, reinterpret_cast<const void*>(Argument), sizeof(On));
+      if (!CopyIn(Argument, &On, sizeof(On))) return Fault;
       Tty.Packet = On != 0;
       if (!Tty.Packet) Tty.PacketStatus = 0;
       ++IOEpoch;
@@ -18047,7 +18179,7 @@ private:
       if (!Master) return -25;
       int32_t Lock {};
       if (Available(Argument, PF_R) < sizeof(Lock)) return Fault;
-      std::memcpy(&Lock, reinterpret_cast<const void*>(Argument), sizeof(Lock));
+      if (!CopyIn(Argument, &Lock, sizeof(Lock))) return Fault;
       Tty.Locked = Lock != 0;
       return 0;
     }
@@ -18401,7 +18533,7 @@ private:
     case 0x1004: {
       if (sizeof(uint64_t) > Available(Value, PF_W)) return Fault;
       const auto Base = Code == 0x1003 ? Frame->State.fs_cached : Frame->State.gs_cached;
-      std::memcpy(reinterpret_cast<void*>(Value), &Base, sizeof(Base));
+      CopyOutBytes(Value, &Base, sizeof(Base));
       return 0;
     }
     default: return Invalid;
@@ -18412,8 +18544,9 @@ private:
     if (Flags & ~3ULL) return Invalid;
     Count = std::min<uint64_t>(Count, 65536);
     if (!Count) return 0;
-    if (Count > Available(Address, PF_W)) return Fault;
-    randomGet(reinterpret_cast<void*>(Address), Count);
+    auto* Host = Task->Memory.Borrow(Address, Count, PF_W);
+    if (!Host) return Fault;
+    randomGet(Host, Count);
     return Count;
   }
 
@@ -18470,6 +18603,8 @@ private:
     if (Address % alignof(uint32_t) || Available(Address, PF_R) < Width * Height * sizeof(uint32_t)) {
       return Fault;
     }
+    const auto* Source = reinterpret_cast<const uint32_t*>(Task->Memory.Borrow(Address, Width * Height * sizeof(uint32_t), PF_R));
+    if (!Source) return Fault;
     if (!OpenVideo(Width * Scale, Height * Scale)) return -5;
 
     u32 Stride {};
@@ -18478,7 +18613,6 @@ private:
       WriteLog("Could not dequeue a graphical framebuffer.");
       return -5;
     }
-    const auto* Source = reinterpret_cast<const uint32_t*>(Address);
     constexpr size_t RowBytes = Width * Scale * sizeof(uint32_t);
     for (u32 Y = 0; Y < Height; ++Y) {
       auto* FirstRow = Destination + Y * Scale * Stride;
@@ -18568,7 +18702,7 @@ private:
       Offset = File.Offset;
       if (Address) {
         if (Available(Address, PF_R) < sizeof(Offset)) return Fault;
-        std::memcpy(&Offset, reinterpret_cast<const void*>(Address), sizeof(Offset));
+        if (!CopyIn(Address, &Offset, sizeof(Offset))) return Fault;
       }
       return Offset < 0 ? Invalid : int64_t {0};
     };
@@ -18634,7 +18768,7 @@ private:
     int64_t Written {};
     for (uint64_t Index = 0; Index < Count; ++Index) {
       IoVector Vector {};
-      std::memcpy(&Vector, reinterpret_cast<const void*>(Address + Index * sizeof(Vector)), sizeof(Vector));
+      if (!CopyIn(Address + Index * sizeof(Vector), &Vector, sizeof(Vector))) return Fault;
       while (Vector.Size) {
         const auto Boundary = StreamSocket::PipePage - Vector.Base % StreamSocket::PipePage;
         const auto Length = std::min<uint64_t>(Vector.Size, Boundary);
@@ -18649,13 +18783,13 @@ private:
           Pin = std::make_shared<StreamSocket::PinnedPage>(StreamSocket::PinnedPage {
             Live, std::move(Owner), Bytes, false, Shared ? nullptr : std::make_unique<uint8_t[]>(Bytes)});
           if (!Shared) {
-            std::erase_if(Task->PrivatePipePages, [](const auto& Weak) { return Weak.expired(); });
-            Task->PrivatePipePages.emplace_back(Pin);
+            std::erase_if(Task->PrivatePipePages, [](const auto& Entry) { return Entry.second.expired(); });
+            Task->PrivatePipePages.emplace_back(Vector.Base, Pin);
           }
         }
         const auto Result = Pin && Sink.WriteSpace(false) ?
           static_cast<int64_t>(Sink.SendPinned(std::move(Pin), Bytes)) :
-          WriteSocket(Sink, reinterpret_cast<const char*>(Vector.Base), Bytes,
+          WriteSocket(Sink, reinterpret_cast<const char*>(Task->Memory.Borrow(Vector.Base, Bytes, PF_R)), Bytes,
                       (Flags & 2) || File->Nonblocking() || Written, false, false);
         if (Result > 0) ++IOEpoch;
         if (Result <= 0) return Written ? Written : Result;
@@ -18672,7 +18806,7 @@ private:
     int64_t Offset {};
     if (OffsetAddress) {
       if (Available(OffsetAddress, PF_R) < sizeof(Offset)) return Fault;
-      std::memcpy(&Offset, reinterpret_cast<const void*>(OffsetAddress), sizeof(Offset));
+      if (!CopyIn(OffsetAddress, &Offset, sizeof(Offset))) return Fault;
     }
     const auto Result = TransferSendFile(OutputFD, InputFD, OffsetAddress ? &Offset : nullptr, Length);
     if (Result != RetrySyscall && OffsetAddress && CopyOut(OffsetAddress, Offset)) return Fault;
@@ -18715,7 +18849,7 @@ private:
         Offset = Current;
       } else {
         if (Available(Address, PF_R) < sizeof(Offset)) return Fault;
-        std::memcpy(&Offset, reinterpret_cast<const void*>(Address), sizeof(Offset));
+        if (!CopyIn(Address, &Offset, sizeof(Offset))) return Fault;
       }
       return 0;
     };
@@ -18862,12 +18996,14 @@ private:
       const auto Transfer = std::min<uint64_t>(Count, MaxRWCount) / InputEventSize * InputEventSize;
       const auto Accessible = Transfer ? AccessiblePrefix(Address, Transfer, PF_R) : 0;
       if (Transfer && Accessible < InputEventSize) return Fault;
-      return WriteEvdev(*File, reinterpret_cast<void*>(Address), Accessible);
+      const auto* Host = Task->Memory.Borrow(Address, Accessible, PF_R);
+      if (Accessible && !Host) return Fault;
+      return WriteEvdev(*File, Host, Accessible);
     }
     if (File->ProcWrite && File->ProcWrite->Kind == OpenFile::ProcWriter::KernelTree) return WriteKernelFile(*File, Address, Count);
     if (File->ProcMemPid) {
       if (Count && AccessiblePrefix(Address, std::min<uint64_t>(Count, GuestPageSize), PF_R) == 0) return Fault;
-      const auto Result = ProcMemTransfer(*File, true, Address, Count, Offset.value_or(File->Offset));
+      const auto Result = WriteProcMem(*File, Address, Count, Offset.value_or(File->Offset));
       if (Result > 0 && !Offset) File->Offset += Result;
       return Result;
     }
@@ -18876,7 +19012,9 @@ private:
     if (File->AnonName) {
       Count = std::min<uint64_t>(Count, 65536);
       if (Count && AccessiblePrefix(Address, Count, PF_R) != Count) return Fault;
-      return WriteAnonymous(*File, reinterpret_cast<const char*>(Address), Count);
+      const auto* Host = reinterpret_cast<const char*>(Task->Memory.Borrow(Address, Count, PF_R));
+      if (Count && !Host) return Fault;
+      return WriteAnonymous(*File, Host, Count);
     }
     const auto Position = Offset.value_or(File->Offset);
     if (!File->Socket && !File->Inet && Count > INT64_MAX - Position) return Invalid;
@@ -18887,7 +19025,10 @@ private:
     Count = std::min<uint64_t>(Count, FileBacked || File->Socket || File->Inet ? MaxRWCount : 4096);
     const auto Accessible = AccessiblePrefix(Address, Count, PF_R);
     if (!Accessible || (Accessible != Count && !FileBacked)) return Fault;
-    const auto* Buffer = reinterpret_cast<const char*>(Address);
+    const auto* Buffer = Task->CheckedMemory
+      ? reinterpret_cast<const char*>(Task->Memory.Borrow(Address, Accessible, PF_R))
+      : reinterpret_cast<const char*>(Address);
+    if (!Buffer) return Fault;
     constexpr uint32_t TerminalStop = 0x100; // TOSTOP
     if (auto* Tty = TtyOf(*File); Tty && !File->TtyMaster && !Tty->HungUp && (Tty->Input.Attributes.Local & TerminalStop)) {
       if (const auto Access = TerminalAccess(*Tty, SigTtou)) return Access;
@@ -18952,7 +19093,8 @@ private:
     if (Size < sizeof(Args)) return Invalid;
     if (Size > GuestPageSize) return -7;
     if (AccessiblePrefix(How, Size, PF_R) != Size) return Fault;
-    const auto* Data = reinterpret_cast<const uint8_t*>(How);
+    const auto* Data = Task->Memory.Borrow(How, Size, PF_R);
+    if (!Data) return Fault;
     std::memcpy(&Args, Data, sizeof(Args));
     if (std::any_of(Data + sizeof(Args), Data + Size, [](uint8_t Byte) { return Byte != 0; })) return -7;
     if ((Args.Resolve & ~0x3fULL) || (Args.Resolve & ResolveBeneath && Args.Resolve & ResolveInRoot)) return Invalid;
@@ -19420,7 +19562,7 @@ private:
     const auto VectorBytes = Count * sizeof(IoVector);
     if (AccessiblePrefix(Address, VectorBytes, PF_R) != VectorBytes) return Fault;
     std::vector<IoVector> Vectors(Count);
-    std::memcpy(Vectors.data(), reinterpret_cast<const void*>(Address), VectorBytes);
+    if (!CopyIn(Address, Vectors.data(), VectorBytes)) return Fault;
     size_t RequestedTotal = 0;
     for (const auto& Vector : Vectors) {
       if (Vector.Size > INT64_MAX) return Invalid;
@@ -19474,7 +19616,7 @@ private:
       size_t Copied = 0;
       for (const auto& Vector : Vectors) {
         if (!Vector.Size) break;
-        std::memcpy(Buffer.get() + Copied, reinterpret_cast<const void*>(Vector.Base), Vector.Size);
+        if (!CopyIn(Vector.Base, Buffer.get() + Copied, Vector.Size)) return Fault;
         Copied += Vector.Size;
       }
       int64_t Written;
@@ -19500,7 +19642,7 @@ private:
     for (const auto& Vector : Vectors) {
       const auto Bytes = std::min<uint64_t>(Vector.Size, Read - Copied);
       if (!Bytes) break;
-      std::memcpy(reinterpret_cast<void*>(Vector.Base), Buffer.get() + Copied, Bytes);
+      if (Task->Memory.CopyToProcess(Vector.Base, Buffer.get() + Copied, Bytes, true) != Bytes) return Fault;
       Copied += Bytes;
     }
     return Read;
@@ -19531,13 +19673,16 @@ private:
       if (!Transfer || !File->InputClient->Readable()) return ReadEvdev(*File, nullptr, Transfer);
       const auto Accessible = AccessiblePrefix(Address, Transfer, PF_W);
       if (Accessible < InputEventSize) return Fault;
-      return ReadEvdev(*File, reinterpret_cast<void*>(Address), Accessible);
+      auto* Host = Task->Memory.Borrow(Address, Accessible, PF_W);
+      return Host ? ReadEvdev(*File, Host, Accessible) : Fault;
     }
     if (File->AnonName) {
       // Anonymous descriptors check the size themselves; a zero count is not special.
       Count = std::min<uint64_t>(Count, 65536);
       if (Count && AccessiblePrefix(Address, Count, PF_W) != Count) return Fault;
-      return ReadAnonymous(*File, reinterpret_cast<char*>(Address), Count);
+      auto* Host = reinterpret_cast<char*>(Task->Memory.Borrow(Address, Count, PF_W));
+      if (Count && !Host) return Fault;
+      return ReadAnonymous(*File, Host, Count);
     }
     const auto Position = Offset.value_or(File->Offset);
     if (!File->Socket && !File->Inet && Count > INT64_MAX - Position) return Invalid;
@@ -19549,7 +19694,10 @@ private:
     const auto Accessible = AccessiblePrefix(Address, Count, PF_W);
     if (!Accessible) return ReadBufferFault(*File, Position);
     if (Accessible != Count && !File->RealFile && !File->Memory && !Device) return Fault; // a device read stops at the fault
-    auto* Buffer = reinterpret_cast<char*>(Address);
+    auto* Buffer = Task->CheckedMemory
+      ? reinterpret_cast<char*>(Task->Memory.Borrow(Address, Accessible, PF_W))
+      : reinterpret_cast<char*>(Address);
+    if (!Buffer) return Fault;
     return Offset ? ReadFileAt(*File, Buffer, Accessible, Position) : ReadDescriptor(*File, Buffer, Accessible);
   }
 
@@ -19661,7 +19809,7 @@ private:
       if (Read && !(File.StatusFlags & NoAtimeFlag)) MarkInodeAccessed(File.Inode);
       return Read;
     }
-    if (File.ProcMemPid) return ProcMemTransfer(File, false, reinterpret_cast<uint64_t>(Buffer), Count, Offset);
+    if (File.ProcMemPid) return ReadProcMem(File, Buffer, Count, Offset);
     if (File.ProcEnvironPid) {
       const auto* Target = FindProcess(File.ProcEnvironPid);
       if (!Target || Target->Exited || Target->ExecGeneration != File.ProcEnvironExec) return 0;
@@ -19817,8 +19965,7 @@ private:
   void InvalidateExecutableIovecs(uint64_t Array, uint64_t Count, uint64_t Bytes) {
     for (uint64_t Index = 0; Index < std::min<uint64_t>(Count, 1024) && Bytes; ++Index) {
       uint64_t Entry[2] {};
-      if (Available(Array + Index * 16, PF_R) < 16) return;
-      std::memcpy(Entry, reinterpret_cast<const void*>(Array + Index * 16), 16);
+      if (!CopyIn(Array + Index * sizeof(Entry), Entry, sizeof(Entry))) return;
       const auto Part = std::min<uint64_t>(Entry[1], Bytes);
       InvalidateExecutableStores(Entry[0], Part);
       Bytes -= Part;
@@ -19939,6 +20086,39 @@ private:
     return std::any_of(First, Last, [](const auto& Entry) { return Entry.second.MayWrite; });
   }
 
+  // The syscall has left translated code. Wait for siblings to reach a
+  // dispatch boundary before changing mappings or flags read by the provider.
+  // This also covers the lifetime of pointers borrowed by generated atomics.
+  std::optional<int64_t> RunMappingSyscall(CoreFrame* Frame, uint64_t Number, const uint64_t (&Args)[6]) {
+    std::optional<ProcessStop> Hold;
+    if (Task->CheckedMemory) {
+      Hold.emplace(*this, Task->PID, Current, 0, true);
+      if (!Hold->Held || Current->Exited || HostStop || ProcessExited || DispatchFailed || Task->Exited || Task->PendingExec || Task->Stopped) {
+        return std::nullopt;
+      }
+      assert(!SiblingInGuest(*Current));
+    }
+    const auto [A, B, C, D, E, F] = Args;
+    switch (Number) {
+    case 9: return MapGuest(Frame, A, B, C, D, E, F);
+    case 10: return ProtectGuest(Frame, A, B, C);
+    case 11: return UnmapGuest(Frame, A, B);
+    case 12: return SetHeapEnd(A);
+    case 25: return RemapGuest(Frame, A, B, C, D, E);
+    case 28: return AdviseGuest(A, B, C);
+    case 30: return ShmAttachGuest(A, B, C);
+    case 67: return ShmDetachGuest(Frame, A);
+    case 149: return LockMemory(A, B, false);
+    case 150: return LockMemory(A, B, true);
+    case 151: return LockAll(A);
+    case 152: return UnlockAll();
+    case 325: return (C & ~1ULL) ? Invalid : LockMemory(A, B, false); // mlock2: only MLOCK_ONFAULT
+    case 329: return static_cast<int32_t>(D) == -1 ? ProtectGuest(Frame, A, B, C) : Invalid; // no protection keys
+    case 462: return SealMemory(A, B, C);
+    default: std::abort();
+    }
+  }
+
   // ---- mmap, mprotect, munmap, brk ------------------------------------------
 
   int64_t MapGuest(FEXCore::Core::CpuStateFrame* Frame, uint64_t Address, uint64_t Size, uint64_t Protection, uint64_t Flags,
@@ -19961,8 +20141,7 @@ private:
     const bool IsShared = Type == Shared || Type == SharedValidate;
     (void)Private;
     if (IsFixed && Address % GuestPageSize) return Invalid;
-    // No hugetlb pool, as Linux with nr_hugepages=0; arena addresses are above 4 GiB.
-    if (Flags & (HugeTlb | Bits32)) return -12;
+    if ((Flags & HugeTlb) || ((Flags & Bits32) && !IsFixed && !Task->CheckedMemory)) return -12;
     const auto Rounded = Task->Memory.RoundUp(Size);
     const auto Access = PageFlags(Protection);
     const auto* Arena = Task->Memory.GetArena();
@@ -20022,6 +20201,7 @@ private:
     };
 
     if (!IsAnonymous && IsShared && !File->Memory) {
+      if ((Flags & Bits32) && !IsFixed) return -12;
       // A shared view of an SD file: filled from the file, written back at
       // msync, munmap, fsync, exit and exec (dirty pages cannot be found).
       if (!File->RealFile) return -19;
@@ -20029,14 +20209,28 @@ private:
       if (Mode == 1 || ((Protection & 2) && Mode != 2)) return -13;
       if (IsFixed || (Protection & 4)) return Invalid;
       const bool MayWrite = Mode == 2;
-      if (MayWrite || HasWritableView(File->Inode)) {
+      if (Task->CheckedMemory || MayWrite || HasWritableView(File->Inode)) {
         const auto [First, Last] = SharedFileViews.equal_range(File->Inode);
         for (auto It = First; It != Last; ++It) {
-          const auto Storage = It->second.Storage.lock();
-          if ((MayWrite || It->second.MayWrite) && Storage && Task->Memory.Maps(Storage) &&
-              It->second.Offset < Offset + Rounded && Offset < It->second.Offset + It->second.Size) {
-            return -12; // one view per file range in a process
+          auto& View = It->second;
+          const auto Storage = View.Storage.lock();
+          if (!Storage || Offset + Rounded <= View.Offset || View.Offset + View.Size <= Offset) continue;
+          if (Task->CheckedMemory) {
+            if (Offset < View.Offset || Offset + Rounded > View.Offset + View.Size) return -12;
+            const auto Base = reinterpret_cast<uint64_t>(Storage.get()) + Offset - View.Offset;
+            if (!Task->Memory.RegisterSharedFile(Base, Rounded, Access, Storage, MayWrite)) return -12;
+            if (MayWrite && !View.MayWrite) {
+              View.File = Descriptors().Files[FD];
+              View.MayWrite = true;
+              const auto* Bytes = static_cast<const uint8_t*>(Storage.get());
+              View.Snapshot.assign(Bytes, Bytes + View.Size);
+            }
+            Lock(Base);
+            Track(Base, MayWrite);
+            RecordMapping(Base, Rounded, Offset, File->Path);
+            return Base;
           }
+          if ((MayWrite || View.MayWrite) && Task->Memory.Maps(Storage)) return -12;
         }
       }
       auto Storage = AllocateArenaBlock(Rounded);
@@ -20062,8 +20256,13 @@ private:
           Rounded > GuestAddressSpace::RoundUp(Memory.Size) - Offset) return Invalid;
       // Direct access cannot fault per page, so the mapped range is allocated now.
       if (Memory.MarkAllocated(Offset, Offset + Rounded)) return -12;
-      const auto Base = Memory.Base() + Offset;
-      if (!Task->Memory.RegisterSharedFile(Base, Rounded, Access, Memory.Storage, MayWrite)) return -12;
+      const auto Host = Memory.Base() + Offset;
+      auto Base = Host;
+      if (Task->CheckedMemory && ((Flags & Bits32) || Task->Memory.AnyMapped(Host, Rounded))) {
+        Base = Task->Memory.FindFree32(Rounded);
+      }
+      if (!Base || !Task->Memory.RegisterSharedFile(Base, Rounded, Access, Memory.Storage, MayWrite, File->Memory,
+                                                  Host)) return -12;
       EnableTso(*Task, "shared memory mapping");
       MappedMemoryFiles[Memory.Storage.get()] = File->Memory;
       Lock(Base);
@@ -20076,11 +20275,21 @@ private:
     const auto Initial = File ? static_cast<uint8_t>(PF_R | PF_W) : Access;
     const auto Fill = [&](uint64_t Start) -> int64_t {
       if (!File) return 0;
-      if (ReadFileAt(*File, reinterpret_cast<void*>(Start), Rounded, Offset) < 0) return -5;
+      auto* Buffer = Task->Memory.Borrow(Start, Rounded, PF_W);
+      if (!Buffer || ReadFileAt(*File, Buffer, Rounded, Offset) < 0) return -5;
       return 0;
     };
     if (!IsFixed) {
-      Address = Task->Memory.Allocate(Rounded, Initial, IsShared);
+      constexpr uint64_t LowLimit = 0x80000000;
+      if (Flags & Bits32) {
+        Address = Task->Memory.Allocate32(Rounded, Initial, IsShared);
+      } else {
+        Address &= ~(GuestPageSize - 1);
+        if (!Task->CheckedMemory || Address < 0x10000 || Address >= LowLimit || Rounded > LowLimit - Address ||
+            !Task->Memory.AllocateGuestAt(Address, Rounded, Initial, IsShared)) {
+          Address = Task->Memory.Allocate(Rounded, Initial, IsShared);
+        }
+      }
       if (!Address) return -12;
       if (Fill(Address)) {
         Task->Memory.Set(Address, Rounded, Task->Memory.Unmapped, true);
@@ -20096,7 +20305,11 @@ private:
     if (!Task->Memory.Owns(Address, Rounded, true)) {
       // Free arena address space can be claimed outright. Anything else (a
       // fixed address outside the arena) cannot be provided: deliberate difference.
-      if (Task->Memory.AnyMapped(Address, Rounded) || !Task->Memory.AllocateAt(Address, Rounded, Initial, IsShared)) return -12;
+      if (Task->Memory.AnyMapped(Address, Rounded)) return -12;
+      constexpr uint64_t LowLimit = 0x80000000;
+      const bool Low = Task->CheckedMemory && Address >= 0x10000 && Address < LowLimit && Rounded <= LowLimit - Address;
+      if (!(Low ? Task->Memory.AllocateGuestAt(Address, Rounded, Initial, IsShared)
+                : Task->Memory.AllocateAt(Address, Rounded, Initial, IsShared))) return -12;
       if (Fill(Address)) {
         Task->Memory.Set(Address, Rounded, Task->Memory.Unmapped, true);
         return -5;
@@ -20122,7 +20335,7 @@ private:
       return -12;
     }
     // MAP_FIXED replaces only the covered pages, which can have a different sharing kind from their neighbors.
-    Task->Memory.ChangeAttribute(Address, Rounded, GuestAddressSpace::SharedPage, IsShared);
+    Task->Memory.ReplaceSharing(Address, Rounded, IsShared);
     if (IsShared) Task->Memory.Zero(Address, Rounded);
     if (Fill(Address)) {
       Task->Memory.Set(Address, Rounded, Task->Memory.Unmapped, true);
@@ -20187,7 +20400,14 @@ private:
   // failures and growth into another mapping return the old break, as Linux does.
   int64_t SetHeapEnd(uint64_t Requested) {
     if (!Task->HeapStart) {
-      Task->HeapStart = Task->Memory.ReserveUnmapped(HeapLimit);
+      uint64_t LinkedEnd = 0;
+      if (Task->CheckedMemory && Task->Image && !Task->Image->Program.Base) {
+        for (const auto& Segment : Task->Image->Program.GetSegments()) {
+          LinkedEnd = std::max(LinkedEnd, Segment.Start + Segment.Size);
+        }
+        LinkedEnd = Task->Memory.RoundUp(LinkedEnd);
+      }
+      Task->HeapStart = Task->Memory.ReserveUnmapped(HeapLimit, LinkedEnd);
       Task->HeapEnd = Task->HeapStart;
     }
     if (!Task->HeapStart || Requested < Task->HeapStart || Requested - Task->HeapStart > HeapLimit ||
@@ -20275,8 +20495,9 @@ private:
     if (!Task->Memory.IsMapped(Address, Rounded)) return -12;
     const auto Pages = Rounded / GuestPageSize;
     if (AccessiblePrefix(Vector, Pages, PF_W) < Pages) return Fault;
-    auto* Out = reinterpret_cast<uint8_t*>(Vector);
-    for (size_t Page = 0; Page < Pages; ++Page) Out[Page] = Task->Memory.PageCommitted(Address + Page * GuestPageSize) ? 1 : 0;
+    for (size_t Page = 0; Page < Pages; ++Page) {
+      if (CopyOut(Vector + Page, uint8_t(Task->Memory.PageCommitted(Address + Page * GuestPageSize)))) return Fault;
+    }
     return 0;
   }
 
@@ -20291,7 +20512,9 @@ private:
         const auto File = Known->second.lock();
         if (!File) return Invalid;
         if (!Task->Memory.RegionMayWrite(Page)) return -13;
-        if (const auto Error = File->Punch(Page - File->Base(), Page - File->Base() + GuestPageSize); Error) return Error;
+        const auto Backing = Task->Memory.SharedAt(Page);
+        if (!Backing) return Invalid;
+        if (const auto Error = File->Punch(Backing->Offset, Backing->Offset + GuestPageSize); Error) return Error;
       } else if (Task->Memory.IsFileBacked(Page, GuestPageSize)) {
         return NotSupported; // an SD file: no hole punching through a mapping
       } else {
@@ -20330,7 +20553,7 @@ private:
         const auto Range = Task->Memory.Query(Run);
         const auto End = std::min<uint64_t>(Address + Rounded, Range.Start + Range.Size);
         if (!Range.Flags) Task->Memory.Discard(Run, End - Run);
-        else std::memset(reinterpret_cast<void*>(Run), 0, End - Run);
+        else Task->Memory.Zero(Run, End - Run);
         Run = End;
       }
       return 0;
@@ -20395,10 +20618,8 @@ private:
   // Reads the iovec array at Address (count already limited to 1024).
   int64_t ReadIovecs(uint64_t Address, uint64_t Count, std::vector<std::array<uint64_t, 2>>& Out) {
     if (!Count) return 0;
-    if (AccessiblePrefix(Address, Count * 16, PF_R) < Count * 16) return Fault;
     Out.resize(Count);
-    std::memcpy(Out.data(), reinterpret_cast<const void*>(Address), Count * 16);
-    return 0;
+    return CopyIn(Address, Out.data(), Out.size() * sizeof(Out.front())) ? 0 : Fault;
   }
 
   // ptrace_may_access(PTRACE_MODE_ATTACH_REALCREDS): the caller's filesystem
@@ -20442,17 +20663,19 @@ private:
           LocalUsed = 0;
         }
         if (LocalIndex == Local.size()) return Total;
-        const auto Chunk = std::min<uint64_t>({Entry[1] - Done, Local[LocalIndex][1] - LocalUsed, GuestPageSize});
+        if (LocalUsed > UINT64_MAX - Local[LocalIndex][0] || Done > UINT64_MAX - Entry[0]) return Total ? Total : Fault;
         const auto Here = Local[LocalIndex][0] + LocalUsed, There = Entry[0] + Done;
+        const auto Chunk = std::min<uint64_t>({Entry[1] - Done, Local[LocalIndex][1] - LocalUsed,
+                                               GuestPageSize - Here % GuestPageSize, GuestPageSize - There % GuestPageSize});
+        if (!IsGuestUserRange(There, Chunk)) return Total ? Total : Fault;
         if (Writing) {
-          if (Available(Here, PF_R) < Chunk) return Total ? Total : Fault;
-          if (Target->Memory.CopyToProcess(There, reinterpret_cast<const void*>(Here), Chunk, Live) < Chunk) return Total ? Total : Fault;
+          if (!CopyIn(Here, Buffer.data(), Chunk) || Target->Memory.CopyToProcess(There, Buffer.data(), Chunk, Live) < Chunk)
+            return Total ? Total : Fault;
           // The target's translations of its PF_X pages go stale too.
           if (Current && Current->Core) InvalidateExecutableRange(Current->Core->CurrentFrame, There, Chunk, 0, Target);
         } else {
-          if (Available(Here, PF_W) < Chunk) return Total ? Total : Fault;
           if (Target->Memory.CopyFromProcess(There, Buffer.data(), Chunk, Live) < Chunk) return Total ? Total : Fault;
-          std::memcpy(reinterpret_cast<void*>(Here), Buffer.data(), Chunk);
+          if (!CopyOutBytes(Here, Buffer.data(), Chunk)) return Total ? Total : Fault;
           InvalidateExecutableStores(Here, Chunk);
         }
         Done += Chunk;
@@ -20463,26 +20686,34 @@ private:
     return Total;
   }
 
-  // mem_rw: /proc/<pid>/mem reads or writes the process's memory at Remote, a page at a time, through the copies
-  // process_vm_readv uses. It stops at the first page that is not mapped: EIO when nothing was copied. A process
-  // whose memory is gone (it exited) reads 0 bytes. Reads land in Local, a buffer the read path already checked.
-  int64_t ProcMemTransfer(OpenFile& File, bool Writing, uint64_t Local, uint64_t Count, uint64_t Remote) {
+  int64_t ReadProcMem(OpenFile& File, void* Buffer, uint64_t Count, uint64_t Remote) {
     auto* Target = FindProcess(File.ProcMemPid);
     if (!Target || Target->Exited) return 0;
     const bool Live = Target == Task || !Target->RestorePending;
-    std::vector<uint8_t> Buffer(GuestPageSize);
+    std::array<uint8_t, GuestPageSize> Page;
+    size_t Total {};
+    while (Total < Count) {
+      const auto Chunk = std::min<uint64_t>(Count - Total, GuestPageSize - Remote % GuestPageSize);
+      if (Target->Memory.CopyFromProcess(Remote, Page.data(), Chunk, Live) < Chunk) break;
+      std::memcpy(static_cast<uint8_t*>(Buffer) + Total, Page.data(), Chunk);
+      Total += Chunk;
+      Remote += Chunk;
+    }
+    return Total ? static_cast<int64_t>(Total) : -5;
+  }
+
+  // mem_rw stops after the first inaccessible page and returns EIO when it copied no remote bytes.
+  int64_t WriteProcMem(OpenFile& File, uint64_t Local, uint64_t Count, uint64_t Remote) {
+    auto* Target = FindProcess(File.ProcMemPid);
+    if (!Target || Target->Exited) return 0;
+    const bool Live = Target == Task || !Target->RestorePending;
+    std::array<uint8_t, GuestPageSize> Buffer;
     int64_t Total {};
     while (Count) {
       const auto Chunk = std::min<uint64_t>(Count, GuestPageSize - Remote % GuestPageSize);
-      if (Writing) {
-        if (Available(Local, PF_R) < Chunk) return Total ? Total : Fault;
-        if (Target->Memory.CopyToProcess(Remote, reinterpret_cast<const void*>(Local), Chunk, Live) < Chunk) break;
-        // The target's translations of its PF_X pages go stale too.
-        if (Current && Current->Core) InvalidateExecutableRange(Current->Core->CurrentFrame, Remote, Chunk, 0, Target);
-      } else {
-        if (Target->Memory.CopyFromProcess(Remote, Buffer.data(), Chunk, Live) < Chunk) break;
-        std::memcpy(reinterpret_cast<void*>(Local), Buffer.data(), Chunk);
-      }
+      if (!CopyIn(Local, Buffer.data(), Chunk)) return Total ? Total : Fault;
+      if (Target->Memory.CopyToProcess(Remote, Buffer.data(), Chunk, Live) < Chunk) break;
+      if (Current && Current->Core) InvalidateExecutableRange(Current->Core->CurrentFrame, Remote, Chunk, 0, Target);
       Local += Chunk;
       Remote += Chunk;
       Count -= Chunk;
@@ -20530,7 +20761,7 @@ private:
     const auto Words = (Bits + 63) / 64;
     std::vector<uint64_t> Mask(Words);
     if (AccessiblePrefix(Address, Words * 8, PF_R) < Words * 8) return Fault;
-    std::memcpy(Mask.data(), reinterpret_cast<const void*>(Address), Words * 8);
+    if (!CopyIn(Address, Mask.data(), Words * 8)) return Fault;
     if (Bits % 64) Mask.back() &= (uint64_t {1} << (Bits % 64)) - 1;
     for (size_t Index = 1; Index < Mask.size(); ++Index) {
       if (Mask[Index]) return Invalid;
@@ -20585,7 +20816,7 @@ private:
         std::vector<uint64_t> Mask(Bytes / 8);
         Mask[0] = Nodes;
         if (AccessiblePrefix(NodeMask, Bytes, PF_W) < Bytes) return Fault;
-        std::memcpy(reinterpret_cast<void*>(NodeMask), Mask.data(), Bytes);
+        CopyOutBytes(NodeMask, Mask.data(), Bytes);
       }
     }
     return 0;
@@ -20642,13 +20873,13 @@ private:
                   (Nodes && AccessiblePrefix(Nodes, Count * 4, PF_R) < Count * 4))) return Fault;
     for (uint64_t Index = 0; Index < Count; ++Index) {
       uint64_t Page {};
-      std::memcpy(&Page, reinterpret_cast<const void*>(Pages + Index * 8), 8);
+      if (!CopyIn(Pages + Index * 8, &Page, 8)) return Fault;
       int32_t Node {};
-      if (Nodes) std::memcpy(&Node, reinterpret_cast<const void*>(Nodes + Index * 4), 4);
+      if (Nodes && !CopyIn(Nodes + Index * 4, &Node, 4)) return Fault;
       int32_t Result = 0;
       if (!Target->Memory.IsMapped(Page & ~(GuestPageSize - 1), GuestPageSize)) Result = -14;
       else if (Nodes && Node != 0) Result = -19;
-      std::memcpy(reinterpret_cast<void*>(Status + Index * 4), &Result, 4);
+      CopyOutBytes(Status + Index * 4, &Result, 4);
     }
     return 0;
   }

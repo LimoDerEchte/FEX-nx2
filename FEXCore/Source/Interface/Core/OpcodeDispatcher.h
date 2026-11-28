@@ -1708,6 +1708,7 @@ private:
     return IR::SizeToOpSize(GetSrcSize(Op));
   }
 
+  void TranslatedStringMove(X86Tables::DecodedOp Op, bool Copy);
   [[nodiscard]]
   IR::OpSize GetStringOpSize(X86Tables::DecodedOp Op) const;
 

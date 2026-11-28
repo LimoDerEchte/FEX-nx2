@@ -20,10 +20,25 @@ static uint32_t Encode(uint32_t Op, uint32_t Cmp, uint32_t OpArg, uint32_t CmpAr
 
 int main() {
   // Keys.
-  CHECK(MakeFutexKey(0x1000, 5, true) == MakeFutexKey(0x1000, 9, true));
-  CHECK(!(MakeFutexKey(0x1000, 5, false) == MakeFutexKey(0x1000, 9, false)));
-  CHECK(MakeFutexKey(0x1000, 5, true).Pid == 0);
-  CHECK(MakeFutexKey(0x1000, 5, false).Pid == 5);
+  CHECK(MakeFutexKey(0x1000, 5) == MakeFutexKey(0x1000, 5));
+  CHECK(MakeFutexKey(0x1000, 5) != MakeFutexKey(0x1000, 9));
+  CHECK(MakeFutexKey(0x1000, 5) != MakeFutexKey(0x1004, 5));
+  uint32_t Page[2] {};
+  auto Backing = std::shared_ptr<void> {Page, [](void*) {}};
+  const auto Waiting = MakeSharedFutexKey(Backing, 4);
+  {
+    const auto Alias = std::shared_ptr<void> {Backing, Page + 1};
+    CHECK(Waiting == MakeSharedFutexKey(Alias, 4));
+    CHECK(Waiting != MakeSharedFutexKey(Alias, 0));
+  }
+  CHECK(Waiting != MakeFutexKey(4, 5));
+  CHECK(Waiting != MakeFutexKey(4, 0));
+  Backing.reset();
+  CHECK(Waiting.Backing.expired());
+  {
+    const auto Recycled = std::shared_ptr<void> {Page, [](void*) {}};
+    CHECK(Waiting != MakeSharedFutexKey(Recycled, 4));
+  }
 
   // WAKE_OP: five operations.
   uint32_t Word = 10, Old = 0;

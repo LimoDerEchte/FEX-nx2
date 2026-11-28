@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: MIT
 #include "Interface/Context/Context.h"
+
+#include <FEXCore/Core/GuestMemory.h>
 #include "Interface/Core/OpcodeDispatcher.h"
 #include "Interface/Core/Dispatcher/Dispatcher.h"
 #include "Interface/Core/X86Tables/X86Tables.h"
@@ -17,6 +19,11 @@
 namespace FEXCore::Context {
 fextl::unique_ptr<FEXCore::Context::Context> FEXCore::Context::Context::CreateNewContext(const FEXCore::HostFeatures& Features) {
   return fextl::make_unique<FEXCore::Context::ContextImpl>(Features);
+}
+
+fextl::unique_ptr<FEXCore::Context::Context>
+FEXCore::Context::Context::CreateNewContext(const FEXCore::HostFeatures& Features, std::shared_ptr<Core::GuestMemory> Memory) {
+  return fextl::make_unique<FEXCore::Context::ContextImpl>(Features, std::move(Memory));
 }
 
 void FEXCore::Context::ContextImpl::CompileRIP(FEXCore::Core::InternalThreadState* Thread, uint64_t GuestRIP) {

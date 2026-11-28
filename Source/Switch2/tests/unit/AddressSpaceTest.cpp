@@ -1,13 +1,16 @@
 // SPDX-License-Identifier: MIT
-#include "GuestAddressSpace.h"
+#include "CheckedGuestMemory.h"
+#include "GuestFutex.h"
 
 #include <cassert>
 #include <elf.h>
 #include <sys/mman.h>
 
 using Switch2Guest::ArenaBackend;
+using Switch2Guest::CheckedGuestMemory;
 using Switch2Guest::GuestAddressSpace;
 using Switch2Guest::GuestArena;
+using Switch2Guest::MakeSharedFutexKey;
 using Switch2Guest::PageSize;
 
 // Uncommitted arena memory is PROT_NONE on the host, so any stray access to
@@ -26,6 +29,163 @@ struct HostBackend : ArenaBackend {
 static constexpr size_t G = GuestArena::Granule;
 static constexpr size_t ArenaBytes = 128 * G;
 
+static void CheckStringAcrossBacking(GuestArena& Arena) {
+  GuestAddressSpace Storage {Arena};
+  const auto Host = Storage.Allocate(3 * PageSize, PF_R | PF_W);
+  assert(Host);
+  const auto Owner = Storage.StorageAt(Host);
+  GuestAddressSpace ChildView {Arena};
+  constexpr uint64_t Guest = 0x400000;
+  assert(ChildView.RegisterImageBacking(Guest, PageSize, PF_R, Owner));
+  auto* Second = Storage.Borrow(Host + 2 * PageSize, PageSize, PF_W);
+  assert(ChildView.RegisterImageBacking(Guest + PageSize, PageSize, PF_R, {Owner, Second}));
+  auto* Tail = Storage.Borrow(Host + PageSize - 2, 2, PF_W);
+  std::memcpy(Tail, "ab", 2);
+  std::memcpy(Second, "cd", 3);
+  std::string Text;
+  using Status = GuestAddressSpace::StringStatus;
+  assert(!ChildView.Borrow(Guest + PageSize - 2, 5, PF_R));
+  assert(ChildView.ReadString(Guest + PageSize - 2, PageSize, Text) == Status::Complete && Text == "abcd");
+  assert(ChildView.ReadString(Guest + PageSize - 2, 4, Text) == Status::TooLong);
+  Tail[1] = 0;
+  assert(ChildView.ReadString(Guest + PageSize - 2, PageSize, Text) == Status::Complete && Text == "a");
+  const auto Last = Guest + 2 * PageSize - 1;
+  Second[PageSize - 1] = 'x';
+  assert(ChildView.ReadString(Last, 2, Text) == Status::Fault);
+}
+
+static void CheckIndependentFork(GuestArena& Arena) {
+  GuestAddressSpace Parent {Arena};
+  const auto Base = Parent.Allocate(5 * PageSize, PF_R | PF_W);
+  assert(Base);
+  const auto Shared = Base + PageSize;
+  const auto Wiped = Base + 2 * PageSize;
+  const auto Dropped = Base + 3 * PageSize;
+  const auto Lazy = Base + 4 * PageSize;
+  Parent.ReplaceSharing(Shared, PageSize, true);
+  Parent.ChangeAttribute(Wiped, PageSize, Parent.WipeOnFork, true);
+  Parent.ChangeAttribute(Dropped, PageSize, Parent.DontFork, true);
+  Parent.Discard(Lazy, PageSize);
+  assert(Parent.Set(Lazy, PageSize, 0));
+  *Parent.Borrow(Base, 1, PF_W) = 11;
+  *Parent.Borrow(Shared, 1, PF_W) = 22;
+  *Parent.Borrow(Wiped, 1, PF_W) = 33;
+  auto Child = Parent.ForkIndependent();
+  assert(Child);
+  assert(*Child->Borrow(Base, 1, PF_R) == 11 && Child->Borrow(Base, 1, PF_R) != Parent.Borrow(Base, 1, PF_R));
+  assert(Child->Borrow(Shared, 1, PF_R) == Parent.Borrow(Shared, 1, PF_R));
+  const auto ParentKey = Parent.SharedAt(Shared + 4);
+  const auto ChildKey = Child->SharedAt(Shared + 4);
+  assert(ParentKey && ChildKey && ParentKey->Offset == ChildKey->Offset);
+  assert(!ParentKey->Storage.owner_before(ChildKey->Storage) && !ChildKey->Storage.owner_before(ParentKey->Storage));
+  assert(*Child->Borrow(Wiped, 1, PF_R) == 0 && !Child->IsMapped(Dropped, PageSize));
+  assert(Child->IsMapped(Lazy, PageSize) && !Child->PageCommitted(Lazy));
+  assert(Child->Set(Lazy, PageSize, PF_R) && *Child->Borrow(Lazy, 1, PF_R) == 0);
+  *Child->Borrow(Base, 1, PF_W) = 44;
+  *Child->Borrow(Shared, 1, PF_W) = 55;
+  assert(*Parent.Borrow(Base, 1, PF_R) == 11 && *Parent.Borrow(Shared, 1, PF_R) == 55);
+
+  GuestAddressSpace Aliases {Arena};
+  const auto Storage = Parent.StorageAt(Shared);
+  constexpr uint64_t FirstAlias = 0x40000000;
+  constexpr uint64_t SecondAlias = FirstAlias + PageSize;
+  assert(Aliases.RegisterSharedFile(FirstAlias, PageSize, PF_R | PF_W, Storage, true, {}, Shared));
+  assert(Aliases.RegisterSharedFile(SecondAlias, PageSize, PF_R | PF_W, Storage, true, {}, Shared));
+  *Aliases.Borrow(FirstAlias, 1, PF_W) = 66;
+  assert(*Aliases.Borrow(SecondAlias, 1, PF_R) == 66);
+  assert(Aliases.SharedAt(FirstAlias)->Offset == PageSize);
+  assert(Aliases.SharedAt(SecondAlias)->Offset == PageSize);
+  assert(Aliases.Set(FirstAlias, PageSize, Aliases.Unmapped, true));
+  assert(*Aliases.Borrow(SecondAlias, 1, PF_R) == 66);
+}
+
+static void CheckForkAddressReuse(GuestArena& Arena) {
+  GuestAddressSpace Parent {Arena};
+  const auto Address = Parent.Allocate(PageSize, PF_R | PF_W);
+  assert(Address);
+  *Parent.Borrow(Address, 1, PF_W) = 42;
+  auto Child = Parent.ForkIndependent();
+  assert(Child);
+  Parent = GuestAddressSpace {Arena};
+  assert(!Child->AllocateAt(Address, PageSize, PF_R | PF_W));
+  const auto NewAddress = Child->Allocate(PageSize, PF_R | PF_W);
+  assert(NewAddress && NewAddress != Address);
+  assert(*Child->Borrow(Address, 1, PF_R) == 42);
+}
+
+static void CheckGuestMemory(GuestArena& Arena) {
+  using Fault = CheckedGuestMemory::Fault;
+  GuestAddressSpace Other {Arena};
+  const auto Hidden = Other.Allocate(PageSize, PF_R | PF_W | PF_X);
+  auto Mm = std::make_shared<GuestAddressSpace>(Arena);
+  CheckedGuestMemory Memory {Mm};
+  const auto Base = Mm->Allocate(2 * PageSize, PF_R | PF_W | PF_X);
+  assert(Hidden && Base);
+  const auto End = Base + PageSize;
+  std::array<uint8_t, 2> Bytes {12, 34};
+  assert(Memory.AccessData(End - 1, Bytes, true).Status == Fault::None);
+  Bytes = {};
+  assert(Memory.ReadCode(End - 1, Bytes).Read == 2 && Bytes[0] == 12 && Bytes[1] == 34);
+
+  assert(Mm->Set(End, PageSize, PF_R));
+  const auto FetchFault = Memory.ReadCode(End - 1, Bytes);
+  assert(FetchFault.Read == 1 && FetchFault.Status == Fault::Protection);
+  Bytes = {56, 78};
+  const auto Write = Memory.AccessData(End - 1, Bytes, true);
+  assert(Write.Status == Fault::Protection && Write.Address == End);
+  assert(Memory.AccessData(End - 1, Bytes, false).Status == Fault::None && Bytes[0] == 12 && Bytes[1] == 34);
+  assert(Memory.ResolveAtomic(End, 4).Result.Status == Fault::Protection);
+  assert(Memory.ResolveAtomic(End - 1, 2).Result.Address == End);
+  assert(Memory.ResolveAtomic(Base + 1, 2).Result.Status == Fault::Unsupported);
+
+  const auto Atomic = Memory.ResolveAtomic(Base, 4);
+  assert(Atomic.Result.Status == Fault::None && reinterpret_cast<uint64_t>(Atomic.Host) == Base);
+  std::memcpy(Atomic.Host, Bytes.data(), Bytes.size());
+  Bytes = {};
+  assert(Memory.AccessData(Base, Bytes, false).Status == Fault::None && Bytes[0] == 12 && Bytes[1] == 34);
+
+  assert(Memory.AccessData(Hidden, Bytes, false).Status == Fault::Unmapped);
+  assert(Memory.AccessData(Hidden, Bytes, true).Status == Fault::Unmapped);
+  const auto MissingCode = Memory.ReadCode(Hidden, Bytes);
+  assert(MissingCode.Read == 0 && MissingCode.Status == Fault::Unmapped);
+  assert(Memory.ResolveAtomic(Hidden, 4).Result.Status == Fault::Unmapped);
+  assert(Memory.AccessData(UINT64_MAX, Bytes, false).Status == Fault::Unmapped);
+
+  constexpr uint64_t Linked = 0x400000;
+  auto Backing = Other.StorageAt(Hidden);
+  assert(Mm->RegisterImageBacking(Linked, PageSize, PF_R | PF_W | PF_X, Backing));
+  assert(!Mm->RegisterImageBacking(Linked, PageSize, PF_R, Backing));
+  assert(Memory.AccessData(Hidden, Bytes, false).Status == Fault::Unmapped);
+  Bytes = {91, 92};
+  assert(Memory.AccessData(Linked, Bytes, true).Status == Fault::None);
+  assert(reinterpret_cast<const uint8_t*>(Hidden)[0] == 91);
+  assert(Memory.ResolveAtomic(Linked, 4).Host == reinterpret_cast<uint8_t*>(Hidden));
+  assert(Memory.ResolveCacheLine(Linked).Host == reinterpret_cast<uint8_t*>(Hidden));
+  assert(Mm->Borrow(Linked, PageSize, PF_R) == reinterpret_cast<uint8_t*>(Hidden));
+  assert(!Mm->Borrow(Linked, PageSize + 1, PF_R));
+  const auto Low = Mm->Allocate32(PageSize, PF_R | PF_W, false);
+  assert(Low >= 0x40000000 && Low < 0x80000000);
+  assert(Mm->Borrow(Low, PageSize, PF_R) != reinterpret_cast<uint8_t*>(Low));
+  Bytes = {43, 44};
+  assert(Memory.AccessData(Low, Bytes, true).Status == Fault::None);
+  assert(Mm->Set(Low, PageSize, Mm->Unmapped, true));
+  assert(Memory.AccessData(Low, Bytes, false).Status == Fault::Unmapped);
+  assert(Mm->SavePrivatePages());
+  Bytes = {};
+  assert(Memory.AccessData(Linked, Bytes, true).Status == Fault::None);
+  Mm->RestorePrivatePages();
+  assert(Memory.ReadCode(Linked, Bytes).Read == Bytes.size() && Bytes[0] == 91 && Bytes[1] == 92);
+  assert(Mm->Set(End, PageSize, Mm->Unmapped, true));
+  const auto Read = Memory.AccessData(End - 1, Bytes, false);
+  assert(Read.Status == Fault::Unmapped && Read.Address == End);
+
+  // The context may hold the last reference. The pointer is borrowed until
+  // dispatch is quiesced, and must be re-resolved after an unmap.
+  Mm.reset();
+  assert(Arena.IsCommitted(Base, PageSize));
+  assert(Memory.ResolveAtomic(Base, 4).Host == Atomic.Host);
+}
+
 int main() {
   void* Map = mmap(nullptr, ArenaBytes + G, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
   assert(Map != MAP_FAILED);
@@ -33,6 +193,43 @@ int main() {
   HostBackend Backend;
   GuestArena Arena {Backend, ArenaBase, ArenaBytes, 16 * G};
   GuestArena::Current() = &Arena;
+  CheckGuestMemory(Arena);
+  CheckIndependentFork(Arena);
+  CheckForkAddressReuse(Arena);
+  CheckStringAcrossBacking(Arena);
+  assert(Arena.Committed() == 0);
+  {
+    GuestAddressSpace Memory {Arena};
+    const auto Shared = Memory.Allocate(2 * PageSize, PF_R | PF_W, true);
+    assert(Shared);
+    const auto KeyAt = [](const GuestAddressSpace& Mm, uint64_t Address) {
+      const auto Location = Mm.SharedAt(Address);
+      assert(Location);
+      return MakeSharedFutexKey(Location->Storage, Location->Offset);
+    };
+    const auto First = KeyAt(Memory, Shared + 4);
+    const auto Second = KeyAt(Memory, Shared + PageSize + 4);
+    assert(First != Second);
+    {
+      const auto Child = Memory.ForkChild();
+      assert(First == KeyAt(Child, Shared + 4));
+      assert(Second == KeyAt(Child, Shared + PageSize + 4));
+    }
+    assert(Memory.CanReplace(Shared, PageSize, true));
+    Memory.ReplaceSharing(Shared, PageSize, true);
+    const auto Replacement = KeyAt(Memory, Shared + 4);
+    assert(First != Replacement && Second == KeyAt(Memory, Shared + PageSize + 4));
+    assert(Memory.Set(Shared + PageSize, PageSize, Memory.Unmapped, true));
+    assert(!Memory.SharedAt(Shared + PageSize + 4));
+    uint64_t NewAddress {};
+    assert(Memory.Remap(Shared, PageSize, 2 * PageSize, false, false, std::nullopt, NewAddress) ==
+           GuestAddressSpace::RemapStatus::Ok);
+    assert(NewAddress == Shared && Second != KeyAt(Memory, Shared + PageSize + 4));
+    assert(Memory.Set(Shared, 2 * PageSize, Memory.Unmapped, true));
+    assert(First.Backing.expired() && Replacement.Backing.expired());
+    assert(Memory.AllocateAt(Shared, 2 * PageSize, PF_R | PF_W, true));
+    assert(First != KeyAt(Memory, Shared + 4));
+  }
   GuestAddressSpace Space {Arena};
   const auto Start = Space.Allocate(5 * PageSize, PF_R | PF_W);
   assert(Start && Start % PageSize == 0);
@@ -100,6 +297,10 @@ int main() {
   assert(!Sender.RegisterSharedFile(SharedFile, PageSize, PF_R, Backing));
   assert(Sender.Owns(SharedFile, PageSize) && !Sender.Owns(SharedFile, PageSize, true));
   assert(Receiver.RegisterSharedFile(SharedFile, PageSize, PF_R, Backing, false));
+  const auto FileWord = Sender.SharedAt(SharedFile + 4);
+  const auto FileAlias = Receiver.SharedAt(SharedFile + 4);
+  assert(FileWord && FileAlias && FileWord->Offset == 4);
+  assert(MakeSharedFutexKey(FileWord->Storage, FileWord->Offset) == MakeSharedFutexKey(FileAlias->Storage, FileAlias->Offset));
   assert(!Receiver.HasWritableFileMapping(Backing));
   assert(!Receiver.AllowsFileMappingWrite(SharedFile, PageSize));
   assert(Receiver.AllowsFileMappingWrite(SharedFile + PageSize, PageSize));

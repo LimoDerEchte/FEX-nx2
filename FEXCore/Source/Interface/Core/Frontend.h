@@ -159,25 +159,32 @@ private:
   uint64_t ExecutableRangeEnd {};
   bool ExecutableRangeWritable {};
   bool HitNonExecutableRange {};
+  uint8_t FetchFaultOffset {};
+  Core::GuestMemory::Fault FetchFault {};
+  void RecordFetchFault(Core::GuestMemory::Fault Status, uint8_t Offset);
   bool HitBadRelocation {};
   uint32_t HitBreakpoint {~0U};
 
   struct DecodeStream {
     // Original instruction stream RIP location.
-    const uint8_t* InstStream;
+    uint64_t GuestAddress;
 
     // Adjusted location for FEX actually decodes from.
     const uint8_t* AdjustedInstStream;
 
     DecodeStream& operator-=(size_t offset) noexcept {
-      InstStream -= offset;
-      AdjustedInstStream -= offset;
+      GuestAddress -= offset;
+      if (AdjustedInstStream) {
+        AdjustedInstStream -= offset;
+      }
       return *this;
     }
 
     DecodeStream& operator+=(size_t offset) noexcept {
-      InstStream += offset;
-      AdjustedInstStream += offset;
+      GuestAddress += offset;
+      if (AdjustedInstStream) {
+        AdjustedInstStream += offset;
+      }
       return *this;
     }
   };

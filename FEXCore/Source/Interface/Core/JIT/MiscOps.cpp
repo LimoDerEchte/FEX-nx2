@@ -15,6 +15,7 @@ $end_info$
 #include "Interface/Core/JIT/DebugData.h"
 #include "Interface/Core/JIT/JITClass.h"
 
+#include <FEXCore/Core/GuestMemory.h>
 #include <FEXCore/Core/SignalDelegator.h>
 #include <FEXCore/Debug/InternalThreadState.h>
 #include <FEXCore/Utils/EnumUtils.h>
@@ -43,6 +44,7 @@ DEF_OP(WFET) {
 
 DEF_OP(GuestOpcode) {
   auto Op = IROp->C<IR::IROp_GuestOpcode>();
+  GuestInstructionRIP = Entry + Op->GuestEntryOffset;
   // metadata
   DebugData->GuestOpcodes.push_back({Op->GuestEntryOffset, GetCursorAddress<uint8_t*>() - CodeData.BlockBegin});
 }
@@ -84,7 +86,9 @@ DEF_OP(Break) {
   str(TMP1, STATE, offsetof(FEXCore::Core::CpuStateFrame, SynchronousFaultData));
   str(FaultGPR.X(), STATE, offsetof(FEXCore::Core::CpuStateFrame, SynchronousFaultData) + 8);
 
-  if (CTX->HostFeatures.ProcessFeatures.SupportsFaultFreeSynchronousFaults) {
+  if (CTX->GuestMemory && CTX->GuestMemory->ReturnSynchronousFaults()) {
+    EmitSynchronousFaultExit();
+  } else if (CTX->HostFeatures.ProcessFeatures.SupportsFaultFreeSynchronousFaults) {
     ldr(TMP1, STATE, offsetof(FEXCore::Core::CpuStateFrame, Pointers.GuestSignal_SynchronousFault));
     br(TMP1);
   } else {

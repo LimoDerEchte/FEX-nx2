@@ -1,7 +1,142 @@
 # Milestone 6: non-PIE executables (low guest address window)
 
-Status: deferred by the user on 2026-11-25 (reordered 2026-11-27: now M6, after M5 /proc, /sys, /dev and input). Draft only; nothing implemented. Discuss the design with
-the user before starting.
+## Execution plan after M5
+
+Baseline: `nx2` at `b358dae49`. Run the following tasks sequentially with gpt-6.2-sol at medium effort.
+Each task hands its diff, verification commands, results and remaining coverage to the next. The orchestrator
+owns hardware debugging and the acceptance suite. Run one whole-milestone review after implementation.
+The original proposal below is retained for context. Use this section where the two differ.
+
+### Findings and decisions
+
+- The present ELF loader rejects ET_EXEC before examining load segments. It also bounds absolute virtual addresses
+  by MaxElfSize, rejects alignment above 4 KiB, allocates from zero through ImageEnd plus decoder lookahead, and
+  derives segment addresses from the allocation pointer. Changing the type check alone cannot work. Separate file
+  size, mapped guest span, load bias and backing ownership. Inspect the target Python and its interpreter with
+  `readelf -hW -lW` before choosing limits. Preserve validation of truncated headers, entry and dynamic data.
+- The alias arena already implements reservation, commitment and rollback in runtime/memory/GuestArena.h.
+  Reserve through it. A low guest address and the numeric high address of its backing must never give two
+  guest-accessible names to one page. Test this through both syscall copy and generated code. Merely reserving
+  backing prevents allocator reuse but does not prevent a guest from constructing the high pointer.
+- Keep address translation per address space, with separate operations for guest address lookup, host access
+  and reverse fault lookup. Classify by the whole access range. Scalar accesses crossing a mapping boundary,
+  REP in either direction, masked vector lanes and gathers cannot all translate just their starting address.
+  Keep RIP, signal state, futex identity and cache invalidation keys in guest coordinates.
+- Use software translation for isolated fork children. Each guest address space owns a sparse map from guest
+  page ranges to backing objects, offsets and guest permissions. For an access within one range, the host address
+  is the backing base plus its mapping offset plus the displacement within the range. A constant delta can
+  optimize a uniform range. Look up sparse exceptions for shared pages. A guest address with no mapping faults.
+  This choice needs only one host mapping of each shared object. The M3 probe showed that svcMapMemory revokes
+  access at its source while the alias exists (Milestone3Sdk.md, console results).
+- At fork, quiesce the parent's threads while constructing the child view. Keep guest addresses, eagerly copy
+  resident private pages into independent backing, retain lazy zero pages, omit DONTFORK and zero WIPEONFORK
+  ranges. For each shared range retain the same object and offset, including anonymous shared pages inside an
+  otherwise private reservation. Preserve per-view permissions. Publish the child only after all copies and
+  references succeed. On allocation failure unwind and resume the parent. Threads sharing an mm use one view.
+- RegisterSharedFile already retains storage for memfd and SysV mappings. Give anonymous shared allocations
+  equally stable identity. Overlapping shared file views must resolve common file pages to common backing before
+  parallel use. A shared futex key uses backing identity and aligned byte offset. A private futex key uses mm
+  identity and guest address. Retain shared identity while waiters reference it so reuse cannot wake an old
+  waiter. Update GuestRuntime's MakeFutexKey caller and GuestFutex.h together. Guest atomics and syscall-side
+  atomic operations must access the same host word.
+- Keep the parent on its established backing when possible. Transition any identity-mode context that can
+  address another view's backing to checked translation before resuming it. Synchronize this switch with active
+  JIT blocks and invalidate affected translations. Cross-process reads select the target view explicitly.
+  Isolated fork pairs must run without ForkView resident swaps or SavePrivatePages/RestorePrivatePages calls.
+  Keep the current scheduler for legacy views during implementation.
+- First integration gate: fork two workers at identical guest VAs, write distinct private sentinels, and have
+  both increment a shared word with LOCK XADD. Verify both final counts and sentinels. Map one shared object at
+  different guest VAs and verify futex wait/wake across the aliases. Replace one mapping and prove that the old
+  alias still addresses the original object. Instrument dispatch to confirm both workers overlap with zero
+  snapshot swaps. Run through the normal console launcher before accepting the parallel path.
+- This checkout runs on x86-64. Native Linux can validate ELF fixtures, allocator behavior and syscall expectations.
+  Executing the AArch64 JIT requires an AArch64 runner or the console. Code generation alone proves emission only.
+
+### Task 1 — Address model, backing and ELF preparation
+
+Trace normal launcher, exec and fork callers before edits. Implement the address-space representation and a checked
+range translator for identity, private translated and shared backing. Define ownership across fork, exec and exit.
+Reserve the low window once per independent view, commit touched pages and retain guest page permissions. Reject
+overflow, holes, protected pages and fixed-placement collisions. Verify null-page behavior against the guest policy.
+Separate ELF validation from placement. For ET_EXEC use link addresses, zero BSS and preserve gaps. For ET_DYN
+keep its existing bias. Build and release a candidate image transactionally so a failed exec preserves the caller.
+Keep the normal launcher on the working path until JIT and syscall consumers are ready.
+
+Done when host tests cover two independent views at the same guest address, shared bytes, lazy commitment,
+partial unmap, failed allocation rollback, alignment and malformed images. Record the actual host addresses
+used to establish that guest and backing differ. Verify existing ELF and memory targets.
+
+### Task 2 — Instruction fetch, JIT and fork feasibility
+
+Start at FEXCore/Source/Interface/Core/Frontend.cpp (AdjustAddrForSpecialRegion), JIT/MemoryOps.cpp,
+JIT/AtomicOps.cpp and Dispatcher/Dispatcher.cpp. Inventory individual dereference sites, including helper calls,
+code validation, REP, implicitly accessed stack memory, masked and gathered lanes, and instruction fetch at page
+ends. Identify host-only pointers such as CPU state and spill slots. Translate final guest effective addresses
+after segment-base addition and x86 address-size wrapping. Preserve guest PCs for branches and RIP-relative data.
+Keep common FEXCore changes opt-in and platform-neutral. Prevent block or disk-cache reuse across incompatible
+translation modes and backing lifetimes. Ensure the identity path emits unchanged instructions for a fixed corpus.
+
+Run a small translated fixture with two different backings and identical guest RIPs. Check byte-exact loads,
+stores, LOCK operations, forward/backward REP, per-lane accesses and indirect calls. Check modified code after
+invalidation. Demonstrate fork sharing and private isolation under contention before enabling concurrent fork
+dispatch. Record platform and measurements for both PIE and translated workloads.
+
+### Task 3 — Runtime integration and normal launch
+
+Audit runtime pointer casts by consumer, including nested iovecs, signals and sigreturn, pointer-valued ioctl
+fields, socket messages, clone TID writes, robust lists, pipe-held pages and process_vm/proc memory transfers.
+Every copy names the target process and checks the entire range or preserves Linux partial-copy behavior.
+Use guest addresses for brk, mmap results, maps, auxv, signal frames and pointers returned inside structures.
+Keep shared futex keys stable across views. Preserve fork inheritance, CLOEXEC and thread teardown. Cover both
+launcher SpawnSession and ExecGuest, static entry and dynamic interpreter startup. Exercise PIE → ET_EXEC →
+PIE exec and failure in the middle. Respect MAP_FIXED_NOREPLACE, hints and MAP_32BIT limits, and document
+unsupported placements. Test simultaneous tabs running the same non-PIE binary with independent writable data.
+
+[RunMappingSyscall](../runtime/GuestRuntime.cpp) holds the checked process's siblings out of translated
+code while it changes mappings, backing, or page flags. The caller resumes through dispatch after the
+syscall. At that boundary, generated atomics have finished with any borrowed host pointer. Other
+runtime paths that replace the address space (view swaps, exec and retirement) already stop the affected
+threads. [DeliverSynchronousFault](../runtime/GuestRuntime.cpp) receives translated trap metadata
+through the normal dispatch return.
+
+Every normal launcher session uses checked memory. Fork constructs an independent child view before
+publication, and exec installs the candidate into the existing process mm after retiring its siblings.
+The 0.19.2 console run confirmed overlapping dispatch and independent private writes. The 0.19.3 run
+confirmed futex wake across aliases and Ubuntu Python compileall.
+
+The review traced low data through checked fetch and syscall copies, private and shared pages through
+fork, and prepared ELF ownership through failed exec and publication. In particular, nested socket
+vectors now resolve guest addresses before reaching host buffers, and pipe pins track guest ranges
+for invalidation. Check aligned scalar operations and signal delivery in Final Pass. Unaligned and split
+locked accesses remain unsupported in checked mode. The gather emitter still needs to preserve
+partial result and mask state on fault. The SD file view can reuse a covering backing across processes.
+Partially overlapping views that need a larger backing still fail with ENOMEM.
+Cross-mm invalidation for shared executable writes remains open. The console Final Pass also needs to
+establish compatibility and timing for every ordinary launcher session.
+
+### Whole-milestone review and acceptance
+
+Give one fresh reviewer the baseline, full diff and task evidence. Trace a low instruction, a nested syscall
+pointer, a fork-shared atomic and a failed exec from entry to cleanup. Check boundary arithmetic, alias exposure,
+cross-process invalidation, signal delivery, lifetime races and disabled-mode changes to Linux and Windows.
+Report findings with file, line, trigger and observable consequence. The orchestrator fixes findings and adds
+regressions for each confirmed defect.
+
+Build static and dynamically linked x86-64 ET_EXEC fixtures and verify ELF type and PT_INTERP with readelf.
+Run them natively first. Cover absolute and RIP-relative references, BSS, function pointers, syscall buffers,
+AT_ENTRY/AT_PHDR/AT_BASE, brk and fixed mappings, fork/private/shared visibility, cross-process futex wakes,
+signals and both exec transitions. Include negative cases for overlapping segments, invalid entry and exhausted
+backing. Exercise the installed Ubuntu Python with imports and compileall on writable scratch. Report missing
+RootFS prerequisites explicitly. Benchmark a fixed PIE workload and the existing fork-switch workload against M5
+on the same console settings. Record timings and any measured regression before acceptance.
+
+Stage suites as ordinary Run ELF entries with sidecars and add them to FINAL_PASS_SUITES in tools/StageDebian.py.
+Use the existing results-file format and exit 42 on zero failures. Build guest_nro in build/guest and verify
+embedded assets. For debugging, hand off the affected existing suite and expected output. Final acceptance uses
+the launcher's Final Pass Suite and the stock Python workload. Record native, host-build and console results
+separately in NextMilestone.md. Commit once after hardware acceptance.
+
+## Original design proposal
 
 ## Why
 

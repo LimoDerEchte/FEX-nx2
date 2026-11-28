@@ -22,6 +22,14 @@ DEF_OP(CASPair) {
   auto Desired1 = GetReg(Op->DesiredHi);
   auto MemSrc = GetReg(Op->Addr);
 
+  if (CTX->GuestMemory) {
+    const auto Host = ResolveGuestAtomic(MemSrc, 2 * IR::OpSizeToSize(IROp->ElementSize));
+    sub(ARMEmitter::Size::i64Bit, ARMEmitter::Reg::rsp, ARMEmitter::Reg::rsp, 16);
+    str(REG_CALLRET_SP, ARMEmitter::Reg::rsp);
+    mov(REG_CALLRET_SP, Host.X());
+    MemSrc = REG_CALLRET_SP;
+  }
+
   const auto EmitSize = IROp->ElementSize == IR::OpSize::i64Bit ? ARMEmitter::Size::i64Bit : ARMEmitter::Size::i32Bit;
   if (CTX->HostFeatures.SupportsAtomics) {
     // RA has heuristics to try to pair sources, but we need to handle the cases
@@ -87,6 +95,10 @@ DEF_OP(CASPair) {
     // Restore
     msr(ARMEmitter::SystemRegister::NZCV, TMP1);
   }
+  if (CTX->GuestMemory) {
+    ldr(REG_CALLRET_SP, ARMEmitter::Reg::rsp);
+    add(ARMEmitter::Size::i64Bit, ARMEmitter::Reg::rsp, ARMEmitter::Reg::rsp, 16);
+  }
 }
 
 DEF_OP(CAS) {
@@ -100,6 +112,9 @@ DEF_OP(CAS) {
   auto Expected = GetReg(Op->Expected);
   auto Desired = GetReg(Op->Desired);
   auto MemSrc = GetReg(Op->Addr);
+  if (CTX->GuestMemory) {
+    MemSrc = ResolveGuestAtomic(MemSrc, IR::OpSizeToSize(IROp->Size));
+  }
   auto Dst = GetReg(Node);
 
   if (CTX->HostFeatures.SupportsAtomics) {
@@ -147,6 +162,9 @@ DEF_OP(AtomicSwap) {
                                                                                                                                  "size");
 
   auto MemSrc = GetReg(Op->Addr);
+  if (CTX->GuestMemory) {
+    MemSrc = ResolveGuestAtomic(MemSrc, IR::OpSizeToSize(IROp->Size));
+  }
   auto Src = GetReg(Op->Value);
 
   const auto EmitSize = ConvertSize(IROp);
@@ -173,6 +191,9 @@ DEF_OP(AtomicFetchAdd) {
   const auto SubEmitSize = ConvertSubRegSize8(IROp->Size);
 
   auto MemSrc = GetReg(Op->Addr);
+  if (CTX->GuestMemory) {
+    MemSrc = ResolveGuestAtomic(MemSrc, IR::OpSizeToSize(IROp->Size));
+  }
   auto Src = GetReg(Op->Value);
 
   if (CTX->HostFeatures.SupportsAtomics) {
@@ -194,6 +215,9 @@ DEF_OP(AtomicFetchSub) {
   const auto SubEmitSize = ConvertSubRegSize8(IROp->Size);
 
   auto MemSrc = GetReg(Op->Addr);
+  if (CTX->GuestMemory) {
+    MemSrc = ResolveGuestAtomic(MemSrc, IR::OpSizeToSize(IROp->Size));
+  }
   auto Src = GetReg(Op->Value);
 
   if (CTX->HostFeatures.SupportsAtomics) {
@@ -216,6 +240,9 @@ DEF_OP(AtomicFetchAnd) {
   const auto SubEmitSize = ConvertSubRegSize8(IROp->Size);
 
   auto MemSrc = GetReg(Op->Addr);
+  if (CTX->GuestMemory) {
+    MemSrc = ResolveGuestAtomic(MemSrc, IR::OpSizeToSize(IROp->Size));
+  }
   auto Src = GetReg(Op->Value);
 
   if (CTX->HostFeatures.SupportsAtomics) {
@@ -238,6 +265,9 @@ DEF_OP(AtomicFetchCLR) {
   const auto SubEmitSize = ConvertSubRegSize8(IROp->Size);
 
   auto MemSrc = GetReg(Op->Addr);
+  if (CTX->GuestMemory) {
+    MemSrc = ResolveGuestAtomic(MemSrc, IR::OpSizeToSize(IROp->Size));
+  }
   auto Src = GetReg(Op->Value);
 
   if (CTX->HostFeatures.SupportsAtomics) {
@@ -259,6 +289,9 @@ DEF_OP(AtomicFetchOr) {
   const auto SubEmitSize = ConvertSubRegSize8(IROp->Size);
 
   auto MemSrc = GetReg(Op->Addr);
+  if (CTX->GuestMemory) {
+    MemSrc = ResolveGuestAtomic(MemSrc, IR::OpSizeToSize(IROp->Size));
+  }
   auto Src = GetReg(Op->Value);
 
   if (CTX->HostFeatures.SupportsAtomics) {
@@ -280,6 +313,9 @@ DEF_OP(AtomicFetchXor) {
   const auto SubEmitSize = ConvertSubRegSize8(IROp->Size);
 
   auto MemSrc = GetReg(Op->Addr);
+  if (CTX->GuestMemory) {
+    MemSrc = ResolveGuestAtomic(MemSrc, IR::OpSizeToSize(IROp->Size));
+  }
   auto Src = GetReg(Op->Value);
 
   if (CTX->HostFeatures.SupportsAtomics) {
@@ -301,6 +337,9 @@ DEF_OP(AtomicFetchNeg) {
   const auto SubEmitSize = ConvertSubRegSize8(IROp->Size);
 
   auto MemSrc = GetReg(Op->Addr);
+  if (CTX->GuestMemory) {
+    MemSrc = ResolveGuestAtomic(MemSrc, IR::OpSizeToSize(IROp->Size));
+  }
 
   if (CTX->HostFeatures.SupportsAtomics) {
     // Use a CAS loop to avoid needing to emulate unaligned LLSC atomics

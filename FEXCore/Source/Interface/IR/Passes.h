@@ -12,7 +12,7 @@ namespace FEXCore::IR {
 class Pass;
 
 fextl::unique_ptr<Pass> CreateDeadFlagCalculationEliminination();
-fextl::unique_ptr<Pass> CreateRegisterAllocationPass(const CPUIDEmu* CPUID);
+fextl::unique_ptr<Pass> CreateRegisterAllocationPass(const CPUIDEmu* CPUID, bool Translated);
 fextl::unique_ptr<Pass> CreateX87StackOptimizationPass(const HostFeatures&, OpSize GPROpSize);
 
 namespace Validation {

@@ -8,10 +8,12 @@ $end_info$
 #include "Interface/Context/Context.h"
 #include "FEXCore/IR/IR.h"
 #include "Interface/Core/LookupCache.h"
+#include "Utils/crc32.h"
 
 #include "Interface/Core/JIT/JITClass.h"
 
 #include <FEXCore/Core/Thunks.h>
+#include <FEXCore/Core/GuestMemory.h>
 #include <FEXCore/Core/X86Enums.h>
 #include <FEXCore/Debug/InternalThreadState.h>
 #include <FEXCore/HLE/SyscallHandler.h>
@@ -336,6 +338,7 @@ DEF_OP(Syscall) {
 }
 
 DEF_OP(Thunk) {
+  LOGMAN_THROW_A_FMT(!CTX->GuestMemory, "Native thunks do not support translated guest memory");
   auto Op = IROp->C<IR::IROp_Thunk>();
   // Arguments are passed as follows:
   // X0: CTX
@@ -373,11 +376,45 @@ DEF_OP(ValidateCode) {
   const auto Dst = GetReg(Node);
   const auto CRC32Reg = GetReg(Op->crc);
 
+  // Use the existing inline CRC when the memory owner can keep the code
+  // backing stable. This replaces a full register spill for every instruction.
+  const auto* Direct = CTX->GuestMemory ? CTX->GuestMemory->DirectCode(GuestInstructionRIP, len) : nullptr;
+  if (CTX->GuestMemory && !Direct) {
+    const auto Validate = +[](Core::GuestMemory* Memory, uint64_t Address, uint32_t CRC, uint32_t Length) -> uint32_t {
+      std::array<uint8_t, 15> Bytes;
+      if (Memory->ReadCode(Address, {Bytes.data(), Length}).Read != Length) {
+        return 1;
+      }
+      return FEXCore::Utils::crc32(Bytes.data(), Length) != CRC;
+    };
+
+    PushDynamicRegs(TMP4);
+    SpillStaticRegs(TMP4);
+    mov(ARMEmitter::Size::i64Bit, ARMEmitter::Reg::r1, Base);
+    mov(ARMEmitter::Size::i32Bit, ARMEmitter::Reg::r2, CRC32Reg);
+    LoadConstant(ARMEmitter::Size::i64Bit, ARMEmitter::Reg::r0, reinterpret_cast<uint64_t>(CTX->GuestMemory.get()));
+    LoadConstant(ARMEmitter::Size::i32Bit, ARMEmitter::Reg::r3, len);
+    LoadConstant(ARMEmitter::Size::i64Bit, ARMEmitter::Reg::r4, reinterpret_cast<uint64_t>(Validate));
+    if (!CTX->Config.DisableVixlIndirectCalls) [[unlikely]] {
+      GenerateIndirectRuntimeCall<uint32_t, Core::GuestMemory*, uint64_t, uint32_t, uint32_t>(ARMEmitter::Reg::r4);
+    } else {
+      blr(ARMEmitter::Reg::r4);
+    }
+    if (!TMP_ABIARGS) {
+      mov(ARMEmitter::Size::i32Bit, TMP1, ARMEmitter::Reg::r0);
+    }
+    FillStaticRegs();
+    PopDynamicRegs();
+    mov(ARMEmitter::Size::i32Bit, Dst, TMP1);
+    return;
+  }
+
   // Changes to TMP1
   auto WorkingReg = ARMEmitter::XReg::zr;
   auto BaseReg = TMP2;
   auto TmpDataReg = TMP3;
-  mov(ARMEmitter::Size::i64Bit, BaseReg, Base);
+  if (Direct) LoadConstant(ARMEmitter::Size::i64Bit, BaseReg, reinterpret_cast<uintptr_t>(Direct));
+  else mov(ARMEmitter::Size::i64Bit, BaseReg, Base);
 
   while (len >= 8) {
     ldr<ARMEmitter::IndexType::POST>(TmpDataReg, BaseReg, 8);

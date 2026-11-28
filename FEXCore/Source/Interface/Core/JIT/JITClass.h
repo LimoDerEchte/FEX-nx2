@@ -90,6 +90,24 @@ private:
   FEXCore::Context::ContextImpl* CTX {};
   const FEXCore::IR::IRListView* IR {};
   uint64_t Entry {};
+  uint64_t GuestInstructionRIP {};
+
+  void EmitGuestMemoryFailure();
+  void EmitSynchronousFaultExit();
+  void EmitGuestMemoryCall(ARMEmitter::Register Address, size_t Size, bool Write, bool Atomic = false, size_t ScratchSize = 32, size_t ScratchOffset = 0);
+  ARMEmitter::Register ResolveGuestAtomic(ARMEmitter::Register Address, size_t Size);
+  void GuestLoad(ARMEmitter::Register Address, IR::OpSize Size, ARMEmitter::Register Destination);
+  void GuestStore(ARMEmitter::Register Address, IR::OpSize Size, ARMEmitter::Register Source);
+  void SaveGuestVector(ARMEmitter::VRegister Value, IR::OpSize Size, size_t Offset);
+  void LoadGuestVector(ARMEmitter::VRegister Value, IR::OpSize Size, size_t Offset);
+  void GuestMaskedAccess(ARMEmitter::Register Base, ARMEmitter::VRegister Mask, ARMEmitter::VRegister Data, IR::OpSize Size,
+                         IR::OpSize Element, bool Write);
+  void GuestGather(IR::OpSize Size, IR::OpSize ElementSize, ARMEmitter::VRegister Dst, ARMEmitter::VRegister Incoming,
+                   std::optional<ARMEmitter::Register> Base, ARMEmitter::VRegister IndexLow,
+                   std::optional<ARMEmitter::VRegister> IndexHigh, ARMEmitter::VRegister Mask, IR::OpSize IndexSize,
+                   size_t DataStart, size_t IndexStart, uint8_t Scale, IR::OpSize AddressSize, bool MaskAllOnes);
+  void GuestLoad(ARMEmitter::Register Address, IR::OpSize Size, ARMEmitter::VRegister Destination);
+  void GuestStore(ARMEmitter::Register Address, IR::OpSize Size, ARMEmitter::VRegister Source);
   CPUBackend::CompiledCode CodeData {};
 
   fextl::vector<ARMEmitter::BiDirectionalLabel> JumpTargets;

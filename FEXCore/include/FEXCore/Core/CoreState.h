@@ -465,7 +465,8 @@ struct CpuStateFrame {
     uint8_t TrapNo;
     uint8_t si_code;
     uint16_t err_code;
-    uint16_t _pad : 16;
+    bool ReturnToFrontend {};
+    uint8_t _pad {};
     // Fault address can be different from the FaultRIP so need to distinguish.
     uint64_t FaultAddress;
   } SynchronousFaultData;

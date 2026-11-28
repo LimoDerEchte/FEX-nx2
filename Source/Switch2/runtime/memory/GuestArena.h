@@ -49,12 +49,12 @@ public:
     return Arena;
   }
 
-  uint64_t Reserve(size_t Bytes, size_t Alignment = PageSize) {
+  uint64_t Reserve(size_t Bytes, size_t Alignment = PageSize, uint64_t Minimum = 0) {
     if (!Bytes || Bytes > Size) return 0;
     Bytes = RoundUp(Bytes);
     Alignment = std::max<size_t>(Alignment, PageSize);
     for (auto It = Free.begin(); It != Free.end(); ++It) {
-      const uint64_t Start = (It->first + Alignment - 1) & ~(Alignment - 1);
+      const uint64_t Start = (std::max(It->first, Minimum) + Alignment - 1) & ~(Alignment - 1);
       const uint64_t End = It->first + It->second;
       if (Start >= End || End - Start < Bytes) continue;
       Take(It, Start, Bytes);

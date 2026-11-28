@@ -393,6 +393,7 @@ public:
   uint32_t StrictSplitLockMutex {};
 
   FEXCore::HostFeatures HostFeatures;
+  const std::shared_ptr<Core::GuestMemory> GuestMemory;
   // CPUID depends on HostFeatures so needs to be initialized after that.
   FEXCore::CPUIDEmu CPUID;
   FEXCore::HLE::SyscallHandler* SyscallHandler {};
@@ -405,7 +406,7 @@ public:
 
   SignalDelegator* SignalDelegation {};
 
-  ContextImpl(const FEXCore::HostFeatures& Features);
+  ContextImpl(const FEXCore::HostFeatures& Features, std::shared_ptr<Core::GuestMemory> Memory = {});
 
   static void ThreadRemoveCodeEntryFromJit(FEXCore::Core::CpuStateFrame* Frame, uint64_t GuestRIP);
 
@@ -474,7 +475,7 @@ public:
   }
 
   bool AreMonoHacksActive() const {
-    return Config.MonoHacks && MonoDetected;
+    return !GuestMemory && Config.MonoHacks && MonoDetected;
   }
 
   bool RequiresRelocatableConstants() const;

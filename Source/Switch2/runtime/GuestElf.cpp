@@ -1,13 +1,28 @@
 // SPDX-License-Identifier: MIT
 #include "GuestElf.h"
+#include "GuestMemoryView.h"
 
 #include <algorithm>
+#include <bit>
 #include <cstring>
 #include <elf.h>
 #include <optional>
+#include <vector>
 
 namespace Switch2Guest {
-const char* LoadElf(std::span<const uint8_t> File, ElfImage& Image) {
+namespace {
+constexpr uint64_t MaxPieSpan = 16 * 1024 * 1024;
+constexpr uint64_t PageDown(uint64_t Address) { return Address & ~(PageSize - 1); }
+constexpr uint64_t PageUp(uint64_t Address) { return PageDown(Address + PageSize - 1); }
+
+struct ElfLayout {
+  ElfImage Image;
+  bool Fixed {};
+  uint64_t End {};
+  std::optional<uint64_t> ProgramHeaders;
+};
+
+const char* ValidateElf(std::span<const uint8_t> File, bool AllowFixed, ElfLayout& Layout) {
   Elf64_Ehdr Header {};
   if (File.size() < sizeof(Header) || File.size() > MaxElfSize) {
     return "Invalid ELF file size.";
@@ -15,9 +30,10 @@ const char* LoadElf(std::span<const uint8_t> File, ElfImage& Image) {
   std::memcpy(&Header, File.data(), sizeof(Header));
   if (std::memcmp(Header.e_ident, ELFMAG, SELFMAG) != 0 || Header.e_ident[EI_CLASS] != ELFCLASS64 ||
       Header.e_ident[EI_DATA] != ELFDATA2LSB || Header.e_ident[EI_VERSION] != EV_CURRENT ||
-      Header.e_version != EV_CURRENT || Header.e_machine != EM_X86_64 || Header.e_type != ET_DYN ||
-      Header.e_ehsize != sizeof(Header)) {
-    return "Expected a little-endian x86-64 position-independent ELF.";
+      Header.e_version != EV_CURRENT || Header.e_machine != EM_X86_64 ||
+      (Header.e_type != ET_DYN && !(AllowFixed && Header.e_type == ET_EXEC)) || Header.e_ehsize != sizeof(Header)) {
+    return AllowFixed ? "Expected a little-endian x86-64 executable ELF." :
+                        "Expected a little-endian x86-64 position-independent ELF.";
   }
 
   if (Header.e_phentsize != sizeof(Elf64_Phdr) || Header.e_phnum == 0 || Header.e_phoff > File.size() ||
@@ -25,90 +41,82 @@ const char* LoadElf(std::span<const uint8_t> File, ElfImage& Image) {
     return "Invalid ELF program headers.";
   }
 
-  ElfImage Loaded;
-  std::array<Elf64_Phdr, 16> Loads {};
-  uint64_t ImageEnd {};
+  auto& Image = Layout.Image;
+  Layout.Fixed = Header.e_type == ET_EXEC;
+  const auto Limit = Layout.Fixed ? GuestMemoryView::WindowEnd : MaxPieSpan;
   bool EntryIsExecutable {};
-  std::optional<uint64_t> ProgramHeaders;
   std::optional<Elf64_Phdr> DynamicSegment;
   for (size_t Index = 0; Index < Header.e_phnum; ++Index) {
-    Elf64_Phdr SegmentHeader {};
-    std::memcpy(&SegmentHeader, File.data() + Header.e_phoff + Index * sizeof(SegmentHeader), sizeof(SegmentHeader));
-    if (SegmentHeader.p_type == PT_INTERP) {
-      if (!Loaded.Interpreter.empty() || SegmentHeader.p_filesz < 2 || SegmentHeader.p_filesz > 256 ||
-          SegmentHeader.p_offset > File.size() || SegmentHeader.p_filesz > File.size() - SegmentHeader.p_offset) {
+    Elf64_Phdr Ph {};
+    std::memcpy(&Ph, File.data() + Header.e_phoff + Index * sizeof(Ph), sizeof(Ph));
+    if (Ph.p_type == PT_INTERP) {
+      if (!Image.Interpreter.empty() || Ph.p_filesz < 2 || Ph.p_filesz > 256 ||
+          Ph.p_offset > File.size() || Ph.p_filesz > File.size() - Ph.p_offset) {
         return "Invalid ELF interpreter entry.";
       }
-      const char* Path = reinterpret_cast<const char*>(File.data() + SegmentHeader.p_offset);
-      if (Path[0] != '/' || std::memchr(Path, 0, SegmentHeader.p_filesz) != Path + SegmentHeader.p_filesz - 1) {
+      const char* Path = reinterpret_cast<const char*>(File.data() + Ph.p_offset);
+      if (Path[0] != '/' || std::memchr(Path, 0, Ph.p_filesz) != Path + Ph.p_filesz - 1) {
         return "Invalid ELF interpreter path.";
       }
-      Loaded.Interpreter.assign(Path, SegmentHeader.p_filesz - 1);
+      Image.Interpreter.assign(Path, Ph.p_filesz - 1);
     }
-    if (SegmentHeader.p_type == PT_DYNAMIC) DynamicSegment = SegmentHeader;
-    if (SegmentHeader.p_type != PT_LOAD || (SegmentHeader.p_filesz == 0 && SegmentHeader.p_memsz == 0)) {
-      continue;
+    if (Ph.p_type == PT_DYNAMIC) {
+      if (DynamicSegment) return "Multiple ELF dynamic tables.";
+      DynamicSegment = Ph;
     }
-    if (Loaded.SegmentCount == Loads.size() || SegmentHeader.p_filesz > SegmentHeader.p_memsz ||
-        SegmentHeader.p_offset > File.size() || SegmentHeader.p_filesz > File.size() - SegmentHeader.p_offset ||
-        SegmentHeader.p_vaddr >= MaxElfSize || SegmentHeader.p_memsz > MaxElfSize - SegmentHeader.p_vaddr ||
-        SegmentHeader.p_align > PageSize ||
-        (SegmentHeader.p_align > 1 && ((SegmentHeader.p_align & (SegmentHeader.p_align - 1)) ||
-         (SegmentHeader.p_vaddr % SegmentHeader.p_align != SegmentHeader.p_offset % SegmentHeader.p_align)))) {
+    if (Ph.p_type != PT_LOAD || (!Ph.p_filesz && !Ph.p_memsz)) continue;
+    if (Image.SegmentCount == Image.Segments.size() || Ph.p_filesz > Ph.p_memsz ||
+        Ph.p_offset > File.size() || Ph.p_filesz > File.size() - Ph.p_offset ||
+        Ph.p_vaddr >= Limit || Ph.p_memsz > Limit - Ph.p_vaddr ||
+        (Ph.p_align > 1 && (!std::has_single_bit(Ph.p_align) || Ph.p_vaddr % Ph.p_align != Ph.p_offset % Ph.p_align)) ||
+        (!Layout.Fixed && Ph.p_align > PageSize)) {
       return "Invalid or unsupported ELF load segment.";
     }
-    const uint64_t End = SegmentHeader.p_vaddr + SegmentHeader.p_memsz;
-    for (size_t Previous = 0; Previous < Loaded.SegmentCount; ++Previous) {
-      const auto& Other = Loads[Previous];
-      if (SegmentHeader.p_vaddr < Other.p_vaddr + Other.p_memsz && Other.p_vaddr < End) {
+    if (Layout.Fixed && (Ph.p_vaddr < PageSize || Ph.p_vaddr % PageSize != Ph.p_offset % PageSize)) {
+      return "Fixed ELF segment violates low-window placement or page alignment.";
+    }
+
+    const auto End = Ph.p_vaddr + Ph.p_memsz;
+    for (const auto& Other : Image.GetSegments()) {
+      const auto OtherEnd = Other.Start + Other.Size;
+      if (Layout.Fixed ? PageDown(Ph.p_vaddr) < PageUp(OtherEnd) && PageDown(Other.Start) < PageUp(End) :
+                         Ph.p_vaddr < OtherEnd && Other.Start < End) {
         return "Overlapping ELF load segments.";
       }
     }
-    if ((SegmentHeader.p_flags & PF_X) && Header.e_entry >= SegmentHeader.p_vaddr &&
-        Header.e_entry - SegmentHeader.p_vaddr < SegmentHeader.p_filesz) {
+    if ((Ph.p_flags & PF_X) && Header.e_entry >= Ph.p_vaddr && Header.e_entry - Ph.p_vaddr < Ph.p_filesz) {
       EntryIsExecutable = true;
     }
     const auto TableBytes = size_t {Header.e_phnum} * sizeof(Elf64_Phdr);
-    if (Header.e_phoff >= SegmentHeader.p_offset && Header.e_phoff - SegmentHeader.p_offset <= SegmentHeader.p_filesz &&
-        TableBytes <= SegmentHeader.p_filesz - (Header.e_phoff - SegmentHeader.p_offset)) {
-      ProgramHeaders = SegmentHeader.p_vaddr + Header.e_phoff - SegmentHeader.p_offset;
+    if (Header.e_phoff >= Ph.p_offset && Header.e_phoff - Ph.p_offset <= Ph.p_filesz &&
+        TableBytes <= Ph.p_filesz - (Header.e_phoff - Ph.p_offset)) {
+      Layout.ProgramHeaders = Ph.p_vaddr + (Header.e_phoff - Ph.p_offset);
     }
-    ImageEnd = std::max(ImageEnd, End);
-    Loads[Loaded.SegmentCount++] = SegmentHeader;
+    Layout.End = std::max(Layout.End, End);
+    Image.Segments[Image.SegmentCount++] = {Ph.p_vaddr, Ph.p_memsz, Ph.p_flags, Ph.p_offset, Ph.p_filesz};
   }
 
-  if (!EntryIsExecutable) {
-    return "ELF entry point is outside executable file data.";
-  }
-
-  if (!Loaded.Interpreter.empty() && (!ProgramHeaders || !DynamicSegment)) {
+  if (!EntryIsExecutable) return "ELF entry point is outside executable file data.";
+  if (!Image.Interpreter.empty() && (!Layout.ProgramHeaders || !DynamicSegment)) {
     return "Dynamic ELF must map its program headers and dynamic table.";
   }
 
-  // Reserve a zeroed page beyond the image for the decoder's lookahead.
-  const size_t AllocationSize = ((ImageEnd + PageSize - 1) / PageSize + 1) * PageSize;
-  Loaded.Storage.reset(static_cast<uint8_t*>(std::aligned_alloc(PageSize, AllocationSize)));
-  if (!Loaded.Storage) {
-    return "Could not allocate guest memory.";
-  }
-  std::memset(Loaded.Storage.get(), 0, AllocationSize);
-  const auto Base = reinterpret_cast<uint64_t>(Loaded.Storage.get());
-  for (size_t Index = 0; Index < Loaded.SegmentCount; ++Index) {
-    const auto& Load = Loads[Index];
-    std::memcpy(Loaded.Storage.get() + Load.p_vaddr, File.data() + Load.p_offset, Load.p_filesz);
-    Loaded.Segments[Index] = {Base + Load.p_vaddr, Load.p_memsz, Load.p_flags, Load.p_offset, Load.p_filesz};
-  }
   if (DynamicSegment) {
     const auto& Dynamic = *DynamicSegment;
-    const auto ContainsDynamic = [&](const Elf64_Phdr& Load) {
-      return Dynamic.p_vaddr >= Load.p_vaddr && Dynamic.p_vaddr - Load.p_vaddr <= Load.p_filesz &&
-             Dynamic.p_filesz <= Load.p_filesz - (Dynamic.p_vaddr - Load.p_vaddr);
-    };
-    if (Dynamic.p_filesz < sizeof(Elf64_Dyn) || Dynamic.p_filesz % sizeof(Elf64_Dyn) ||
-        std::none_of(Loads.begin(), Loads.begin() + Loaded.SegmentCount, ContainsDynamic)) {
+    const auto Loads = Image.GetSegments();
+    const auto Load = std::find_if(Loads.begin(), Loads.end(), [&](const Segment& Seg) {
+      if (Dynamic.p_vaddr < Seg.Start) return false;
+      const auto Offset = Dynamic.p_vaddr - Seg.Start;
+      return Offset <= Seg.FileSize && Dynamic.p_filesz <= Seg.FileSize - Offset;
+    });
+    if (Load == Loads.end() || Dynamic.p_filesz < sizeof(Elf64_Dyn) || Dynamic.p_filesz % sizeof(Elf64_Dyn)) {
       return "ELF dynamic table is outside the file-backed image.";
     }
-    const auto* Table = Loaded.Storage.get() + Dynamic.p_vaddr;
+    const auto Offset = Load->Offset + (Dynamic.p_vaddr - Load->Start);
+    if (Layout.Fixed && (Dynamic.p_offset != Offset || Dynamic.p_filesz > Dynamic.p_memsz)) {
+      return "Invalid fixed ELF dynamic table location.";
+    }
+    const auto* Table = File.data() + Offset;
     bool HasStringTable = false;
     bool Terminated = false;
     for (size_t Offset = 0; Offset < Dynamic.p_filesz; Offset += sizeof(Elf64_Dyn)) {
@@ -120,15 +128,117 @@ const char* LoadElf(std::span<const uint8_t> File, ElfImage& Image) {
       }
       HasStringTable |= Entry.d_tag == DT_STRTAB;
     }
-    if (!Terminated || (!Loaded.Interpreter.empty() && !HasStringTable)) {
+    if (!Terminated || (!Image.Interpreter.empty() && !HasStringTable)) {
       return "Invalid ELF dynamic table. Recopy the binary from the original archive.";
     }
   }
-  Loaded.Entry = Base + Header.e_entry;
-  Loaded.Base = Base;
-  Loaded.ProgramHeaders = ProgramHeaders ? Base + *ProgramHeaders : 0;
-  Loaded.ProgramHeaderCount = Header.e_phnum;
-  Image = std::move(Loaded);
+  Image.Entry = Header.e_entry;
+  Image.ProgramHeaderCount = Header.e_phnum;
+  return nullptr;
+}
+
+const char* PlacePie(std::span<const uint8_t> File, ElfLayout& Layout) {
+  auto& Image = Layout.Image;
+  // Reserve a zeroed page beyond the image for the decoder's lookahead.
+  const auto AllocationSize = PageUp(Layout.End) + PageSize;
+  Image.Storage.reset(static_cast<uint8_t*>(std::aligned_alloc(PageSize, AllocationSize)));
+  if (!Image.Storage) return "Could not allocate guest memory.";
+  std::memset(Image.Storage.get(), 0, AllocationSize);
+  const auto Base = reinterpret_cast<uint64_t>(Image.Storage.get());
+  for (size_t Index = 0; Index < Image.SegmentCount; ++Index) {
+    auto& Seg = Image.Segments[Index];
+    std::memcpy(Image.Storage.get() + Seg.Start, File.data() + Seg.Offset, Seg.FileSize);
+    Seg.Start += Base;
+  }
+  Image.Entry += Base;
+  Image.Base = Base;
+  return nullptr;
+}
+
+const char* PlaceFixed(std::span<const uint8_t> File, GuestArena& Arena, ElfLayout& Layout) {
+  auto& Image = Layout.Image;
+  auto View = std::make_shared<GuestMemoryView>(Arena);
+  for (const auto& Seg : Image.GetSegments()) {
+    const auto Start = PageDown(Seg.Start);
+    const auto Size = PageUp(Seg.Start + Seg.Size) - Start;
+    if (!View->MapPrivate(Start, Size, PF_W)) return "Could not reserve fixed ELF memory.";
+    if (Seg.FileSize) {
+      const auto Prefix = Seg.Start - Start;
+      const auto Offset = Seg.Offset - Prefix;
+      const auto Bytes = Seg.FileSize == Seg.Size ? std::min<uint64_t>(Size, File.size() - Offset) : Prefix + Seg.FileSize;
+      if (!View->Commit(Start, Bytes)) return "Could not commit fixed ELF memory.";
+      auto* Host = View->Translate(Start, Bytes, PF_W);
+      if (!Host) return "Could not access fixed ELF memory.";
+      std::memcpy(Host, File.data() + Offset, Bytes);
+    }
+    // Arena commitment zeroes pages, including the bytes following mixed file/BSS pages.
+    if (!View->Protect(Start, Size, Seg.Flags & (PF_R | PF_W | PF_X))) return "Could not protect fixed ELF memory.";
+  }
+  Image.View = std::move(View);
+  return nullptr;
+}
+
+const char* RegisterPie(ElfLayout& Layout, const std::shared_ptr<GuestMemoryView>& View) {
+  auto& Image = Layout.Image;
+  const auto Size = PageUp(Layout.End) + PageSize;
+  GuestMemoryView::Backing Backing {std::shared_ptr<uint8_t> {std::move(Image.Storage)}, Size};
+  constexpr uint8_t Unmapped = 0xff;
+  std::vector<uint8_t> Pages(PageUp(Layout.End) / PageSize, Unmapped);
+  for (const auto& Segment : Image.GetSegments()) {
+    const auto Start = PageDown(Segment.Start - Image.Base) / PageSize;
+    const auto End = PageUp(Segment.Start - Image.Base + Segment.Size) / PageSize;
+    std::fill(Pages.begin() + Start, Pages.begin() + End, Segment.Flags & (PF_R | PF_W | PF_X));
+  }
+  std::vector<std::pair<uint64_t, size_t>> Added;
+  for (size_t First = 0; First < Pages.size();) {
+    const auto Flags = Pages[First];
+    auto End = First + 1;
+    while (End < Pages.size() && Pages[End] == Flags) ++End;
+    if (Flags != Unmapped) {
+      const auto Offset = First * PageSize;
+      const auto Length = (End - First) * PageSize;
+      if (!View->MapIdentity(Backing, Offset, Length, Flags)) {
+        for (const auto& [Start, Size] : Added) View->Unmap(Start, Size);
+        return "ELF mapping collides with the guest address space.";
+      }
+      Added.emplace_back(Image.Base + Offset, Length);
+    }
+    First = End;
+  }
+  Image.View = View;
+  return nullptr;
+}
+
+const char* Load(std::span<const uint8_t> File, GuestArena* Arena, ElfImage& Image) {
+  ElfLayout Layout;
+  if (const auto* Error = ValidateElf(File, Arena != nullptr, Layout)) return Error;
+  if (const auto* Error = Layout.Fixed ? PlaceFixed(File, *Arena, Layout) : PlacePie(File, Layout)) return Error;
+  if (Arena && !Layout.Fixed) {
+    if (const auto* Error = RegisterPie(Layout, std::make_shared<GuestMemoryView>(*Arena))) return Error;
+  }
+  if (Layout.ProgramHeaders) Layout.Image.ProgramHeaders = Layout.Image.Base + *Layout.ProgramHeaders;
+  Image = std::move(Layout.Image);
+  return nullptr;
+}
+} // namespace
+
+const char* LoadElf(std::span<const uint8_t> File, ElfImage& Image) {
+  return Load(File, nullptr, Image);
+}
+
+const char* PrepareElf(std::span<const uint8_t> File, GuestArena& Arena, ElfImage& Image) {
+  return Load(File, &Arena, Image);
+}
+
+const char* PrepareElfInterpreter(std::span<const uint8_t> File, const ElfImage& Program, ElfImage& Image) {
+  if (!Program.View || &Program == &Image) return "The interpreter requires a separate image in the program view.";
+  ElfLayout Layout;
+  if (const auto* Error = ValidateElf(File, false, Layout)) return Error;
+  if (!Layout.Image.Interpreter.empty()) return "An ELF interpreter cannot have its own interpreter.";
+  if (const auto* Error = PlacePie(File, Layout)) return Error;
+  if (const auto* Error = RegisterPie(Layout, Program.View)) return Error;
+  if (Layout.ProgramHeaders) Layout.Image.ProgramHeaders = Layout.Image.Base + *Layout.ProgramHeaders;
+  Image = std::move(Layout.Image);
   return nullptr;
 }
 } // namespace Switch2Guest

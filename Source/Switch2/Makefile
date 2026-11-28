@@ -430,14 +430,33 @@ clean:
 HOST_X86_AS ?= as
 HOST_X86_LD ?= ld
 
-.PHONY: hello-elf
+.PHONY: hello-elf hello-fixed-elf
 hello-elf: $(BUILD)/fex-hello.elf
+hello-fixed-elf: $(BUILD)/fex-hello-fixed.elf
+
+.PHONY: non-pie-suite check-non-pie-suite-native stage-non-pie-suite
+non-pie-suite: $(BUILD)/non-pie-suite.elf $(BUILD)/non-pie-suite-static.elf
+
+stage-non-pie-suite: non-pie-suite
+	mkdir -p $(BUILD)/guest/sd/fex/games
+	cp $(BUILD)/non-pie-suite.elf $(BUILD)/non-pie-suite-static.elf $(BUILD)/guest/sd/fex/games/
+	printf '%s\n' --python > $(BUILD)/guest/sd/fex/games/non-pie-suite.elf.args
+
+check-non-pie-suite-native: non-pie-suite
+	$(BUILD)/non-pie-suite.elf; test $$? -eq 42
+	$(BUILD)/non-pie-suite-static.elf; test $$? -eq 42
+
+$(BUILD)/non-pie-suite.o: tests/guest/NonPieSuite.c | $(BUILD)
+	$(HOST_X86_CC) -m64 -march=x86-64 -O2 -fno-pie -Wall -Wextra -Werror -c $< -o $@
 
 $(BUILD)/fex-hello.o: probes/HelloGuest.S | $(BUILD)
 	$(HOST_X86_AS) --64 $< -o $@
 
 $(BUILD)/fex-hello.elf: $(BUILD)/fex-hello.o probes/HelloGuest.ld
 	$(HOST_X86_LD) -m elf_x86_64 -pie --no-dynamic-linker -T probes/HelloGuest.ld $< -o $@
+
+$(BUILD)/fex-hello-fixed.elf: $(BUILD)/fex-hello.o
+	$(HOST_X86_LD) -m elf_x86_64 -Ttext-segment=0x400000 $< -o $@
 
 HOST_X86_CC ?= cc
 # Use a hyphenated folder so the same targets work with make and on the SD card.
@@ -546,7 +565,7 @@ ifneq ($(strip $(STOCK_CRT_DIR)),)
 STOCK_PROBE := $(BUILD)/glibc-probe-baseline.elf
 endif
 
-.PHONY: stock-glibc check-guest-memory check-guest-arena
+.PHONY: stock-glibc check-guest-memory check-guest-arena check-guest-elf
 stock-glibc: $(STOCK_PROBE)
 	python3 tools/StageRootFS.py $(STOCK_DIR)/fex "$(STOCK_TRUE)" "$<" "$(HOST_X86_CC)" "$(STOCK_LIB_DIR)"
 
@@ -573,14 +592,30 @@ check-guest-memory: $(BUILD)/guest-address-space-test $(BUILD)/guest-memory-file
 $(BUILD)/guest-memory-file-test: tests/unit/GuestMemoryFileTest.cpp GuestMemoryFile.h GuestFilePunch.h GuestAddressSpace.h GuestArena.h | $(BUILD)
 	$(HOST_CXX) -std=c++20 -Wall -Wextra -Werror $(INC) $< -o $@
 
-$(BUILD)/guest-address-space-test: tests/unit/AddressSpaceTest.cpp GuestAddressSpace.h GuestArena.h GuestElf.h | $(BUILD)
-	$(HOST_CXX) -std=c++20 -Wall -Wextra -Werror $(INC) $< -o $@
+$(BUILD)/guest-address-space-test: tests/unit/AddressSpaceTest.cpp CheckedGuestMemory.h GuestAddressSpace.h GuestArena.h GuestElf.h GuestFutex.h $(ROOT)/FEXCore/include/FEXCore/Core/GuestMemory.h | $(BUILD)
+	$(HOST_CXX) -std=c++20 -Wall -Wextra -Werror $(INC) -I$(ROOT)/FEXCore/include $< -o $@
+
+check-guest-elf: $(BUILD)/guest-image-test $(BUILD)/fex-hello.elf $(DYNAMIC_DIR)/games/dynamic-demo.elf $(DYNAMIC_DIR)/rootfs/lib/ld-fex-demo-x86-64.so.2
+	$^
+
+$(BUILD)/guest-image-test: tests/unit/GuestImageTest.cpp runtime/GuestElf.cpp runtime/memory/GuestMemoryView.cpp GuestMemoryView.h GuestElf.h GuestArena.h GuestFutex.h CheckedGuestMemory.h GuestAddressSpace.h $(ROOT)/FEXCore/include/FEXCore/Core/GuestMemory.h | $(BUILD)
+	$(HOST_CXX) -std=c++20 -Wall -Wextra -Werror $(INC) -I$(ROOT)/FEXCore/include $(filter %.cpp,$^) -o $@
 
 # Populate with `make debian-sysroot` (Debian 12 amd64 packages).
 DEBIAN_ROOT ?= $(abspath $(BUILD)/debian-sysroot)
 DEBIAN_TEST_DIR ?= $(BUILD)/debian-runtime
 DEBIAN_LIBS = $(DEBIAN_ROOT)/lib/x86_64-linux-gnu
 DEBIAN_CRT = $(DEBIAN_ROOT)/usr/lib/x86_64-linux-gnu
+DEBIAN_GCC = $(DEBIAN_ROOT)/usr/lib/gcc/x86_64-linux-gnu/12
+
+$(BUILD)/non-pie-suite.elf: $(BUILD)/non-pie-suite.o $(DEBIAN_CRT)/crt1.o $(DEBIAN_CRT)/crti.o $(DEBIAN_CRT)/crtn.o $(DEBIAN_LIBS)/libc.so.6
+	$(HOST_X86_LD) -m elf_x86_64 -no-pie --dynamic-linker /lib64/ld-linux-x86-64.so.2 -rpath-link "$(DEBIAN_LIBS)" \
+		"$(DEBIAN_CRT)/crt1.o" "$(DEBIAN_CRT)/crti.o" $< "$(DEBIAN_LIBS)/libc.so.6" "$(DEBIAN_CRT)/crtn.o" -o $@
+
+$(BUILD)/non-pie-suite-static.elf: $(BUILD)/non-pie-suite.o $(DEBIAN_CRT)/crt1.o $(DEBIAN_CRT)/crti.o $(DEBIAN_CRT)/crtn.o $(DEBIAN_CRT)/libc.a $(DEBIAN_GCC)/crtbeginT.o $(DEBIAN_GCC)/crtend.o $(DEBIAN_GCC)/libgcc.a $(DEBIAN_GCC)/libgcc_eh.a Makefile
+	$(HOST_X86_LD) -m elf_x86_64 -static "$(DEBIAN_CRT)/crt1.o" "$(DEBIAN_CRT)/crti.o" \
+		"$(DEBIAN_GCC)/crtbeginT.o" $< --start-group "$(DEBIAN_CRT)/libc.a" "$(DEBIAN_GCC)/libgcc.a" \
+		"$(DEBIAN_GCC)/libgcc_eh.a" --end-group "$(DEBIAN_GCC)/crtend.o" "$(DEBIAN_CRT)/crtn.o" -o $@
 
 .PHONY: debian-runtime
 debian-runtime: $(BUILD)/thread-ipc-debian.elf $(BUILD)/glibc-probe-debian.elf $(BUILD)/process-probe-debian.elf
@@ -595,9 +630,9 @@ FILESYSTEM_TEST_DIR ?= $(BUILD)/guest/sd
 # Stages only test programs, sidecars and helper scripts into
 # $(FILESYSTEM_TEST_DIR)/fex/games: nothing that would overwrite the installed
 # Ubuntu RootFS. The folder is removed first so stale files disappear.
-filesystem-runtime: $(BUILD)/op-bench-debian.elf $(BUILD)/final-pass-suite-debian.elf $(BUILD)/thread-ipc-debian.elf $(BUILD)/glibc-probe-debian.elf $(BUILD)/process-probe-debian.elf $(BUILD)/filesystem-probe-debian.elf $(BUILD)/fs-suite-debian.elf $(BUILD)/name-limit-debian.elf $(BUILD)/proc-suite-debian.elf $(BUILD)/process-acceptance-debian.elf $(BUILD)/comm-suite-debian.elf $(BUILD)/comm-acceptance-debian.elf $(BUILD)/container-suite-debian.elf $(BUILD)/container-acceptance-debian.elf $(BUILD)/pty-suite-debian.elf $(BUILD)/thread-suite-debian.elf $(BUILD)/kernel-files-suite-debian.elf
+filesystem-runtime: $(BUILD)/op-bench-debian.elf $(BUILD)/final-pass-suite-debian.elf $(BUILD)/thread-ipc-debian.elf $(BUILD)/glibc-probe-debian.elf $(BUILD)/process-probe-debian.elf $(BUILD)/filesystem-probe-debian.elf $(BUILD)/fs-suite-debian.elf $(BUILD)/name-limit-debian.elf $(BUILD)/proc-suite-debian.elf $(BUILD)/process-acceptance-debian.elf $(BUILD)/comm-suite-debian.elf $(BUILD)/comm-acceptance-debian.elf $(BUILD)/container-suite-debian.elf $(BUILD)/container-acceptance-debian.elf $(BUILD)/pty-suite-debian.elf $(BUILD)/thread-suite-debian.elf $(BUILD)/kernel-files-suite-debian.elf $(BUILD)/non-pie-suite.elf $(BUILD)/non-pie-suite-static.elf
 	rm -rf "$(FILESYSTEM_TEST_DIR)/fex"
-	python3 tools/StageDebian.py --games "$(DEBIAN_ROOT)" "$(FILESYSTEM_TEST_DIR)" $(wordlist 3,5,$^) --filesystem-probe $(word 6,$^) --fs-suite $(word 7,$^) --name-limit-probe $(word 8,$^) --proc-suite $(word 9,$^) --process-acceptance $(word 10,$^) --comm-suite $(word 11,$^) --comm-acceptance $(word 12,$^) --container-suite $(word 13,$^) --container-acceptance $(word 14,$^) --pty-suite $(word 15,$^) --thread-suite $(word 16,$^) --op-bench $(word 1,$^) --final-pass-suite $(word 2,$^) --kernel-files-suite $(word 17,$^)
+	python3 tools/StageDebian.py --games "$(DEBIAN_ROOT)" "$(FILESYSTEM_TEST_DIR)" $(wordlist 3,5,$^) --filesystem-probe $(word 6,$^) --fs-suite $(word 7,$^) --name-limit-probe $(word 8,$^) --proc-suite $(word 9,$^) --process-acceptance $(word 10,$^) --comm-suite $(word 11,$^) --comm-acceptance $(word 12,$^) --container-suite $(word 13,$^) --container-acceptance $(word 14,$^) --pty-suite $(word 15,$^) --thread-suite $(word 16,$^) --op-bench $(word 1,$^) --final-pass-suite $(word 2,$^) --kernel-files-suite $(word 17,$^) --non-pie-suite $(word 18,$^) --non-pie-suite-static $(word 19,$^)
 
 # Filesystem compatibility suite: the Debian guest ELF and a native reference
 # run on the host kernel, as the current user and, where user namespaces

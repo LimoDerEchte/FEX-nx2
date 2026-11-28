@@ -967,6 +967,22 @@ TEST(mem, process_vm_writev_child) {
   JOIN(Child);
 }
 
+TEST(mem, process_vm_partial_page) {
+  char *Pages = mmap(NULL, 2 * PAGE, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+  CHECK(Pages != MAP_FAILED);
+  if (Pages == MAP_FAILED) return;
+  CHECK(mprotect(Pages + PAGE, PAGE, PROT_NONE) == 0);
+  char Buffer[4] = {0};
+  memcpy(Pages + PAGE - 2, "ab", 2);
+  struct iovec Local = {Buffer, sizeof(Buffer)}, Remote = {Pages + PAGE - 2, sizeof(Buffer)};
+  CHECK(process_vm_readv(getpid(), &Local, 1, &Remote, 1, 0) == 2);
+  CHECK(memcmp(Buffer, "ab\0", 4) == 0);
+  memcpy(Buffer, "cdef", sizeof(Buffer));
+  CHECK(process_vm_writev(getpid(), &Local, 1, &Remote, 1, 0) == 2);
+  CHECK(memcmp(Pages + PAGE - 2, "cd", 2) == 0);
+  CHECK(munmap(Pages, 2 * PAGE) == 0);
+}
+
 static pid_t VmRootTarget;
 static void VmUnprivilegedReader(void) {
   if (setgroups(0, NULL) || setresgid(1000, 1000, 1000) || setresuid(1000, 1000, 1000)) {
@@ -3128,51 +3144,63 @@ TEST(inet, tcp_epoll_et) {
 }
 
 static int BulkFd;
+enum { BulkBlockSize = 65536, BulkSize = 16 << 20 };
+static unsigned char BulkPattern[BulkBlockSize + 255];
+
+static const unsigned char *BulkExpected(size_t Position) {
+  // A 183-byte rotation adds one to the byte pattern because 7 * 183 is 1 modulo 256.
+  return BulkPattern + ((Position + 183 * (Position / BulkBlockSize)) & 255);
+}
+
 static void *SendBulk(void *Argument) {
   (void)Argument;
-  static unsigned char Block[65536];
   size_t Sent = 0;
-  const size_t Total = 16 << 20;
-  while (Sent < Total) {
-    for (size_t Index = 0; Index < sizeof(Block); ++Index) Block[Index] = (unsigned char)((Sent + Index) * 7 + ((Sent + Index) >> 16));
+  while (Sent < BulkSize) {
+    const unsigned char *Block = BulkExpected(Sent);
     size_t Offset = 0;
-    while (Offset < sizeof(Block)) {
-      const ssize_t Result = write(BulkFd, Block + Offset, sizeof(Block) - Offset);
+    while (Offset < BulkBlockSize) {
+      const ssize_t Result = write(BulkFd, Block + Offset, BulkBlockSize - Offset);
       if (Result <= 0) {
         Bump(&Exited);
         return NULL;
       }
       Offset += Result;
     }
-    Sent += sizeof(Block);
+    Sent += BulkBlockSize;
   }
   shutdown(BulkFd, SHUT_WR);
   return NULL;
 }
 
 TEST(inet, tcp_large_transfer_16mib) {
+  for (size_t Index = 0; Index < sizeof(BulkPattern); ++Index) BulkPattern[Index] = (unsigned char)(Index * 7);
   int Ends[2];
   CHECK(TcpPair(Ends) == 0);
   BulkFd = Ends[0];
   pthread_t Thread;
   CHECK(pthread_create(&Thread, NULL, SendBulk, NULL) == 0);
   static unsigned char Buffer[100000];
-  size_t Received = 0, Bad = 0;
+  size_t Received = 0;
+  int Bad = 0;
   for (;;) {
     const ssize_t Result = read(Ends[1], Buffer, sizeof(Buffer));
     if (Result <= 0) {
       CHECK(Result == 0);
       break;
     }
-    for (ssize_t Index = 0; Index < Result; ++Index) {
+    for (size_t Index = 0; Index < (size_t)Result;) {
       const size_t Position = Received + Index;
-      Bad += Buffer[Index] != (unsigned char)(Position * 7 + (Position >> 16));
+      const size_t Remaining = (size_t)Result - Index;
+      const size_t InBlock = BulkBlockSize - Position % BulkBlockSize;
+      const size_t Count = Remaining < InBlock ? Remaining : InBlock;
+      Bad |= memcmp(Buffer + Index, BulkExpected(Position), Count) != 0;
+      Index += Count;
     }
     Received += Result;
   }
   CHECK(pthread_join(Thread, NULL) == 0);
   CHECK(Exited == 0);
-  CHECK(Received == 16 << 20);
+  CHECK(Received == BulkSize);
   CHECK(Bad == 0);
 }
 

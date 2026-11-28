@@ -77,7 +77,7 @@ void PassManager::AddDefaultPasses(Context::ContextImpl* ctx) {
     InsertPass(CreateDeadFlagCalculationEliminination());
   }
 
-  InsertPass(IR::CreateRegisterAllocationPass(&ctx->CPUID), "RA");
+  InsertPass(IR::CreateRegisterAllocationPass(&ctx->CPUID, !!ctx->GuestMemory), "RA");
 
 #if defined(ASSERTIONS_ENABLED) && ASSERTIONS_ENABLED
   InsertValidationPass(Validation::CreateIRValidation(), "IRValidation");

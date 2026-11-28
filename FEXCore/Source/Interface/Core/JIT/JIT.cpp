@@ -830,6 +830,15 @@ void Arm64JITCore::EmitTFCheck() {
   (void)Bind(&l_TFUnset);
 }
 
+void Arm64JITCore::EmitSynchronousFaultExit() {
+  LoadConstant(ARMEmitter::Size::i32Bit, TMP1, 1);
+  strb(TMP1, STATE, offsetof(Core::CpuStateFrame, SynchronousFaultData.ReturnToFrontend));
+  ldr(TMP1, STATE_PTR(CpuStateFrame, ReturningStackLocation));
+  add(ARMEmitter::Size::i64Bit, ARMEmitter::Reg::rsp, TMP1, 0);
+  ldr(TMP1, STATE_PTR(CpuStateFrame, Pointers.ThreadStopHandlerSpillSRA));
+  br(TMP1);
+}
+
 void Arm64JITCore::EmitSuspendInterruptCheck(const ARMEmitter::BackwardLabel* ResumeTarget) {
   if (CTX->Config.PollPendingInterrupt && ResumeTarget) {
     // Preemption poll. TMP1 is free here: at an entry point no guest
@@ -947,6 +956,7 @@ CPUBackend::CompiledCode Arm64JITCore::EmitJITCode(uint64_t Entry, uint64_t Size
   const auto PrevNumAllocations = Relocations.size();
 
   this->Entry = Entry;
+  GuestInstructionRIP = Entry;
   this->DebugData = DebugData;
   this->IR = IR;
   RequiresFarARM64Jumps = false;
@@ -1049,6 +1059,7 @@ CPUBackend::CompiledCode Arm64JITCore::EmitJITCode(uint64_t Entry, uint64_t Size
 
       if (BlockIROp->EntryPoint) {
         uint64_t BlockStartRIP = Entry + BlockIROp->GuestEntryOffset;
+        GuestInstructionRIP = BlockStartRIP;
 
         const auto IsReturnTarget = CallReturnTargets.try_emplace(Node).first;
         if (PendingTargetLabel) {

@@ -23,7 +23,7 @@ ARCHIVES = (
     ("https://security.debian.org/debian-security", "bookworm-security"),
 )
 PACKAGES = (
-    "libc6", "libc6-dev", "libgcc-s1", "bash", "coreutils", "libtinfo6", "ncurses-base",
+    "libc6", "libc6-dev", "libgcc-s1", "libgcc-12-dev", "bash", "coreutils", "libtinfo6", "ncurses-base",
     "libacl1", "libattr1", "libselinux1", "libpcre2-8-0", "libgmp10", "libcap2",
     # Milestone 2 tool acceptance: grep, /bin/kill (procps) and inotifywait.
     "grep", "procps", "libproc2-0", "inotify-tools", "libinotifytools0",

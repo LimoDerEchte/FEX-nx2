@@ -108,7 +108,7 @@ else()
 endif()
 
 add_executable(fex-switch2-guest launcher/GuestProbe.cpp launcher/LauncherBackend.cpp runtime/GuestRuntime.cpp runtime/GuestElf.cpp host/HostArena.cpp host/HostNet.cpp
-  launcher/RootfsInstallHost.cpp ${UI_SOURCES} "${ZSTD_DECODER}" ${UI_SHADER_HEADERS}
+  launcher/RootfsInstallHost.cpp runtime/memory/GuestMemoryView.cpp ${UI_SOURCES} "${ZSTD_DECODER}" ${UI_SHADER_HEADERS}
   $<TARGET_OBJECTS:xz_embedded>)
 set_source_files_properties(ui/assets/IndexAsset.cpp ui/RootfsIndex.cpp PROPERTIES COMPILE_DEFINITIONS "UI_ASSET_DIR=\"${CMAKE_CURRENT_SOURCE_DIR}/ui/assets\"")
 set_source_files_properties(ui/assets/IndexAsset.cpp ui/assets/Assets.cpp PROPERTIES COMPILE_DEFINITIONS "UI_ASSET_DIR=\"${CMAKE_CURRENT_SOURCE_DIR}/ui/assets\"")
@@ -132,7 +132,7 @@ set(GUEST_NACP "${CMAKE_CURRENT_BINARY_DIR}/fex-switch2-guest.nacp")
 set(GUEST_NRO "${CMAKE_CURRENT_BINARY_DIR}/fex-switch2-guest.nro")
 set(GUEST_ICON "${CMAKE_CURRENT_SOURCE_DIR}/launcher/FexIcon.jpg")
 add_custom_command(OUTPUT "${GUEST_NACP}"
-  COMMAND "${DKP}/tools/bin/nacptool" --create "FEX for Switch 2" "FEX Team, Limo (nx2)" "0.18.25" "${GUEST_NACP}"
+  COMMAND "${DKP}/tools/bin/nacptool" --create "FEX for Switch 2" "FEX Team, Limo (nx2)" "0.19.11" "${GUEST_NACP}"
   DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/CMakeLists.txt"
   VERBATIM)
 add_custom_command(OUTPUT "${GUEST_NRO}"

@@ -3297,7 +3297,68 @@ void OpDispatchBuilder::DECOp(OpcodeArgs) {
   }
 }
 
+void OpDispatchBuilder::TranslatedStringMove(X86Tables::DecodedOp Op, bool Copy) {
+  const auto Size = OpSizeFromSrc(Op);
+  const auto AddrSize = GetStringOpSize(Op);
+  const bool Repeat = Op->Flags & (X86Tables::DecodeFlags::FLAG_REP_PREFIX | X86Tables::DecodeFlags::FLAG_REPNE_PREFIX);
+  auto Load = [&](auto Reg) { return LoadGPRRegister(Reg, AddrSize); };
+  auto Store = [&](auto Reg, Ref Value) {
+    if (AddrSize == OpSize::i32Bit && Is64BitMode) {
+      StoreGPRRegister(Reg, _Bfe(OpSize::i64Bit, 32, 0, Value));
+    } else {
+      StoreGPRRegister(Reg, Value, AddrSize);
+    }
+  };
+
+  auto Iteration = [&]() {
+    auto Dest = Load(X86State::REG_RDI);
+    auto DestAddress = AppendSegmentOffset(Dest, 0, X86Tables::DecodeFlags::FLAG_ES_PREFIX, true);
+    Ref Value;
+    Ref Src {};
+    if (Copy) {
+      Src = Load(X86State::REG_RSI);
+      auto SrcAddress = AppendSegmentOffset(Src, Op->Flags, X86Tables::DecodeFlags::FLAG_DS_PREFIX);
+      Value = _LoadMemGPRAutoTSO(Size, SrcAddress, Size);
+    } else {
+      Value = LoadGPRRegister(X86State::REG_RAX, Size, 0, true);
+    }
+    _StoreMemGPRAutoTSO(Size, DestAddress, Value, Size);
+    if (Copy) {
+      Store(X86State::REG_RSI, OffsetByDir(Src, IR::OpSizeToSize(Size)));
+    }
+    Store(X86State::REG_RDI, OffsetByDir(Dest, IR::OpSizeToSize(Size)));
+  };
+
+  if (!Repeat) {
+    Iteration();
+    return;
+  }
+
+  CalculateDeferredFlags();
+  auto Enter = CondJump(Load(X86State::REG_RCX), CondClass::NEQ);
+  auto Loop = CreateNewCodeBlockAfter(GetCurrentBlock());
+  SetTrueJumpTarget(Enter, Loop);
+  SetCurrentCodeBlock(Loop);
+  StartNewBlock();
+
+  // Commit architectural progress after each successful element.
+  Iteration();
+  auto Counter = Sub(AddrSize, Load(X86State::REG_RCX), 1);
+  Store(X86State::REG_RCX, Counter);
+  auto Again = CondJump(Counter, CondClass::NEQ);
+  SetTrueJumpTarget(Again, Loop);
+  auto Done = CreateNewCodeBlockAfter(GetCurrentBlock());
+  SetFalseJumpTarget(Enter, Done);
+  SetFalseJumpTarget(Again, Done);
+  SetCurrentCodeBlock(Done);
+  StartNewBlock();
+}
+
 void OpDispatchBuilder::STOSOp(OpcodeArgs) {
+  if (CTX->GuestMemory) {
+    TranslatedStringMove(Op, false);
+    return;
+  }
   if (Op->Flags & FEXCore::X86Tables::DecodeFlags::FLAG_ADDRESS_SIZE) {
     LogMan::Msg::EFmt("STOSOp: Can't handle address size override (OP: 0x{:04X}, Flags: 0x{:08X})", Op->OP, Op->Flags);
     DecodeFailure = true;
@@ -3343,6 +3404,10 @@ void OpDispatchBuilder::STOSOp(OpcodeArgs) {
 }
 
 void OpDispatchBuilder::MOVSOp(OpcodeArgs) {
+  if (CTX->GuestMemory) {
+    TranslatedStringMove(Op, true);
+    return;
+  }
   if (Op->Flags & FEXCore::X86Tables::DecodeFlags::FLAG_ADDRESS_SIZE) {
     LogMan::Msg::EFmt("MOVSOp: Can't handle address size override (OP: 0x{:04X}, Flags: 0x{:08X})", Op->OP, Op->Flags);
     DecodeFailure = true;
@@ -5306,6 +5371,10 @@ void OpDispatchBuilder::PermissionRestrictedOp(OpcodeArgs) {
 }
 
 void OpDispatchBuilder::InvalidOp(OpcodeArgs) {
+  if (CTX->GuestMemory) {
+    UnimplementedOp(Op);
+    return;
+  }
   BreakOp(Op, FEXCore::IR::BreakDefinition {
                 .ErrorRegister = 0,
                 .Signal = SIGILL,
@@ -5319,14 +5388,16 @@ void OpDispatchBuilder::NoExecOrPartialOp(OpcodeArgs) {
   // Get the RIP inside the instruction where it failed to decode.
   // - Full no-exec will be the first byte.
   // - Partial will be the first byte that failed to decode.
-  auto RelocatedPC = GetRelocatedPC(Op, 0);
+  const auto FaultOffset = CTX->GuestMemory ? Op->FetchFaultOffset - Op->InstSize : 0;
+  const auto Protection = !CTX->GuestMemory || Op->FetchFault == Core::GuestMemory::Fault::Protection;
+  auto RelocatedPC = GetRelocatedPC(Op, FaultOffset);
 
   BreakOp(Op,
           FEXCore::IR::BreakDefinition {
-            .ErrorRegister = X86State::X86_PF_PROT | X86State::X86_PF_USER | X86State::X86_PF_INSTR,
+            .ErrorRegister = uint16_t((Protection ? X86State::X86_PF_PROT : 0) | X86State::X86_PF_USER | X86State::X86_PF_INSTR),
             .Signal = Core::FAULT_SIGSEGV,
             .TrapNumber = X86State::X86_TRAPNO_PF,
-            .si_code = 2, // SEGV_ACCERR
+            .si_code = uint8_t(Protection ? 2 : 1), // SEGV_ACCERR or SEGV_MAPERR
           },
           RelocatedPC);
 }

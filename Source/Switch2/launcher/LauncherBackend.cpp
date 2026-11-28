@@ -424,7 +424,8 @@ public:
     }
     Host->Master.Output(Notice.data(), Notice.size());
     if (Service && Service->Finished()) FinishService();
-    if (Service && (Exclusive || Single || Recovery)) {
+    const bool Isolated = Single || Recovery;
+    if (Service && (Exclusive || Isolated)) {
       Error = "This launch needs its own guest runtime. Close the guest tabs first.";
       return 0;
     }
@@ -434,7 +435,7 @@ public:
       FtpStop();
       Service = std::make_unique<GuestService>();
       Card.Service = Service.get();
-      Exclusive = Single || Recovery;
+      Exclusive = Isolated;
       SetRecoveryTestLaunch(Recovery);
       Service->Add(Host);
       if (!Service->Start(Single)) {

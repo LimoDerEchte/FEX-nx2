@@ -70,20 +70,23 @@ typedef void (*TestFunction)(void);
 struct Test {
   const char *Name;
   TestFunction Function;
+  unsigned TimeoutSeconds;
 };
 static struct Test Tests[512];
 static unsigned TestCount;
 
-static void Register(const char *Name, TestFunction Function) {
-  if (TestCount < sizeof(Tests) / sizeof(Tests[0])) Tests[TestCount++] = (struct Test) {Name, Function};
+static void Register(const char *Name, TestFunction Function, unsigned TimeoutSeconds) {
+  if (TestCount < sizeof(Tests) / sizeof(Tests[0])) Tests[TestCount++] = (struct Test) {Name, Function, TimeoutSeconds};
 }
 
-#define TEST(group, name)                                                                    \
+#define TEST_WITH_TIMEOUT(group, name, seconds)                                              \
   static void group##_##name(void);                                                          \
   __attribute__((constructor)) static void Register_##group##_##name(void) {                 \
-    Register(#group "/" #name, group##_##name);                                              \
+    Register(#group "/" #name, group##_##name, seconds);                                     \
   }                                                                                          \
   static void group##_##name(void)
+
+#define TEST(group, name) TEST_WITH_TIMEOUT(group, name, TEST_TIMEOUT_SECONDS)
 
 // Shared with the per-test child so the skip reason reaches the TAP line.
 struct Shared {
@@ -212,7 +215,7 @@ static enum Outcome RunIsolated(const struct Test *Test, int *Status) {
     _exit(CaseFailures ? 1 : Skipped ? SKIP_EXIT : 0);
   }
   setpgid(Child, Child);  // Also set from the parent to avoid a race with an early kill.
-  const uint64_t Limit = Deadline(TEST_TIMEOUT_SECONDS * 1000);
+  const uint64_t Limit = Deadline(Test->TimeoutSeconds * 1000);
   pid_t Result;
   int TimedOut = 0;
   // Sleeps until a child changes state (SIGCHLD) rather than polling: the runner shares its forked memory with the test,
@@ -428,10 +431,12 @@ static void KernelScales(enum Kernel Kind, const char *Name) {
   const int Count = Cpus >= 4 ? 4 : (int) Cpus;
   struct KernelArgs Args[4];
   pthread_t Threads[4];
+  const uint64_t Setup = NowNs();
   for (int Index = 0; Index < Count; ++Index) {
     Args[Index] = (struct KernelArgs) {Kind, 1 << 16, 0, KernelMemory(Kind, Index ? Args[0].Memory : NULL), 0, 0};
     CHECK(Args[Index].Memory != NULL);
   }
+  if (Kind == KernelChase) printf("# memory walk setup: %llu ms\n", (unsigned long long)((NowNs() - Setup) / 1000000));
   // About 300 ms alone.
   for (;;) {
     const uint64_t Start = NowNs();
@@ -468,7 +473,9 @@ static void KernelScales(enum Kernel Kind, const char *Name) {
   CHECK(All * 10 < One * Count * 6);
 }
 
-TEST(thread, parallel_memory_walks_scale) { KernelScales(KernelChase, "random walk, 64 MiB each"); }
+// Building and copying the 64 MiB random cycle under checked memory takes
+// longer than the measured walk. Keep the working set and scaling assertion.
+TEST_WITH_TIMEOUT(thread, parallel_memory_walks_scale, 60) { KernelScales(KernelChase, "random walk, 64 MiB each"); }
 TEST(thread, parallel_cached_memory_scales) { KernelScales(KernelCache, "16 KiB each"); }
 TEST(thread, parallel_indirect_calls_scale) { KernelScales(KernelCalls, "indirect calls"); }
 

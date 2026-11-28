@@ -11,11 +11,13 @@ $end_info$
 #include "Interface/Core/OpcodeDispatcher.h"
 #include "Interface/Core/X86Tables/X86Tables.h"
 #include "Interface/Core/LookupCache.h"
+#include "Utils/crc32.h"
 
 #include <array>
 #include <algorithm>
 #include <cstring>
 #include <FEXCore/Config/Config.h>
+#include <FEXCore/Core/GuestMemory.h>
 #include <FEXCore/Core/X86Enums.h>
 #include <FEXCore/HLE/SyscallHandler.h>
 #include <FEXCore/Utils/Allocator.h>
@@ -108,6 +110,10 @@ int32_t Decoder::CheckRangeExecutable(uint64_t Address, uint64_t Size) {
     }
   }
 
+  if (CTX->GuestMemory) {
+    return Size;
+  }
+
   uint64_t RemainingSize = Size;
   while (Address < ExecutableRangeBase || Address + RemainingSize > ExecutableRangeEnd) {
     auto RangeInfo = CTX->SyscallHandler->QueryGuestExecutableRange(Thread, Address);
@@ -131,7 +137,18 @@ int32_t Decoder::CheckRangeExecutable(uint64_t Address, uint64_t Size) {
   return Size;
 }
 
+void Decoder::RecordFetchFault(Core::GuestMemory::Fault Status, uint8_t Offset) {
+  if (FetchFault == Core::GuestMemory::Fault::None) {
+    FetchFault = Status;
+    FetchFaultOffset = Offset;
+  }
+}
+
 uint8_t Decoder::ReadByte() {
+  if (CTX->GuestMemory && InstructionSize == MAX_INST_SIZE) {
+    HitNonExecutableRange = true;
+    return 0;
+  }
   std::optional<uint8_t> Byte = PeekByte(0);
   if (!Byte || InstructionSize == MAX_INST_SIZE) {
     HitNonExecutableRange = true;
@@ -145,8 +162,17 @@ uint8_t Decoder::ReadByte() {
 }
 
 std::optional<uint8_t> Decoder::PeekByte(uint8_t Offset) {
-  uint64_t ByteAddress = reinterpret_cast<uint64_t>(InstStream.InstStream + InstructionSize + Offset);
+  uint64_t ByteAddress = InstStream.GuestAddress + InstructionSize + Offset;
   if (CheckRangeExecutable(ByteAddress, 1) == 1) {
+    if (CTX->GuestMemory) {
+      uint8_t Byte;
+      const auto Result = CTX->GuestMemory->ReadCode(ByteAddress, {&Byte, 1});
+      if (Result.Read == 1) {
+        return Byte;
+      }
+      RecordFetchFault(Result.Status, InstructionSize + Offset);
+      return std::nullopt;
+    }
     return InstStream.AdjustedInstStream[InstructionSize + Offset];
   } else {
     return std::nullopt;
@@ -157,13 +183,26 @@ std::pair<uint64_t, bool> Decoder::ReadData(uint8_t Size) {
   LOGMAN_THROW_A_FMT(Size != 0 && Size <= sizeof(uint64_t), "Unknown data size to read");
 
   uint64_t Res = 0;
-  uint64_t Address = reinterpret_cast<uint64_t>(InstStream.InstStream + InstructionSize);
+  uint64_t Address = InstStream.GuestAddress + InstructionSize;
   LastFieldReadOffset = (uint8_t)InstructionSize;
   LastFieldReadSize = Size;
   auto ReadableSize = CheckRangeExecutable(Address, Size);
   if (ReadableSize == Size) {
-    std::memcpy(&Res, &InstStream.AdjustedInstStream[InstructionSize], Size);
-  } else {
+    if (CTX->GuestMemory) {
+      const auto [Read, Status] = CTX->GuestMemory->ReadCode(Address, {reinterpret_cast<uint8_t*>(&Res), Size});
+      if (Read == Size) {
+        if (InstructionSize + Size <= Instruction.size()) {
+          std::memcpy(&Instruction[InstructionSize], &Res, Size);
+        }
+      } else {
+        RecordFetchFault(Status, InstructionSize + Read);
+        ReadableSize = -static_cast<int32_t>(Read);
+      }
+    } else {
+      std::memcpy(&Res, &InstStream.AdjustedInstStream[InstructionSize], Size);
+    }
+  }
+  if (ReadableSize != Size) {
     HitNonExecutableRange = true;
     // See PeekByte, this specific case may cause some executable memory to read as 0 but it doesn't matter as the entire instruction will be rolled back anyway.
     Res = 0;
@@ -172,8 +211,12 @@ std::pair<uint64_t, bool> Decoder::ReadData(uint8_t Size) {
   // Skip the number of decoded bytes regardless to get instruction size.
   // Even partially decoded instruction.
 #if defined(ASSERTIONS_ENABLED) && ASSERTIONS_ENABLED
-  for (size_t i = 0; i < std::abs(ReadableSize); ++i) {
-    ReadByte();
+  if (!CTX->GuestMemory) {
+    for (size_t i = 0; i < std::abs(ReadableSize); ++i) {
+      ReadByte();
+    }
+  } else {
+    SkipBytes(std::abs(ReadableSize));
   }
 #else
   SkipBytes(std::abs(ReadableSize));
@@ -1108,6 +1151,7 @@ void Decoder::DecodeREXIfValid(int8_t ExpectedOffset) {
 Decoder::DecodedBlockStatus Decoder::DecodeInstruction(uint64_t PC) {
   // Will be set if DecodeInstructionImpl tries to read non-executable memory
   HitNonExecutableRange = false;
+  FetchFault = Core::GuestMemory::Fault::None;
   HitBadRelocation = false;
   HitBreakpoint = ~0U;
   auto ErrorDuringDecoding = DecodeInstructionImpl(PC);
@@ -1123,7 +1167,9 @@ Decoder::DecodedBlockStatus Decoder::DecodeInstruction(uint64_t PC) {
 
     // A decode error can be caused by substituting zero for an inaccessible
     // instruction byte, so the instruction fetch fault takes priority.
-    if (HitNonExecutableRange) {
+    if (HitNonExecutableRange && (!CTX->GuestMemory || FetchFault != Core::GuestMemory::Fault::None)) {
+      DecodeInst->FetchFault = FetchFault;
+      DecodeInst->FetchFaultOffset = FetchFaultOffset;
       return DecodeInst->InstSize ? DecodedBlockStatus::PARTIAL_DECODE_INST : DecodedBlockStatus::NOEXEC_INST;
     }
 
@@ -1134,10 +1180,19 @@ Decoder::DecodedBlockStatus Decoder::DecodeInstruction(uint64_t PC) {
       return DecodedBlockStatus::BAD_RELOCATION;
     }
 
-    return ErrorDuringDecoding;
+    return HitNonExecutableRange ? DecodedBlockStatus::INVALID_INST : ErrorDuringDecoding;
   } else if (!DecodeInst->TableInfo || (DecodeInst->TableInfo->Type == TYPE_INST && !DecodeInst->TableInfo->OpcodeDispatcher.OpDispatch)) {
     // If there wasn't an error during decoding but we have no dispatcher for the instruction then claim invalid instruction.
     return DecodedBlockStatus::INVALID_INST;
+  }
+
+  if (CTX->GuestMemory) {
+    if (DecodeInst->InstSize > Instruction.size()) {
+      // Native thunk pseudo-instructions contain a payload and need a host-visible argument.
+      DecodeInst->TableInfo = nullptr;
+      return DecodedBlockStatus::UNIMPLEMENTED_INST;
+    }
+    DecodeInst->CodeCRC = FEXCore::Utils::crc32(Instruction.data(), DecodeInst->InstSize);
   }
 
   if (CTX->AreMonoHacksActive()) {
@@ -1386,6 +1441,11 @@ void Decoder::AddBranchTarget(uint64_t Target) {
 }
 
 const Decoder::DecodeStream Decoder::AdjustAddrForSpecialRegion(const uint8_t* _InstStream, uint64_t EntryPoint, uint64_t RIP) {
+  if (CTX->GuestMemory) {
+    return {RIP, nullptr};
+  }
+
+  const auto Address = reinterpret_cast<uint64_t>(_InstStream) - EntryPoint + RIP;
   constexpr uint64_t VSyscall_Base = 0xFFFF'FFFF'FF60'0000ULL;
   constexpr uint64_t VSyscall_End = VSyscall_Base + 0x1000;
 
@@ -1398,14 +1458,14 @@ const Decoder::DecodeStream Decoder::AdjustAddrForSpecialRegion(const uint8_t* _
     // Offset 0x800: vgetcpu
     uint64_t Offset = RIP - VSyscall_Base;
     return DecodeStream {
-      .InstStream = _InstStream - EntryPoint + RIP,
+      .GuestAddress = Address,
       .AdjustedInstStream = VSyscallData + Offset,
     };
   }
 
   return DecodeStream {
-    .InstStream = _InstStream - EntryPoint + RIP,
-    .AdjustedInstStream = _InstStream - EntryPoint + RIP,
+    .GuestAddress = Address,
+    .AdjustedInstStream = reinterpret_cast<const uint8_t*>(Address),
   };
 }
 

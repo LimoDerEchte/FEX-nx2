@@ -30,7 +30,7 @@
 
 namespace {
 // The launcher's version: the banner, the Home screen's version block and the NACP (CMakeLists.txt) all show it.
-constexpr char LauncherVersion[] = "0.18.25";
+constexpr char LauncherVersion[] = "0.19.11";
 } // namespace
 
 namespace Switch2Guest {
@@ -279,7 +279,8 @@ int64_t ReadFileHead(const char* Path, std::span<char> Buffer, uint64_t Size, co
   return Received < 0 ? Received : Received == static_cast<int64_t>(Wanted) ? Received : -5;
 }
 
-const char* ReadElf(const char* Path, Switch2Guest::ElfImage& Image, uint64_t Limit, const PackedFileExtents* Extents) {
+const char* ReadElf(const char* Path, Switch2Guest::ElfImage& Image, uint64_t Limit, const PackedFileExtents* Extents,
+                    Switch2Guest::GuestArena* Arena, const Switch2Guest::ElfImage* Program) {
   FsFileSystem SdCard {};
   if (R_FAILED(fsOpenSdCardFileSystem(&SdCard))) {
     return "Could not open the SD card.";
@@ -334,7 +335,9 @@ const char* ReadElf(const char* Path, Switch2Guest::ElfImage& Image, uint64_t Li
   }
   fsFileClose(&File);
 
-  const auto* Error = Switch2Guest::LoadElf({Bytes.get(), static_cast<size_t>(Size)}, Image);
+  const std::span<const uint8_t> Data {Bytes.get(), static_cast<size_t>(Size)};
+  const auto* Error = Program ? Switch2Guest::PrepareElfInterpreter(Data, *Program, Image)
+                              : Arena ? Switch2Guest::PrepareElf(Data, *Arena, Image) : Switch2Guest::LoadElf(Data, Image);
   if (Error || Logging == LogLevel::Trace) {
     std::array<uint8_t, 32> Hash {};
     sha256CalculateHash(Hash.data(), Bytes.get(), Size);

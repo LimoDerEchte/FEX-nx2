@@ -7,6 +7,7 @@ $end_info$
 
 #pragma once
 
+#include <FEXCore/Core/GuestMemory.h>
 #include <FEXCore/Utils/EnumUtils.h>
 #include <FEXCore/Utils/LogManager.h>
 
@@ -234,6 +235,9 @@ struct DecodedInst {
   const X86InstInfo* TableInfo;
 
   uint32_t Flags;
+  uint32_t CodeCRC;
+  uint8_t FetchFaultOffset;
+  Core::GuestMemory::Fault FetchFault;
   uint16_t OP;
   uint8_t OPRaw;
 

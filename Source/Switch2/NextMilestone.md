@@ -2,6 +2,474 @@
 
 ## Restart checkpoint
 
+### Milestone 6 complete on Switch 2 (0.19.11)
+
+- Console Final Pass passed all 15 suites with 1247 passed, zero failed and
+  12 skipped. Static non-PIE passed 22/0/0 and dynamic passed 23/0/0, including
+  stock Ubuntu Python 3.12 compileall. Both passed rewritten code case 20.
+  Log: `.superpowers/sdd/console-0.19.11.log`.
+- The proc register loop finished in about 1.36 s and the affinity case in
+  457 ms, after both had hit the 10-second cap in 0.19.9. The 64 MiB memory
+  walk setup took 12.275 s. The measured walk took 322 ms solo and 412 ms
+  with four concurrent threads. A matched M5 PIE and fork-switch benchmark
+  remains unmeasured.
+- Host cross-build and all 51 embedded asset checks passed. Native Linux
+  passed static and dynamic non-PIE 22/0/0 each and the targeted memory
+  walk 1/0/0. Commands and artifact paths are recorded below.
+- Next: [Milestone 7, Wayland compositor](docs/Milestone7Plan.md). Review
+  the architecture plan before implementation.
+
+### Milestone 6 code invalidation and memory walk setup (0.19.11)
+
+- `.superpowers/sdd/console-0.19.10.log` shows both proc runs and affinity now
+  pass. Thread case 24 still timed out before publishing any walk benchmark
+  measurements. Both non-PIE runs were interrupted during case 20.
+- The Switch 2 runtime inherited a no-op JIT invalidation callback. On a
+  checksum mismatch the dispatcher could repeatedly re-enter the stale
+  translation. It now invalidates the range and redispatches from the saved
+  guest RIP. The rewritten-code case runs in a child with a five-second alarm.
+- Thread case 24 logs setup duration and has a 60-second outer timeout to
+  accommodate initialization. The 64 MiB per thread and scaling assertion
+  stay the same. Checked data access overhead still needs measurement.
+- `make -C Source/Switch2 -j4 check-non-pie-suite-native stage-non-pie-suite
+  thread-suite build/thread-suite-host` passed. Native non-PIE passed 22/0/0
+  static and dynamic. Native thread case 24 passed 1/0/0 with 120 ms setup,
+  305 ms solo and 317 ms for four threads.
+- `cmake --build Source/Switch2/build/guest --target guest_nro -j 5` and
+  `make -C Source/Switch2 check-nro-assets` passed. The staged NRO matches
+  `.superpowers/sdd/fex-switch2-guest-0.19.11.nro`.
+- Replace the staged NRO, both non-PIE ELFs and thread-suite.elf. Run Final
+  Pass once, expecting 15/15 clean, thread 36/0/0 and both case 20 checks
+  passing. Archive `.superpowers/sdd/console-0.19.11.log` and record case 24
+  setup and scaling times. Console acceptance remains pending.
+
+### Milestone 6 inline code validation (0.19.10, uncommitted)
+
+- `.superpowers/sdd/console-0.19.9-final.log` records Final Pass 1241/4/12.
+  Both comm runs passed 125/0/1. Both proc runs timed out in
+  `proc/preempted_register_loop_is_exact`. Thread timed out in
+  `thread/affinity_pins_thread_to_cpu` and `thread/parallel_memory_walks_scale`.
+  These threads spent almost their entire deadlines executing guest code.
+- Checked JIT previously called out and spilled registers for every instruction
+  checksum, including register-only loops. Use the existing inline CRC for
+  private, resident, single-page code spans with stable backing. Shared and
+  page-crossing spans keep translated reads. Mapping changes still stop guest
+  execution and invalidate affected translations.
+- Non-PIE now prints sequential TAP case numbers and a trailing plan. Its
+  rewritten-code regression changes a translated instruction and checks the
+  next call sees it. `make -C Source/Switch2 -j4 check-non-pie-suite-native
+  stage-non-pie-suite check-guest-memory check-guest-elf` passed. Static and
+  dynamic native each passed 22/0/0.
+- `cmake --build Source/Switch2/build/guest --target guest_nro -j 5` passed.
+  `make -C Source/Switch2 check-nro-assets` verified 51 assets. The staged
+  `build/guest/sd/switch/fex-switch2-guest.nro` matches the archive
+  `.superpowers/sdd/fex-switch2-guest-0.19.10.nro`.
+- Run Final Pass on 0.19.10 with the updated non-PIE ELFs. Expected proc user
+  243/0/6, proc root 249/0/0, thread 36/0/0, static non-PIE 22/0/0, dynamic
+  non-PIE 23/0/0 and 15/15 clean. Archive `.superpowers/sdd/console-0.19.10.log`.
+  Check guest CPU time for the cases that previously timed out.
+
+### Milestone 6 TCP transfer test workload (0.19.9 NRO, updated comm ELFs)
+
+- `.superpowers/sdd/console-0.19.9.log` confirms 126 named comm cases and a
+  124/1/1 summary. Only `inet/tcp_large_transfer_16mib` timed out. The receiver
+  spent 9.9 seconds in guest CPU time before the 10-second limit. The archived
+  log contains no proc-root run.
+- The TCP test now reuses a byte pattern and compares contiguous spans with
+  memcmp. Same byte sequence, 16 MiB, EOF and timeout checks. This reduces
+  test-side computation. Checked JIT overhead remains a runtime performance
+  issue.
+- `make -C Source/Switch2 comm-suite build/comm-suite-host` passed.
+  `Source/Switch2/build/comm-suite-host -d /tmp inet/tcp_large_transfer_16mib`
+  passed 1/0/0 (exit 42) with native loopback access. Both staged comm ELFs
+  match the rebuilt Debian ELF. The launcher is still 0.19.9.
+- Replace both comm-suite ELFs in `build/guest/sd/fex/games` on the SD
+  card. Run `/fex/games/comm-suite.elf` through Run ELF. Expect 125/0/1.
+  Console verification and the full milestone acceptance remain pending.
+
+### Milestone 6 translated syscall copyouts (0.19.9, uncommitted)
+
+- `.superpowers/sdd/console-0.19.8.log` shows valid parent registers at setpgid
+  after case 114 forks. At wait4, RBX contains `0x900000001`, the child's
+  EPOLLIN event with data 9, and R12 is zero. Epoll validated guest permissions
+  but wrote to the raw address, overwriting the parent's saved registers.
+- Epoll wait, capget, file handles and getsockopt now use the process memory
+  view for output. Removed the temporary trace. The capget bypass is also a
+  candidate for the proc suite's capability failures and premature exit.
+- `make -C Source/Switch2 check-guest-memory` and `make -C Source/Switch2 -j4
+  check-guest-epoll check-guest-socket check-guest-credentials` passed.
+  `cmake --build Source/Switch2/build/guest --target guest_nro -j 5` passed.
+  `make -C Source/Switch2 check-nro-assets` verified 51 assets. The staged NRO
+  at `build/guest/sd/switch/fex-switch2-guest.nro` matches the archive
+  `.superpowers/sdd/fex-switch2-guest-0.19.9.nro`.
+- Run `comm-suite.elf` then `proc-suite-root.elf` through Run ELF with the
+  existing bundle. Both must reach their summaries. Comm must stop at 126
+  named tests and proc root must continue past case 22. Console verification
+  is pending. Archive the output as `.superpowers/sdd/console-0.19.9.log`.
+
+### Milestone 6 fork return diagnostic (0.19.8, uncommitted)
+
+- The direct Run ELF reproduction in `.superpowers/sdd/console-0.19.7.log` rules out
+  a dependency on the Final Pass runner. At case 114, the runtime creates child 260.
+  The parent then calls wait4 on PID 1 with R12 zero and the expected R15 name cursor.
+  The same reset recurs every 113 cases. Root cause remains open.
+- The updated trace records the global child PID and the return value written to
+  guest RAX at fork completion. It also records the PID argument and RBX, R12, R15
+  at setpgid, the first parent syscall after libc fork returns in the staged suite.
+- `cmake --build Source/Switch2/build/guest --target guest_nro -j 5` passed.
+  `make -C Source/Switch2 check-nro-assets` verified 51 assets. The staged NRO at
+  `build/guest/sd/switch/fex-switch2-guest.nro` matches
+  `.superpowers/sdd/fex-switch2-guest-0.19.8.nro`.
+- Run the existing `/fex/games/comm-suite.elf` via Settings > Developer > Run ELF
+  using the 0.19.8 NRO. The SD log should contain `comm trace setpgid`. Archive it
+  as `.superpowers/sdd/console-0.19.8.log` and compare the fork, setpgid and wait4
+  records for case 114. Remove the temporary trace after debugging.
+
+### Milestone 6 comm-suite diagnostic (0.19.7, uncommitted)
+
+- `.superpowers/sdd/console-0.19.6.log` reproduces the 0.19.5 overrun. Cases 114, 227,
+  and 340 coincide with wait4 returning ECHILD. The next case matches case 2's futex
+  syscall sequence. The displayed names first go null at 127. The staged ELF uses
+  R12d for the test index and R15 for its name cursor.
+- The temporary diagnostic logs PID, TID, RIP, RSP, R12, R15, fork results and
+  completed or ECHILD wait4 results for comm-suite. No guest ELF changes.
+- `cmake --build Source/Switch2/build/guest --target guest_nro -j 5` passed.
+  `make -C Source/Switch2 check-nro-assets` verified 51 assets. The staged NRO at
+  `build/guest/sd/switch/fex-switch2-guest.nro` matches
+  `.superpowers/sdd/fex-switch2-guest-0.19.7.nro`.
+- Run `/fex/games/comm-suite.elf` once through Settings > Developer > Run ELF.
+  The 0.19.7 SD log should contain `comm trace fork` and `comm trace wait4`.
+  Archive as `.superpowers/sdd/console-0.19.7.log` and compare the records around
+  case 114. Remove the diagnostic after debugging. Console acceptance is pending.
+
+### Milestone 6 guest address reuse fix (0.19.6, uncommitted)
+
+- `.superpowers/sdd/console-0.19.5.log` confirms Final Pass launches its children. Both proc
+  suites ended with SIGKILL. The user comm suite planned 126 tests, printed null names
+  from 127 through 526, and ended with SIGSEGV. The log ends during the root comm suite.
+- A host regression test covers a forked guest mapping whose original arena address
+  becomes free. Allocating new backing at that address used to shadow the surviving
+  mapping in the child's guest view. Identity allocations now avoid guest reservations.
+  Whether this explains the console overrun remains unverified.
+- `make -C Source/Switch2 -j4 check-guest-memory check-guest-elf check-guest-futex` passed.
+  `cmake --build Source/Switch2/build/guest --target guest_nro -j 5` built 0.19.6.
+  `make -C Source/Switch2 check-nro-assets` verified all 51 assets.
+- Replace the launcher from `build/guest/sd/switch/fex-switch2-guest.nro`, archived as
+  `.superpowers/sdd/fex-switch2-guest-0.19.6.nro`. Reuse the staged games and run Final Pass
+  once to reproduce the runner context. The user comm suite must stop at 126 named
+  cases and print its summary. Archive the new log as `.superpowers/sdd/console-0.19.6.log`.
+
+### Milestone 6 Final Pass launch fix (0.19.5, uncommitted)
+
+- `.superpowers/sdd/console-0.19.4.log` shows all 15 Final Pass children exited 127 after
+  `execve` returned `EFAULT`. The combined 0/0/0 counts reflect missing suite results.
+- Guest string reads now stop at the first NUL and traverse adjacent readable guest pages
+  even when fork gave them separate host backing. The address-space regression checks
+  both terminating before the boundary and crossing it, plus length and fault errors.
+- `make -C Source/Switch2 -j4 check-guest-memory check-guest-elf check-guest-futex` passed.
+  `cmake --build Source/Switch2/build/guest --target guest_nro -j 5` built 0.19.5.
+  `make -C Source/Switch2 check-nro-assets` verified all 51 assets.
+- Replace the SD launcher with `build/guest/sd/switch/fex-switch2-guest.nro`, archived as
+  `.superpowers/sdd/fex-switch2-guest-0.19.5.nro`. Reuse the 0.19.4 games and sidecars.
+  Run Settings > Developer > Final Pass Suite > Run once. Expect 15/15 suites clean,
+  including 21/0/0 static and 22/0/0 dynamic non-PIE. Archive the downloaded log as
+  `.superpowers/sdd/console-0.19.5.log`. Console acceptance is pending.
+
+### Milestone 6 full console regression round (0.19.4, uncommitted)
+
+- `.superpowers/sdd/console-0.19.3.log` confirms static 18/0/0 and dynamic 19/0/0, including alias futex wake
+  and Ubuntu Python compileall. The launcher now selects checked memory and independent fork for its normal
+  sessions, including Shell and Final Pass. Normal Run ELF no longer needs experimental sidecars.
+- The final integration sweep moves syscall structures, nested socket buffers, directory output, file
+  attributes, virtual devices and vmsplice into the checked memory path. Pipe pins track guest addresses.
+  Aligned scalar accesses use atomic host operations. A covering SD shared-file backing can be reused.
+- `make -C Source/Switch2 -j4 check-non-pie-suite-native check-guest-memory check-guest-elf check-guest-futex filesystem-runtime`
+  passed. Both non-PIE variants passed 21/0/0 natively. The native proc, comm, fs, pty, container, thread and
+  kernel-files checks had zero failures outside the sandbox. `FEX_TEST_JOBS=6 Source/Switch2/tools/CheckGuestJITEmission.sh`
+  passed. `cmake --build Source/Switch2/build/guest --target guest_nro -j 5` passed with zero warnings.
+  `make -C Source/Switch2 check-nro-assets` verified 51 assets.
+- Full bundle is staged under `build/guest/sd`. NRO archive `.superpowers/sdd/fex-switch2-guest-0.19.4.nro`.
+  Copy the NRO and games folder with sidecars. Run Settings > Developer > Final Pass Suite > Run once.
+  Expect 15/15 clean. The static non-PIE suite expects 21/0/0 and the dynamic suite expects 22/0/0.
+  Archive the downloaded log as `.superpowers/sdd/console-0.19.4.log`.
+- Known gaps include unaligned and
+  split locks, gather fault restart, partially overlapping SD views, and cross-mm invalidation of shared
+  executable writes. Performance impact on ordinary PIE workloads still needs hardware measurement.
+  See the Task 3 notes in Milestone6Plan.md. M6 remains uncommitted.
+
+### Milestone 6 shared alias and Ubuntu Python console round (0.19.3, uncommitted)
+
+- Console `.superpowers/sdd/console-0.19.2.log` confirms static and dynamic suites both passed 16/0/0.
+  In each launch the parent and child overlapped in guest dispatch, the shared counter reached 40,000,
+  and the parent's private value survived the child's write.
+- Checked memfd mappings can now use distinct guest addresses for the same host bytes. The suite unmaps
+  the original address in the child and wakes a futex through the parent's other alias. The dynamic suite
+  takes `--python` from its sidecar to exec the RootFS Python 3.12 and run compileall in a temporary directory.
+  Checked getdents and getcwd now copy through the mapped output backing.
+- Host focused memory, ELF and futex checks passed. Native static and dynamic suites returned 18/0/0.
+  The exact Python workload returned 42 with the stock Ubuntu interpreter on native Linux.
+  `cmake --build Source/Switch2/build/guest --target guest_nro -j 5` passed without warnings.
+  `make -C Source/Switch2 check-nro-assets` verified 51 assets.
+- Use `build/guest/sd/switch/fex-switch2-guest.nro`, archived as
+  `.superpowers/sdd/fex-switch2-guest-0.19.3.nro`. Copy both suite ELFs, their two `.independent-fork`
+  sidecars, and `non-pie-suite.elf.args` from `build/guest/sd/fex/games`. Run both through Developer >
+  Run ELF. Expect static 18/0/0 and dynamic 19/0/0, with exit 42 for each. Archive log as
+  `.superpowers/sdd/console-0.19.3.log`.
+- Broader syscall migration, default activation, whole-milestone review and Final Pass remain pending.
+
+### Milestone 6 independent fork suite round (0.19.2, uncommitted)
+
+- A `.independent-fork` sidecar selects the exclusive checked runtime and opts fork descendants into
+  independent private backing. Shared mappings retain their backing. The fork publication path skips resident
+  snapshots in this mode. A log line marks overlapping parent and child guest dispatch. The suite also checks
+  private isolation and 40,000 atomic increments from two workers after a shared barrier.
+- Translated copies also cover signal masks, sigaction, altstack, robust exit, timeouts and vector I/O.
+  Additional syscall families and cross-mm executable invalidation remain open for wider use.
+- `make -C Source/Switch2 -j4 check-non-pie-suite-native check-guest-memory check-guest-elf check-guest-futex stage-non-pie-suite`
+  passed, with 16/0/0 for both native variants. `cmake --build Source/Switch2/build/guest --target guest_nro -j 5`
+  built without warnings. `make -C Source/Switch2 check-nro-assets` verified all 51.
+- Staged `build/guest/sd/switch/fex-switch2-guest.nro`, archived `.superpowers/sdd/fex-switch2-guest-0.19.2.nro`.
+  Copy the two `non-pie-suite*.elf` and their two `.independent-fork` files from `build/guest/sd/fex/games`.
+  Close open guest tabs. Run both existing suites via Settings > Developer > Run ELF. Expect 16/0/0 and exit 42.
+  Check for `Independent fork: parent and child overlap in guest dispatch.` in the log and archive it as
+  `.superpowers/sdd/console-0.19.2.log`. This is an experiment build, before the milestone review and Final Pass.
+
+### Milestone 6 suite pass and independent fork backing (uncommitted)
+
+- On 0.19.1 the dynamic suite passed 16/0/0 in `.superpowers/sdd/console-0.19.1-both.log`; the static suite
+  linked with Debian CRT, glibc and libgcc passed 16/0/0 in `.superpowers/sdd/console-0.19.1-static-gcc12.log`.
+  Both used normal Run ELF.
+- GuestAddressSpace can now construct an independent child view. It copies resident private runs into
+  fresh backing and retains shared backing and offsets, including shared pages in a mixed reservation.
+  Host tests prove private isolation, shared writes and futex identity, lazy commitment, DONTFORK and WIPEONFORK.
+  FUTEX_WAKE_OP and selected clock structures now borrow or copy through the runtime mapping.
+- `make -C Source/Switch2 -j4 check-guest-memory check-guest-elf check-guest-futex` passed.
+  `cmake --build Source/Switch2/build/guest --target guest_nro -j 4` passed. No new SD staging.
+- Runtime fork still uses resident snapshots. Before using the independent view, eliminate remaining direct
+  guest pointer dereferences in syscall paths and scope backing mutations and invalidation for shared
+  mappings across processes. Add an isolated-fork console test that checks overlap and zero snapshot swaps.
+
+### Milestone 6 static suite GCC runtime corrected (uncommitted)
+
+- `.superpowers/sdd/console-0.19.1-static-retest.log` shows the Debian glibc replacement progressed to
+  `__register_frame_info` and faulted on VMOVDQA using YMM at 0x47fdf0. That routine still came from the
+  host's GCC unwind archive. The static link now takes both CRT and libgcc archives from Debian Bookworm.
+- `make -C Source/Switch2 debian-sysroot` fetched `libgcc-12-dev`.
+  `make -C Source/Switch2 check-non-pie-suite-native stage-non-pie-suite` passed 16/0/0 in both variants.
+  `objdump -d --disassemble=__register_frame_info Source/Switch2/build/non-pie-suite-static.elf` shows SSE2
+  XMM loads. The staged file matches the build.
+- Console pending: retain installed 0.19.1. Replace `build/guest/sd/fex/games/non-pie-suite-static.elf` and
+  keep its existing sidecar. Run it directly and expect 16/0/0 and exit 42.
+
+### Milestone 6 0.19.1 dynamic pass, static fixture corrected (uncommitted)
+
+- Console log `.superpowers/sdd/console-0.19.1-both.log` shows the dynamic suite at 16/0/0 and static SIGILL
+  before its first output. The static ELF had linked the host glibc archive. At guest RIP 0x430825, its
+  unconditional startup instruction was VPXOR, and the same routine also contained AVX-512 instructions.
+- The static target now links the Debian sysroot glibc archive and CRT. Disassembly of its startup routine
+  shows PXOR. `make -C Source/Switch2 check-non-pie-suite-native stage-non-pie-suite` passed 16/0/0 for both
+  variants. `readelf -hW -lW` confirms the replacement is ET_EXEC without PT_INTERP. Staged ELF matches the build.
+- Console next: use installed 0.19.1. Replace only `build/guest/sd/fex/games/non-pie-suite-static.elf` on SD.
+  Keep its existing `.checked-memory` sidecar. Run the existing static suite in Developer > Run ELF and expect
+  16/0/0 and exit 42. Archive the next log separately. Runtime work and Final Pass remain pending.
+
+### Milestone 6 non-PIE suite console round (0.19.1, uncommitted)
+
+- Console baseline 0.19.0 printed from fixed ELF .rodata through normal Run ELF. 0.19.1 adds low mappings and
+  checked syscall handling for typed structures, scalar I/O, guest strings, readlink, getrandom and futex words.
+- `make -C Source/Switch2 -j4 check-non-pie-suite-native check-guest-memory check-guest-elf check-guest-futex stage-non-pie-suite`
+  passed. Both native suite variants ran 16/0/0 and exited 42. `readelf -hW -lW` confirmed both are ET_EXEC and
+  only the dynamic build uses /lib64/ld-linux-x86-64.so.2. The host image test installed both.
+- `cmake --build Source/Switch2/build/guest --target guest_nro -j 5` passed without warnings. `check-nro-assets`
+  verified 51 assets. Staged NRO `build/guest/sd/switch/fex-switch2-guest.nro`, archived as
+  `.superpowers/sdd/fex-switch2-guest-0.19.1.nro`.
+- Copy `build/guest/sd/fex/games/non-pie-suite*.elf*` to the SD games folder. Close open guest tabs. In Settings >
+  Developer > Run ELF run `non-pie-suite-static.elf` and `non-pie-suite.elf`. Expect 16/0/0 and exit 42 each.
+  After a fault in one variant, try the other and capture the log. Archive it at `.superpowers/sdd/console-0.19.1.log`.
+- The suite exercises fork data semantics under the current resident scheduler. Independent concurrent fork,
+  complete syscall translation, review, Final Pass registration and milestone acceptance remain pending.
+
+### Milestone 6 fixed ELF proof and low mappings (uncommitted)
+
+- The 0.19.0 console log `.superpowers/sdd/console-0.19.0.log` shows the ordinary Run ELF session printing
+  `Hello from an x86-64 ELF on Switch 2!`. This proves checked fetch, execution and a write from fixed .rodata.
+  The log does not include the UI exit status. Prefer grouped console suites after implementation from here.
+- Checked mapping work adds brk after the fixed image and low anonymous/private mappings via MAP_32BIT,
+  hints and MAP_FIXED. Arena commitment and decommitment use host addresses. Guest strings and private
+  mmap file fills borrow the mapped backing. Shared file mappings still lack low placement.
+- `make -C Source/Switch2 check-non-pie-suite-native` passed 12/0/0 for static and dynamic host builds.
+  `make -C Source/Switch2 -j4 check-guest-memory check-guest-elf check-guest-futex` passed.
+  `cmake --build Source/Switch2/build/guest --target guest_nro -j 4` passed without warnings.
+  The working NRO contains new untested changes. The staged and archived 0.19.0 NROs are the original smoke build.
+- Next: finish low pointer handling and static/dynamic lowerings, integrate independent fork and shared backing,
+  extend the suite with fork, exec and fault cases, and stage the suites for a grouped console run. Review
+  and Final Pass remain pending.
+
+### Milestone 6 first fixed-ELF console experiment (0.19.0, uncommitted)
+
+- The `.checked-memory` sidecar selects an exclusive launcher session. The SD and RootFS loaders prepare
+  fixed and PIE images for that session. Descendants inherit checked dispatch and exec retains it.
+  Fork still serializes the resident view. This is an experiment for the static hello fixture.
+- `make -C Source/Switch2 -j4 hello-fixed-elf check-guest-elf check-guest-memory check-guest-futex` passed.
+  `readelf -hW Source/Switch2/build/fex-hello-fixed.elf` reports ET_EXEC at 0x401000. Native execution printed
+  the hello line and exited 42. The host image test installed that fixture and read its checked entry.
+- `cmake --build Source/Switch2/build/guest --target guest_nro -j 5` built without warnings. All 51 NRO assets
+  verified. Staged NRO `build/guest/sd/switch/fex-switch2-guest.nro`, archive
+  `.superpowers/sdd/fex-switch2-guest-0.19.0.nro`, games `build/guest/sd/fex/games`.
+- Console pending: close guest tabs, then Settings > Developer > Run ELF > `fex-hello-fixed.elf`. Keep its
+  `.checked-memory` sidecar with it. Expect `Hello from an x86-64 ELF on Switch 2!` and exit status 42.
+  Archive the downloaded log as `.superpowers/sdd/console-0.19.0.log` before inspection.
+- Next: use this result to debug the first translated dispatch. General syscall pointer coverage, low brk/mmap,
+  dynamic startup, isolated fork, the acceptance suite and whole-milestone review are pending.
+
+### Milestone 6 Task 3 image installation (uncommitted)
+
+- A prepared ELF view can now transfer ownership and permissions to the runtime's GuestAddressSpace region table.
+  Regions retain the guest link address and a separate host base. Checked fetch, scalar data access, atomics
+  and cache-line resolution use that backing. Pipe pins and saved process snapshots retain guest coordinates.
+- SpawnSession and ExecGuest install image mappings before publishing execution. The checked scalar read/write
+  paths borrow contiguous host memory. The launcher still loads through the legacy reader and does not select
+  checked mode. Installation eagerly commits prepared ELF ranges, including BSS.
+- Host: `make -C Source/Switch2 -j4 check-guest-memory check-guest-elf check-guest-futex` passed. The host image
+  fixture installed Ubuntu Python 3.12 at guest entry 0x657ba0 and installed its PIE interpreter separately.
+  `cmake --build Source/Switch2/build/guest --target guest_nro -j 4` passed without warnings.
+  `make -C Source/Switch2 check-nro-assets` passed all 51. No console run or new SD staging.
+- Resume directly without agents. Connect the SD/RootFS ELF reader to preparation in checked mode and wire
+  process/context creation for an exclusive checked launch, including fork descendants and exec. Audit raw
+  guest pointer conversions before allowing fixed images. Low brk and mmap, independent fork backing, shared
+  executable invalidation, the acceptance suite and console execution remain open.
+
+### Milestone 6 Task 3 shared futex identity (uncommitted)
+
+- Shared futex keys use the backing object's identity and byte offset. A weak reference keeps the identity
+  distinct after unmap without pinning the allocation. Private keys retain PID and guest address.
+  The runtime uses atomic reads and compare-exchange for wake-op and non-PI robust cleanup.
+- `make -C Source/Switch2 check-guest-futex check-guest-memory check-guest-elf` passed.
+  `cmake --build Source/Switch2/build/guest --target guest_nro -j 2` and
+  `make -C Source/Switch2 check-nro-assets` passed (51 assets).
+  Native `../comm-suite-host futex` from `Source/Switch2/build/comm-suite-native` passed 19/0/0.
+  The full native communication run in the sandbox had failures outside the futex cases.
+- Remaining before isolated fork acceptance: route futex words through the translated view, coordinate PI
+  read-modify-write operations, and unify overlapping SD shared-file backing. Checked launch and exec, syscall
+  coverage, isolated fork, the acceptance suite and whole-milestone review are pending.
+
+### Milestone 6 Task 3 mapping quiescence (uncommitted)
+
+- The checked mapping syscall path stops sibling threads before touching the mm and returns through dispatch
+  before resuming guest instructions. The guard covers mapping changes and page-flag operations that can race
+  checked reads, including protection, mlock, mseal and SysV attach/detach.
+- `make -C Source/Switch2 -j4 check-guest-memory check-guest-elf check-guest-arena` and
+  `git diff --check` passed. The PIE hello ELF ran on native Linux and exited 42.
+  `cmake --build Source/Switch2/build/guest --target guest_nro -j 5` built without warnings, and
+  `make -C Source/Switch2 check-nro-assets` verified 51 assets.
+- Checked launch stays disabled. The legacy fork path creates unchecked children and rotates private bytes
+  through one resident backing. Process-scoped stops do not make overlapping shared executable mappings safe.
+  The remaining dependencies are owned fork backing, shared futex identity, cross-mm invalidation and checked
+  dispatch for every context that can reach the backing. See the Task 3 notes in Milestone6Plan.md.
+
+### Milestone 6 Task 3 translated fault delivery (uncommitted)
+
+- FEXCore returns checked instruction and data faults through the dispatcher with the original guest RIP and
+  first inaccessible byte. Switch 2 delivers the synchronous signal ahead of queued signals using the existing
+  guest siginfo and x86 ucontext path.
+- `FEX_TEST_JOBS=8 Source/Switch2/tools/CheckGuestJITEmission.sh` passed split opcode and displacement fetch
+  fault cases in independent views. A native x86 Linux probe confirmed trap 14 and the first inaccessible byte,
+  with page-fault errors 0x15 (NX) and 0x14 (unmapped) for split instruction fetch.
+- Host memory, ELF and arena checks passed. `cmake --build Source/Switch2/build/guest --target guest_nro -j 5`
+  built without warnings. Asset verification found all 51 assets. Generated AArch64 fault paths were emitted
+  on the x86 host. Console delivery remains unverified.
+- Next: wire an isolated checked PIE console experiment through the launcher, once dispatch and mapping
+  changes cannot overlap. Keep image backing alive through dispatch and atomic pointer use. Then connect low
+  ET_EXEC placement and expand runtime coverage. This build still uses the identity path.
+
+### Milestone 6 Task 3 checked PIE provider (uncommitted)
+
+- [CheckedGuestMemory](runtime/memory/CheckedGuestMemory.h) retains the process mm and checks the existing
+  GuestAddressSpace regions for code fetch, data access and aligned locked operations. Host tests exercise
+  a cross-page permission fault, a hole, denied access to a second mm's committed backing, and backing lifetime
+  through the provider. The context construction seam has no enabled launcher caller.
+- Host: `make -C Source/Switch2 check-guest-memory check-guest-elf check-guest-arena` passed.
+  `cmake --build Source/Switch2/build/guest --target guest_nro -j 5` built without warnings, and
+  `make -C Source/Switch2 check-nro-assets` verified all 51 assets in
+  `Source/Switch2/build/guest/fex-switch2-guest.nro`. No native guest execution or console run for this slice.
+- Before enabling checked PIE, deliver translated faults as guest signals and have runtime mapping mutations
+  quiesce JIT users through dispatch, including use of borrowed atomic pointers. The process must keep image
+  backing and the legacy resident view live while guest code runs. Split and unaligned locked accesses need
+  emulation. The launcher still uses the identity path.
+
+### Milestone 6 Task 3 runtime preparation (uncommitted)
+
+- Prepared fixed programs and their PIE interpreters can share an unpublished checked view that retains both
+  sets of mappings. Collision rollback removes only the new interpreter mappings. The runtime reserves a
+  replacement stack before publishing pending exec so backing failure can return ENOMEM to the old image.
+- Checked copies now cover selected syscall structures, signal return, clone TID writes, robust-list reads,
+  `/proc/<pid>/mem` and `process_vm`. The partial-page transfer tests passed on native Linux
+  (`Source/Switch2/build/comm-suite-host -d /tmp mem/process_vm_`, 3/0/1 outside the sandbox).
+- `make -C Source/Switch2 check-guest-elf check-guest-memory check-guest-arena` passed.
+  Ubuntu Python 3.12 and ld-linux image preparation passed. `guest_nro -j 5` built through CMake without
+  warnings, and `check-nro-assets` verified 51 assets.
+- Next: connect a checked provider to the authoritative runtime address space. Prove checked PIE execution
+  before enabling low ET_EXEC placement. Quiesce JIT users before backing replacement and exclude unchecked
+  contexts from translated backing. Translated syscalls, shared futexes, isolated fork, console acceptance
+  and staging remain open. The launcher runs the identity path.
+
+### Milestone 6 Task 2 JIT emission verified (uncommitted)
+
+- FEXCore has a context-owned translated-memory interface. The frontend reads executable bytes through it,
+  including cross-page fetch, and the emitter routes guest loads, stores, REP MOVS/STOS, masked and gathered
+  lanes, atomics and cache maintenance through the translated path. The launcher still uses identity addressing.
+- `FEX_TEST_JOBS=6 Source/Switch2/tools/CheckGuestJITEmission.sh` passed 24 translated cases at identical guest
+  PCs in two independent backings, plus cross-page fetch and recompilation after invalidation. All 23 identity
+  blocks matched M5 byte for byte after normalizing the dispatcher address.
+- `cmake --build Source/Switch2/build/guest --target guest_nro -j 5` passed without warnings.
+  `make -C Source/Switch2 check-nro-assets` verified 51 assets. There is no console acceptance build yet.
+- Task 3 owns the runtime provider, executable publication, syscall pointers and fork integration. Before
+  translated activation, account for split locked accesses, gather fault restart, native thunks and backing
+  lifetime. AArch64 execution, concurrent fork behavior and performance remain unverified.
+
+### Milestone 6 Task 1 complete on host (2026-11-28, uncommitted)
+
+- Baseline `b358dae49` on `nx2`. Follow the [execution plan](docs/Milestone6Plan.md#execution-plan-after-m5).
+  `SpawnSession` uses `LoadLaunchImage` and `ReadElf`. `ExecGuest` finishes both reads before publishing
+  `PendingExec` for `InstallExec`. `ForkGuest` uses the resident legacy `GuestAddressSpace::ForkChild` and
+  `ForkView` scheduler. All three still use the existing execution path.
+- [GuestMemoryView](runtime/memory/GuestMemoryView.h) adds guest-range lookup, checked contiguous translation,
+  reverse fault lookup and a retained shared storage reference with byte offset. Each view reserves low backing
+  once. Private pages commit on demand, partial unmap releases the pages, and checked translation denies numeric
+  backing addresses that have no guest mapping. `ForkChild` copies resident private pages into its own backing,
+  retains shared backing, and preserves lazy zero pages, DONTFORK, WIPEONFORK and permissions. It requires a
+  quiesced parent and serialized arena metadata. A failed copy releases the unpublished child.
+- [GuestElf](runtime/GuestElf.cpp) validates before placement. `PrepareElf` builds a disposable fixed candidate
+  with guest link addresses, sparse gaps, original protections and zero-filled BSS. The legacy `LoadElf` still
+  prepares PIE with its original bias. The candidate can be discarded while the caller keeps its current image.
+  Fixed PT_LOADs must fit in `[0x1000, 0x8000000)` with no overlapping guest pages. The view refuses the null
+  page. The x86-64 host reports a 64 KiB `mmap_min_addr`; low fixed mapping policy by guest privilege belongs
+  to runtime integration, which still rejects low mappings through legacy placement.
+- Host command passed:
+  `make -C Source/Switch2 -j4 all hello-elf dynamic-demo check-guest-elf check-guest-arena check-guest-memory check-guest-vma-list`.
+  The guest address `0x400000` mapped to parent `0x7f3327400000` and child `0x7f332f600000` in that run.
+  The new tests exercise private isolation, shared aliases and key lifetime, lazy pages, protection, holes,
+  partial unmap, fixed collisions, allocation rollback, ELF alignment and malformed headers/segments/tables.
+  `git diff --check` passed.
+- Host ELF and native Linux checks used `Source/Switch2/build/rootfs-real/sd2/fex/rootfs` as the Ubuntu root.
+  `readelf -hW -lW "$root/usr/bin/python3.12" "$root/usr/lib/x86_64-linux-gnu/ld-linux-x86-64.so.2"`
+  showed ET_EXEC Python at `0x400000` with entry `0x657ba0` and ET_DYN ld-linux with relative entry `0x1f540`.
+  Both use 4 KiB PT_LOAD alignment and passed
+  `Source/Switch2/build/guest-image-test "$root/usr/bin/python3.12" "$root/usr/lib/x86_64-linux-gnu/ld-linux-x86-64.so.2"`.
+  `"$root/usr/lib/x86_64-linux-gnu/ld-linux-x86-64.so.2" --library-path "$root/usr/lib/x86_64-linux-gnu" "$root/usr/bin/python3.12" -c 'import sys; print(sys.version)'`
+  returned Python 3.12.3 on native Linux. Two temporary `cc -m64 -O2 -no-pie` fixtures, with and without
+  `-static`, were ET_EXEC, exited 42 on native Linux, and passed host image preparation.
+- Cross-build and assets passed:
+  `cmake --build Source/Switch2/build/guest --target guest_nro` (zero warnings) and
+  `make -C Source/Switch2 check-nro-assets` (51/51).
+  Built NRO `build/guest/fex-switch2-guest.nro`. No Task 1 console run or SD staging was needed.
+- Next is Task 2. Use `GuestMemoryView::Lookup`, `Translate`, `Commit` and `Reverse` as the mapping seams.
+  Reads split at mapping or backing boundaries when they cannot use a contiguous pointer. The AArch64 JIT still
+  needs instruction fetch and checked translated accesses, including pages that first need commitment.
+  Keep the legacy scheduler until the isolated fork integration gate passes. Task 3 will wire candidate
+  publication and argument access through `GuestRuntime.cpp`, replace legacy futex keys with `SharedAt`,
+  unify overlapping shared-file views and audit cross-process reads and mapping protections.
+
 ### 0.17.17 console (2026-11-27): FEX gets the console's CPU features (accepted, committed)
 Console (log `.superpowers/sdd/console-0.17.17.log`): perl array loop 1m43.8s -> 1m38.3s, xz -9 1m8.6s -> 1m7.3s;
 comm 124/0/1, fs 81/0/2, pty 43/0/0, proc 241/2/6, container 53/1/0. The 3 failures (`proc/rlimit_inherited_by_fork_and_exec`,

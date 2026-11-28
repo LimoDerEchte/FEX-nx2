@@ -59,8 +59,8 @@ void RegisterAllocationPass::SetNumPairRegs(uint32_t NumRegs) {
 
 class ConstrainedRAPass final : public RegisterAllocationPass {
 public:
-  explicit ConstrainedRAPass(const FEXCore::CPUIDEmu* CPUID)
-    : CPUID {CPUID} {}
+  explicit ConstrainedRAPass(const FEXCore::CPUIDEmu* CPUID, bool Translated)
+    : CPUID {CPUID}, Translated {Translated} {}
   void Run(IREmitter* IREmit) override;
   void AddRegisters(IR::RegClass Class, uint32_t RegisterCount) override;
   bool TryPostRAMerge(Ref LastNode, Ref CodeNode, IROp_Header* IROp);
@@ -71,6 +71,7 @@ private:
   IREmitter* IREmit {};
   IRListView* IR {};
   const FEXCore::CPUIDEmu* CPUID {};
+  bool Translated {};
 
   // Map of nodes to their preferred register, to coalesce load/store reg.
   fextl::vector<PhysicalRegister> PreferredReg;
@@ -483,7 +484,7 @@ static bool IsZero(const IROp_Header* IROp) {
 bool ConstrainedRAPass::TryPostRAMerge(Ref LastNode, Ref CodeNode, IROp_Header* IROp) {
   auto LastOp = IR->GetOp<IROp_Header>(LastNode);
 
-  if (IROp->Op == OP_PUSH && LastOp->Op == OP_PUSH) {
+  if (!Translated && IROp->Op == OP_PUSH && LastOp->Op == OP_PUSH) {
     auto SP = PhysicalRegister(CodeNode);
     auto Push = IR->GetOp<IROp_Push>(CodeNode);
     auto LastPush = IR->GetOp<IROp_Push>(LastNode);
@@ -497,7 +498,7 @@ bool ConstrainedRAPass::TryPostRAMerge(Ref LastNode, Ref CodeNode, IROp_Header* 
       IREmit->RemovePostRA(CodeNode);
       return true;
     }
-  } else if (IROp->Op == OP_POP) {
+  } else if (!Translated && IROp->Op == OP_POP) {
     auto SP = PhysicalRegister(IROp->Args[0]);
 
     if (LastOp->Op == OP_POP && LastOp->Size == IROp->Size && IROp->Size >= OpSize::i32Bit && SP == PhysicalRegister(LastOp->Args[0])) {
@@ -768,7 +769,7 @@ void ConstrainedRAPass::Run(IREmitter* IREmit_) {
   IR->GetHeader()->PostRA = true;
 }
 
-fextl::unique_ptr<IR::Pass> CreateRegisterAllocationPass(const CPUIDEmu* CPUID) {
-  return fextl::make_unique<ConstrainedRAPass>(CPUID);
+fextl::unique_ptr<IR::Pass> CreateRegisterAllocationPass(const CPUIDEmu* CPUID, bool Translated) {
+  return fextl::make_unique<ConstrainedRAPass>(CPUID, Translated);
 }
 } // namespace FEXCore::IR
