@@ -4,6 +4,10 @@
 // only) serves tests and headless screenshots. No Vulkan or libnx types here.
 #pragma once
 
+#include "desktop/ClientFrame.h"
+
+#include <optional>
+
 #include <cstdint>
 #include <functional>
 #include <memory>
@@ -119,6 +123,7 @@ struct SessionSpec {
   enum class Kind : uint8_t { Shell, RootShell, Program } K = Kind::Shell;
   std::string Id;    // Program: the developer action ("run_elf", "run_elf_single")
   std::string Path;  // Program: the file for the ELF runs
+  std::vector<std::string> Arguments {};
 };
 struct SessionInfo {
   bool Running = false;       // live session or queued output to drain
@@ -194,7 +199,11 @@ public:
   virtual void SessionResize(int Id, int Cols, int Rows) { (void)Id; (void)Cols; (void)Rows; }
   virtual void SessionForeground(int Id, bool Value) { (void)Id; (void)Value; }
   virtual void SessionClose(int Id) { (void)Id; }
+  virtual void StopDesktopSession(int Id) { (void)Id; }
   virtual SessionInfo SessionState(int Id) { (void)Id; return SessionInfo {}; }
+  virtual DesktopResources TakeDesktopResources(int Id) { (void)Id; return {}; }
+  virtual std::vector<ClientFrame> TakeClientFrames(int Id) { (void)Id; return {}; }
+  virtual void SendClientCommands(int Id, ClientCommands Commands) { (void)Id; (void)Commands; }
 
 };
 

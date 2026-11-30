@@ -43,9 +43,7 @@ SettingsScreen::SettingsScreen(LauncherBackend& B, SettingsModel& M, SettingsPat
 
   PickerM.OnSelect = [this](int I) {
     if (PickerRow && PickerRow->Def && I >= 0 && I < int(PickerRow->Def->Options.size())) {
-      Model.Set(PickerRow->Def->Key, PickerRow->Def->Options[size_t(I)].Id);
-      RowsDirty = true;
-      ApplyTheme();
+      SelectEnum(*PickerRow->Def, I);
     }
     Host.Close();
   };
@@ -54,6 +52,7 @@ SettingsScreen::SettingsScreen(LauncherBackend& B, SettingsModel& M, SettingsPat
     Host.Close();
     if (What == "restore") {
       Model.RestoreDefaults();
+      if (Model.Find("log_level")) Be.ApplySetting("log_level", Model.Get("log_level"));
       RowsDirty = true;
       ApplyTheme();
     } else if (What == "wipe") {
@@ -208,9 +207,7 @@ void SettingsScreen::BuildRows() {
       for (const EnumOption& O : D.Options)
         C->Values.push_back(O.Label);
       C->OnChange = [this, Idx](int V) {
-        Model.Set(Rows[Idx].Def->Key, Rows[Idx].Def->Options[size_t(V)].Id);
-        RowsDirty = true;
-        ApplyTheme();
+        SelectEnum(*Rows[Idx].Def, V);
       };
       C->OnActivate = [this, Idx]() { OpenPickerFor(Rows[Idx]); };
       Ctl = std::move(C);
@@ -359,6 +356,13 @@ SettingsRow* SettingsScreen::RowFor(const std::string& Key) {
 }
 
 void SettingsScreen::ApplyTheme() { SetTheme(ResolveThemeMode(Model, ThemeMode::Dark), ResolveAccent(Model)); }
+
+void SettingsScreen::SelectEnum(const SettingDef& Def, int Index) {
+  Model.Set(Def.Key, Def.Options[size_t(Index)].Id);
+  if (Def.Key == "log_level") Be.ApplySetting(Def.Key, Model.Get(Def.Key));
+  RowsDirty = true;
+  ApplyTheme();
+}
 
 void SettingsScreen::OpenPickerFor(RowInfo& R) {
   if (Host.IsOpen())

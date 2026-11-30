@@ -131,8 +131,13 @@ void PillButton::Draw(const Frame& F) {
   case Kind::Error: Fill = Pressed ? Mix(T.Error, T.Bg, 0.25f) : T.Error; Ink = T.OnAccent; break;
   }
   const Rect B = F.Box(Bounds);
-  F.Dc.R.FillRoundRect(B, B.H / 2, Opacity(Fill, Op()));
-  F.Text(cstyles::Pill, Text, Bounds.X + Bounds.W / 2, Bounds.Y, Bounds.H, Opacity(Ink, Op()), Align::Center);
+  F.Dc.R.FillRoundRect(B, F.S() * RingRadius(), Opacity(Fill, Op()));
+  float TextX = Bounds.X + Bounds.W / 2;
+  if (DrawLeading) {
+    DrawLeading(F, {Bounds.X + 12, Bounds.Y + (Bounds.H - 20) / 2, 20, 20});
+    TextX += 14;
+  }
+  F.Text(cstyles::Pill, Text, TextX, Bounds.Y, Bounds.H, Opacity(Ink, Op()), Align::Center);
 }
 
 // ---- HintBar ------------------------------------------------------------------------------------------------------------

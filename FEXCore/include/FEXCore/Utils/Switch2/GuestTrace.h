@@ -1,9 +1,12 @@
 // SPDX-License-Identifier: MIT
 #pragma once
 
+#include <cstddef>
 #include <cstdint>
 
 namespace FEXCore::Switch2 {
+size_t LiveCodeBufferBytes();
+
 using GuestTraceHandler = void (*)(const char* Stage, uint64_t GuestRIP, uint64_t Detail);
 inline GuestTraceHandler TraceHandler {};
 

@@ -23,9 +23,21 @@ public:
     Size = BaseSize;
   }
 
+  void SetOverflowHandler(void (*Handler)(void*), void* Context) {
+    OverflowHandler = Handler;
+    OverflowContext = Context;
+  }
+
+  void EnsureSpace(size_t Bytes, size_t ExtraOffset = 0) const {
+    if (GetCursorOffset() + ExtraOffset + Bytes > Size && OverflowHandler) {
+      OverflowHandler(OverflowContext);
+    }
+  }
+
   template<typename T>
   requires (std::is_trivially_copyable_v<T>)
   void dcn(const T& Data) {
+    EnsureSpace(sizeof(Data));
     std::memcpy(CurrentOffset, &Data, sizeof(Data));
     CurrentOffset += sizeof(Data);
   }
@@ -44,6 +56,7 @@ public:
 
   void EmitString(const char* String) {
     const auto StringLength = strlen(String);
+    EnsureSpace(StringLength);
     memcpy(CurrentOffset, String, StringLength);
     CurrentOffset += StringLength;
   }
@@ -54,6 +67,7 @@ public:
     if (!CurrentAlignment) {
       return;
     }
+    EnsureSpace(Size - CurrentAlignment);
     std::memset(CurrentOffset, 0, Size - CurrentAlignment);
     CurrentOffset += Size - CurrentAlignment;
   }
@@ -83,6 +97,7 @@ public:
   }
 
   void CursorIncrement(size_t Size) {
+    EnsureSpace(Size);
     CurrentOffset += Size;
   }
 
@@ -105,5 +120,7 @@ protected:
   uint8_t* ExecutableBufferBase;
   uint8_t* CurrentOffset;
   uint64_t Size;
+  void (*OverflowHandler)(void*) {};
+  void* OverflowContext {};
 };
 } // namespace ARMEmitter

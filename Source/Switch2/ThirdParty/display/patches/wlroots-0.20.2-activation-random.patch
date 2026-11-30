@@ -1,0 +1,29 @@
+--- a/util/token.c
++++ b/util/token.c
+@@ -10,9 +10,16 @@
+ #include <sys/stat.h>
+ #include <unistd.h>
+ 
++#if defined(__SWITCH2__) && defined(__aarch64__)
++#include <switch.h>
++#endif
++
+ bool generate_token(char out[static TOKEN_SIZE]) {
++	uint64_t data[2];
++#if defined(__SWITCH2__) && defined(__aarch64__)
++	randomGet(data, sizeof(data));
++#else
+ 	static FILE *urandom = NULL;
+-	uint64_t data[2];
+ 
+ 	if (!urandom) {
+ 		int fd = open("/dev/urandom", O_RDONLY | O_CLOEXEC);
+@@ -30,6 +37,8 @@
+ 		wlr_log_errno(WLR_ERROR, "Failed to read from random device");
+ 		return false;
+ 	}
++
++#endif
+ 	if (snprintf(out, TOKEN_SIZE, "%016" PRIx64 "%016" PRIx64, data[0], data[1]) != TOKEN_SIZE - 1) {
+ 		wlr_log_errno(WLR_ERROR, "Failed to format hex string token");
+ 		return false;

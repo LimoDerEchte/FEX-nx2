@@ -14,6 +14,8 @@ $end_info$
 
 #ifdef __SWITCH2__
 #include <FEXCore/Utils/Switch2/JitMemory.h>
+#include <span>
+#include <vector>
 #endif
 
 #include <cstddef>
@@ -91,7 +93,11 @@ struct CodeBuffer {
   }
 
   // Writes a compiled block and publishes its executable range.
-  void StoreCode(uint8_t* Destination, const void* Source, size_t Size, size_t InstructionSize);
+  void StoreCode(uint8_t* Destination, const void* Source, size_t Size, size_t InstructionSize
+#ifdef __SWITCH2__
+                 , std::span<const size_t> LinkSlotOffsets = {}
+#endif
+  );
 
   // Returns the executable base of the buffer.
   uint8_t* GetBufferBase() const {
@@ -102,6 +108,8 @@ private:
 #ifdef __SWITCH2__
   FEXCore::Switch2::JitMemory ExecutableMemory;
   std::mutex PublicationMutex;
+  std::vector<std::unique_ptr<uint64_t[]>> LinkSlotChunks;
+  size_t LinkSlotsLeft {};
 #endif
   uint8_t* Ptr;
   uint8_t* CodeBufferEnd;

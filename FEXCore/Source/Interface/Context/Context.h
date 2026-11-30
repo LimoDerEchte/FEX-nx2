@@ -154,7 +154,7 @@ public:
   bool IsCurrentBlockSingleInst(FEXCore::Core::InternalThreadState* Thread) override;
   uint64_t GetGuestBlockEntry(FEXCore::Core::InternalThreadState* Thread) override;
 
-  uint64_t RestoreRIPFromHostPC(FEXCore::Core::InternalThreadState* Thread, uint64_t HostPC) override;
+  uint64_t RestoreRIPFromHostPC(FEXCore::Core::InternalThreadState* Thread, uint64_t HostPC, bool ResumeTarget = false) override;
   uint32_t ReconstructCompactedEFLAGS(FEXCore::Core::InternalThreadState* Thread, bool WasInJIT, const uint64_t* HostGPRs, uint64_t PSTATE) override;
   void SetFlagsFromCompactedEFLAGS(FEXCore::Core::InternalThreadState* Thread, uint32_t EFLAGS) override;
 
@@ -348,7 +348,9 @@ public:
 public:
   struct {
 #ifdef __SWITCH2__
-    uint64_t VirtualMemSize {1ULL << 32};
+    // Switch 2 commits the lookup table per thread. Full RIP comparisons
+    // disambiguate aliases in this 256 MiB indexing window.
+    uint64_t VirtualMemSize {1ULL << 28};
 #else
     uint64_t VirtualMemSize {1ULL << 36};
 #endif

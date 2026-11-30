@@ -222,7 +222,7 @@ Widget* Interaction::HitWidget(float X, float Y, uint64_t Now) const {
       if (Base && Scroll && (Y < Scroll->ViewTop() || Y >= Scroll->ViewTop() + Scroll->ViewHeight()))
         continue;  // outside the scroll viewport
     }
-    const Rect H = HitRect(B);
+    const Rect H = W->UseMinimumHitSize() ? HitRect(B) : B;
     if (X >= H.X && X < H.X + H.W && Y >= H.Y && Y < H.Y + H.H)
       return W;
   }
@@ -323,7 +323,7 @@ void Interaction::Dispatch(const UiEvent& E, uint64_t Now) {
         FocusChanged(H, Now);
       }
       if (H->WantsDrag())
-        H->OnDragTo(E.X, E.Y, Now);
+        H->OnDragStart(E.X, E.Y, Now);
     }
     break;
   }
@@ -341,6 +341,7 @@ void Interaction::Dispatch(const UiEvent& E, uint64_t Now) {
   case T::PointerUp: {
     Widget* P = PressedW;
     ClearPress();
+    if (P && P->WantsDrag()) P->OnDragEnd(E.X, E.Y, Now);
     if (P && E.Tap && P->Enabled) {
       Rebuild(L, Now);
       if (HitWidget(E.X, E.Y, Now) == P && !P->WantsDrag()) {

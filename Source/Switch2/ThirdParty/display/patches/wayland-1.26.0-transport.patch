@@ -1,0 +1,193 @@
+--- a/src/connection.c
++++ b/src/connection.c
+@@ -45,6 +45,7 @@
+ #include <ffi.h>
+ 
+ #include "wayland-util.h"
++#include "WaylandTransport.h"
+ #include "wayland-private.h"
+ #include "wayland-os.h"
+ 
+@@ -71,6 +72,7 @@
+ struct wl_connection {
+ 	struct wl_ring_buffer in, out;
+ 	struct wl_ring_buffer fds_in, fds_out;
++	const struct FexWaylandTransport *transport;
+ 	int fd;
+ 	int want_flush;
+ };
+@@ -334,6 +336,14 @@
+ 	return connection;
+ }
+ 
++void
++fex_wayland_connection_set_transport(struct wl_connection *connection,
++                                     const struct FexWaylandTransport *transport)
++{
++	connection->transport = transport;
++}
++
++
+ static void
+ close_fds(struct wl_ring_buffer *buffer, int max)
+ {
+@@ -493,8 +503,10 @@
+ 		msg.msg_controllen = clen;
+ 
+ 		do {
+-			len = sendmsg(connection->fd, &msg,
+-				      MSG_NOSIGNAL | MSG_DONTWAIT);
++			len = connection->transport
++				? connection->transport->send(&msg, MSG_NOSIGNAL | MSG_DONTWAIT,
++				                              connection->transport->data)
++				: sendmsg(connection->fd, &msg, MSG_NOSIGNAL | MSG_DONTWAIT);
+ 		} while (len == -1 && errno == EINTR);
+ 
+ 		if (len == -1)
+@@ -545,7 +557,10 @@
+ 		msg.msg_flags = 0;
+ 
+ 		do {
+-			len = wl_os_recvmsg_cloexec(connection->fd, &msg, MSG_DONTWAIT);
++			len = connection->transport
++				? connection->transport->receive(&msg, MSG_DONTWAIT,
++				                                 connection->transport->data)
++				: wl_os_recvmsg_cloexec(connection->fd, &msg, MSG_DONTWAIT);
+ 		} while (len < 0 && errno == EINTR);
+ 
+ 		if (len == 0) {
+--- a/src/wayland-server.c
++++ b/src/wayland-server.c
+@@ -48,6 +48,8 @@
+ #endif
+ #include <sys/stat.h>
+ 
++#include "WaylandTransport.h"
++#include "OunceWaylandLoop.h"
+ #include "wayland-util.h"
+ #include "wayland-private.h"
+ #include "wayland-server-private.h"
+@@ -79,6 +81,7 @@
+ #endif
+ 
+ struct wl_client {
++	const struct FexWaylandTransport *transport;
+ 	struct wl_connection *connection;
+ 	struct wl_event_source *source;
+ 	struct wl_display *display;
+@@ -589,8 +592,16 @@
+  *
+  * \memberof wl_display
+  */
+-WL_EXPORT struct wl_client *
+-wl_client_create(struct wl_display *display, int fd)
++static uint32_t
++transport_ready(uint32_t mask, void *data)
++{
++	const struct wl_client *client = data;
++	return client->transport->ready(mask, client->transport->data);
++}
++
++static struct wl_client *
++create_client(struct wl_display *display, int fd,
++              const struct FexWaylandTransport *transport)
+ {
+ 	struct wl_client *client;
+ 
+@@ -600,21 +611,32 @@
+ 
+ 	wl_priv_signal_init(&client->resource_created_signal);
+ 	client->display = display;
+-	client->source = wl_event_loop_add_fd(display->loop, fd,
+-					      WL_EVENT_READABLE,
+-					      wl_client_connection_data, client);
++	client->transport = transport;
++	if (transport) {
++		client->source = fex_wayland_add_transport(display->loop,
++		                                          WL_EVENT_READABLE, transport_ready,
++		                                          wl_client_connection_data, client);
++	} else {
++		client->source = wl_event_loop_add_fd(display->loop, fd, WL_EVENT_READABLE,
++		                                      wl_client_connection_data, client);
++	}
+ 
+ 	if (!client->source)
+ 		goto err_client;
+ 
+-	if (wl_os_socket_peercred(fd, &client->uid, &client->gid,
+-				  &client->pid) != 0)
++	if (transport) {
++		client->pid = transport->pid;
++		client->uid = transport->uid;
++		client->gid = transport->gid;
++	} else if (wl_os_socket_peercred(fd, &client->uid, &client->gid, &client->pid) != 0) {
+ 		goto err_source;
++	}
+ 
+ 	client->connection = wl_connection_create(fd, display->max_buffer_size);
+ 
+ 	if (client->connection == NULL)
+ 		goto err_source;
++	fex_wayland_connection_set_transport(client->connection, transport);
+ 
+ 	wl_map_init(&client->objects, WL_MAP_SERVER_SIDE);
+ 
+@@ -642,6 +664,22 @@
+ 	return NULL;
+ }
+ 
++WL_EXPORT struct wl_client *
++wl_client_create(struct wl_display *display, int fd)
++{
++	return create_client(display, fd, NULL);
++}
++
++WL_EXPORT struct wl_client *
++fex_wayland_create_client(struct wl_display *display, const struct FexWaylandTransport *transport)
++{
++	if (!transport || !transport->ready || !transport->send || !transport->receive) {
++		errno = EINVAL;
++		return NULL;
++	}
++	return create_client(display, -1, transport);
++}
++
+ /** Return Unix credentials for the client
+  *
+  * \param client The display object
+@@ -1037,7 +1075,9 @@
+ 	wl_map_for_each(&client->objects, remove_and_destroy_resource, NULL);
+ 	wl_map_release(&client->objects);
+ 	wl_event_source_remove(client->source);
+-	close(wl_connection_destroy(client->connection));
++	const int fd = wl_connection_destroy(client->connection);
++	if (fd >= 0)
++		close(fd);
+ 
+ 	wl_priv_signal_final_emit(&client->destroy_late_signal, client);
+ 
+@@ -1045,6 +1085,8 @@
+ 
+ 	if (client->data_dtor)
+ 		client->data_dtor(client->data);
++	if (client->transport && client->transport->disconnect)
++		client->transport->disconnect(client->transport->data);
+ 
+ 	free(client);
+ }
+--- a/src/wayland-private.h
++++ b/src/wayland-private.h
+@@ -132,6 +132,13 @@
+ void
+ wl_map_for_each(struct wl_map *map, wl_iterator_func_t func, void *data);
+ 
++struct wl_connection;
++struct FexWaylandTransport;
++
++void
++fex_wayland_connection_set_transport(struct wl_connection *connection,
++                                     const struct FexWaylandTransport *transport);
++
+ struct wl_connection *
+ wl_connection_create(int fd, size_t max_buffer_size);
+ 

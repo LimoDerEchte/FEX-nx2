@@ -190,14 +190,23 @@ int main(int argc, char** argv) {
           _exit(127);
         }
         const int Root = Uid == 0;
-        char Home[PATH_MAX], Results[PATH_MAX + 32];
+        char Home[PATH_MAX], Results[PATH_MAX + 32], Runtime[PATH_MAX + 32], Display[PATH_MAX + 32];
         struct stat Info;
         snprintf(Home, sizeof(Home), "HOME=%s",
                  Root ? "/root" : stat("/home/fex", &Info) == 0 && S_ISDIR(Info.st_mode) ? "/home/fex" : "/");
         snprintf(Results, sizeof(Results), "FEX_SUITE_RESULTS=%s", ResultsPath);
-        char* Environment[] = {
+        char* Environment[8] = {
           Root ? "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin" : "PATH=/usr/local/bin:/usr/bin:/bin",
           Home, "LANG=C", "TERM=dumb", Results, NULL};
+        const char* RuntimeDir = getenv("XDG_RUNTIME_DIR");
+        const char* DisplayName = getenv("WAYLAND_DISPLAY");
+        if (RuntimeDir && DisplayName &&
+            (!strcmp(Name, "display-suite.elf") || !strcmp(Name, "display-suite-root.elf"))) {
+          snprintf(Runtime, sizeof(Runtime), "XDG_RUNTIME_DIR=%s", RuntimeDir);
+          snprintf(Display, sizeof(Display), "WAYLAND_DISPLAY=%s", DisplayName);
+          Environment[5] = Runtime;
+          Environment[6] = Display;
+        }
         fflush(stdout);
         execve(Program, SuiteArgv, Environment);
         dprintf(STDOUT_FILENO, "# final-pass: exec %s: %s\n", Program, strerror(errno));

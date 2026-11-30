@@ -27,7 +27,7 @@ class HomeScreen;
 class InstallScreen;
 class SettingsScreen;
 
-enum class ScreenKind : uint8_t { Home, Settings, Ftp, RootfsSetup, Install, Shell, Picker };
+enum class ScreenKind : uint8_t { Home, Settings, Ftp, RootfsSetup, Install, Shell, Picker, WaylandProbe, Desktop };
 const char* ScreenKindName(ScreenKind K);
 
 class App {

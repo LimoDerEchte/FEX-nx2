@@ -1,0 +1,4 @@
+--noprofile
+--norc
+-c
+set -eu; work=$(mktemp -d "$HOME/fex-localedef.XXXXXX"); echo "Profile archive: $work"; mkdir -p "$work/usr/lib/locale"; time localedef --prefix="$work" -i en_AG -f UTF-8 en_AG.UTF-8; time localedef --prefix="$work" -i en_AU -f UTF-8 en_AU.UTF-8; localedef --prefix="$work" --list-archive | grep -E '^en_(AG|AU)\.utf8$'; test "$(localedef --prefix="$work" --list-archive | grep -Ec '^en_(AG|AU)\.utf8$')" -eq 2

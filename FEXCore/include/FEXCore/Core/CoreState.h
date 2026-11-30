@@ -482,6 +482,26 @@ struct CpuStateFrame {
 
   // Pointers that the JIT needs to load to remove relocations
   JITPointers Pointers;
+
+  // Separate read and write entries so a cached read never grants write access.
+  static constexpr unsigned GuestPageShift = 12;
+  static constexpr unsigned GuestPageCacheIndexBits = 8;
+  static constexpr size_t GuestPageCacheSize = 1U << GuestPageCacheIndexBits;
+  struct GuestPageTranslation {
+    uint64_t InvertedPage; // zero never matches a guest page number
+    uint64_t HostDelta;
+  };
+  // Byte and wider reads often form independent streams (e.g. a data
+  // byte followed by a jump-table entry). Stack accesses use a RW entry.
+  static constexpr size_t RecentGuestPageIndex(size_t Bytes, bool Write) { return Write ? 2 : Bytes != 1; }
+  GuestPageTranslation LastGuestPage[3] {};
+  GuestPageTranslation LastStackPage {};
+  GuestPageTranslation GuestPageCache[GuestPageCacheSize][2] {};
+  void ClearGuestPageCache() {
+    std::memset(LastGuestPage, 0, sizeof(LastGuestPage));
+    LastStackPage = {};
+    std::memset(GuestPageCache, 0, sizeof(GuestPageCache));
+  }
 };
 static_assert(offsetof(CpuStateFrame, State) == 0, "CPUState must be first member in CpuStateFrame");
 static_assert(offsetof(CpuStateFrame, Pointers) % 8 == 0, "JITPointers need to be aligned to 8 bytes");

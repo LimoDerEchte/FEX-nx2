@@ -20,6 +20,7 @@
 #include "RootfsIndex.h"
 #include "SettingsSchema.h"
 #include "backend/FakeBackend.h"
+#include "desktop/DesktopScreen.h"
 #include "platform/Log.h"
 #include "platform/fake/FakePlatform.h"
 #include "screens/filepicker.h"
@@ -299,7 +300,7 @@ void TestSchema() {
       CHECK(HasDefault);
     }
   }
-  for (const char* Gone : {"steam_dir", "thunk_libs", "config_dir", "rootfs_image", "desktop_session", "display_server", "tso", "smc_checks", "vk_driver", "docked_res", "log_output", "silent_log"})
+  for (const char* Gone : {"steam_dir", "thunk_libs", "config_dir", "rootfs_image", "desktop_session", "display_server", "tso", "smc_checks", "vk_driver", "docked_res", "log_output", "silent_log", "desktop_preview", "wayland_probe"})
     CHECK(SettingsModel().Find(Gone) == nullptr);
   SettingsModel M;
   int Enabled = 0;
@@ -1330,6 +1331,151 @@ void TestFakeInstall() {
   CHECK(B.FetchLiveRootfsIndex(Text, Error) && Text == "{}");
 }
 
+static void TestDesktop() {
+  FakeSystem System;
+  DesktopScreen Desktop(System, {
+    {"dolphin", "Dolphin", "Files", "folders", IconId::Folder},
+    {"xterm", "xterm", "Terminal", "shell", IconId::TerminalSquare},
+  });
+  ScreenRig<DesktopScreen> R;
+  R.Scr = &Desktop;
+  std::string Launched;
+  bool Ended = false;
+  Desktop.OnLaunch = [&](const DesktopApp& App) { Launched = App.Id; };
+  Desktop.OnRequest = [&](const Request& Req) { Ended = Req.K == Request::Kind::Back; };
+  R.Press(Button::Plus);
+  CHECK(Desktop.Input().LayerCount() == 2);
+  R.Step({Event {.Kind = Event::Type::KeyDown, .Codepoint = U's'}});
+  R.Step({Event {.Kind = Event::Type::KeyDown, .Codepoint = U'h'}});
+  R.Press(Button::Down);
+  R.Press(Button::A);
+  CHECK(Launched == "xterm" && Desktop.Input().LayerCount() == 1);
+  DesktopWindow Window;
+  Window.Title = "Terminal";
+  Window.Bounds = {128, 72, 640, 480};
+  bool Maximized = false;
+  Window.OnMaximize = [&] { Maximized = true; };
+  Desktop.SetWindows({&Window});
+  R.Step();
+  CHECK(std::find(R.R.Calls.begin(), R.R.Calls.end(),
+                  "PushClip 133.000000 550.000000 630.000000 1.000000") != R.R.Calls.end());
+  Window.ClientDecorated = true;
+  std::vector<Widget*> Controls;
+  Window.Children(Controls);
+  CHECK(Controls.empty());
+  const auto Client = Window.ClientBounds();
+  CHECK(Client.X == 128 && Client.Y == 72 && Client.W == 640 && Client.H == 480);
+  Window.ClientDecorated = false;
+  Event Tap {.Kind = Event::Type::Touch, .X = 700, .Y = 92};
+  R.Step({Tap});
+  Tap.Phase = TouchPhase::Up;
+  R.Step({Tap});
+  CHECK(Maximized);
+  Window.OnGeometry = [&](Rect Bounds) { Window.Bounds = Bounds; };
+  R.Step();
+  Tap.Phase = TouchPhase::Down;
+  Tap.X = 200;
+  Tap.Y = 92;
+  R.Step({Tap});
+  Tap.Phase = TouchPhase::Move;
+  Tap.X += 50;
+  Tap.Y += 30;
+  R.Step({Tap});
+  Tap.Phase = TouchPhase::Up;
+  R.Step({Tap});
+  CHECK(Window.Bounds.X == 178 && Window.Bounds.Y == 102);
+  Tap = {.Kind = Event::Type::Touch, .X = 180, .Y = 200};
+  R.Step({Tap});
+  Tap.Phase = TouchPhase::Move;
+  Tap.X += 30;
+  R.Step({Tap});
+  Tap.Phase = TouchPhase::Up;
+  R.Step({Tap});
+  CHECK(Window.Bounds.X == 208 && Window.Bounds.W == 610);
+  Desktop.SetWindows({});
+  R.Press(Button::B);
+  CHECK(!Ended && Desktop.Input().LayerCount() == 2);
+  R.Press(Button::B);
+  CHECK(!Ended && Desktop.Input().LayerCount() == 1);
+  R.Press(Button::B);
+  R.Press(Button::Right);
+  R.Press(Button::A);
+  CHECK(Ended);
+}
+
+static void TestDesktopSession() {
+  struct DesktopBackend final : FakeBackend {
+    std::vector<SessionSpec> Launches;
+    std::vector<int> Closed;
+    std::vector<ClientFrame> Frames;
+    std::vector<std::pair<uint64_t, ClientAction>> Actions;
+    std::optional<std::vector<DesktopApp>> Catalog;
+    bool AppRunning {true}, Stopped {}, CatalogRequested {};
+    int OpenSession(const SessionSpec& Spec, std::string&) override {
+      Launches.push_back(Spec);
+      return int(Launches.size());
+    }
+    SessionInfo SessionState(int Id) override {
+      SessionInfo Info;
+      Info.Running = Id == 1 ? !Stopped : AppRunning;
+      return Info;
+    }
+    void SessionClose(int Id) override { Closed.push_back(Id); }
+    void StopDesktopSession(int Id) override { Stopped = Id == 1; }
+    DesktopResources TakeDesktopResources(int Id) override {
+      CHECK(Id == 1);
+      DesktopResources Resources;
+      Resources.Apps = std::exchange(Catalog, {});
+      return Resources;
+    }
+    std::vector<ClientFrame> TakeClientFrames(int Id) override {
+      CHECK(Id == 1);
+      return std::exchange(Frames, {});
+    }
+    void SendClientCommands(int Id, ClientCommands Commands) override {
+      CHECK(Id == 1);
+      Actions.insert(Actions.end(), Commands.Actions.begin(), Commands.Actions.end());
+      CatalogRequested |= Commands.ReadDesktopApps;
+    }
+  } Backend;
+  ScreenRig<WaylandScreen> R;
+  FakeSystem System;
+  WaylandScreen Desktop(System, R.R, Backend, {SessionSpec::Kind::Program, "desktop_session", {}});
+  R.Scr = &Desktop;
+  bool Ended = false;
+  Desktop.OnRequest = [&](const Request& Req) { Ended = Req.K == Request::Kind::Back; };
+  CHECK(Backend.Launches.size() == 1 && Backend.Launches[0].Id == "desktop_session");
+
+  R.Step();
+  CHECK(Backend.CatalogRequested);
+  Backend.Catalog = std::vector<DesktopApp> {
+    {"org.kde.konsole", "Konsole", "Terminal", "shell", IconId::TerminalSquare, {}, {}, {"/usr/bin/konsole", "--noclose"}}};
+  R.Step();
+  R.Press(Button::Plus);
+  R.Press(Button::Down);
+  R.Press(Button::A);
+  CHECK(Backend.Launches.size() == 2 && Backend.Launches[1].Id == "desktop_entry" &&
+        Backend.Launches[1].Path == "/usr/bin/konsole" && Backend.Launches[1].Arguments == std::vector<std::string> {"--noclose"});
+  Backend.AppRunning = false;
+  R.Step();
+  CHECK(Backend.Closed == std::vector<int> {2} && !Ended);
+
+  const auto Icon = std::make_shared<ClientIcon>(ClientIcon {4, std::vector<uint32_t>(16, 0xff0000ff)});
+  Backend.Frames.push_back({.Id = 10, .Title = "Dolphin", .Icon = Icon, .Width = 400, .Height = 300, .Mapped = true, .Layers = {}});
+  Desktop.Update(R.Now + 16, 1.0f, {});
+  CHECK(std::find(R.R.Calls.begin(), R.R.Calls.end(), "CreateTexture 4x4") != R.R.Calls.end());
+  R.Step();
+  R.Press(Button::B);
+  R.Press(Button::Right);
+  R.Press(Button::A);
+  CHECK((Backend.Actions == std::vector<std::pair<uint64_t, ClientAction>> {{10, ClientAction::Close}}));
+  CHECK(!Backend.Stopped && !Ended);
+  R.Step({}, 5000);
+  CHECK(Backend.Stopped && !Ended);
+  R.Step();
+  CHECK((Ended && Backend.Closed == std::vector<int> {2, 1}));
+}
+
 int main() {
   SetLogSink([](const char*) {});
   TestPaths();
@@ -1342,6 +1488,8 @@ int main() {
   TestFakeStorageAtomic();
   TestLicenses();
   TestHome();
+  TestDesktop();
+  TestDesktopSession();
   TestSettingsRows();
   TestSettingsNav();
   TestSettingsControls();

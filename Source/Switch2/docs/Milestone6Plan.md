@@ -186,7 +186,7 @@ below `0x8000000` (unmapped), so the two ranges cannot collide.
   window). `mmap` with `MAP_FIXED` or a hint inside the window, and `MAP_32BIT`,
   allocate in the window. A static non-PIE and a dynamic non-PIE (with
   `/lib64/ld-linux-x86-64.so.2`) both run.
-- **Scope out.** 32-bit guests (M9), images linked outside the window (they
+- **Scope out.** 32-bit guests (M8), images linked outside the window (they
   stay ENOEXEC with an explicit log line).
 
 ## Tasks

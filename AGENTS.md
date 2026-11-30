@@ -43,9 +43,10 @@ software on Switch 2 through the normal launcher.
   debugging of console failures and subtle runtime bugs. Delegate only
   well-specified, mechanical tasks (UI tweaks, docs, staging) to agents.
 - Milestone order: M5 `/proc`, `/sys`, `/dev` and input; M6 non-PIE
-  executables; M7 Wayland compositor; M8 graphics acceleration; M9 32-bit
-  guests. Plans are in `Source/Switch2/docs/Milestone<N>Plan.md`. M7 and M8
-  need their own architecture plans before they start.
+  executables; M7 Wayland compositor; M8 32-bit guests, with performance
+  work; M9 graphics acceleration. Plans are in
+  `Source/Switch2/docs/Milestone<N>Plan.md`. M8 and M9 need their plans
+  reviewed with the user before they start.
 - Start from the [restart checkpoint](Source/Switch2/NextMilestone.md#restart-checkpoint):
   run `git status --short --branch` and review diffs and untracked files
   first. Preserve the user's in-progress changes.

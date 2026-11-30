@@ -35,6 +35,7 @@ $end_info$
 #include <FEXCore/HLE/SyscallHandler.h>
 
 #ifdef __SWITCH2__
+#include <FEXCore/Utils/SHMStats.h>
 #include <FEXCore/Utils/Switch2/GuestTrace.h>
 #include <cstdlib>
 #include <mutex>
@@ -551,27 +552,8 @@ static void IndirectBlockDelinker(FEXCore::Context::ExitFunctionLinkData* Record
 // through the loader's publish call, which must not touch running blocks), so a direct exit is linked through data:
 // its jump thunk loads the target from a link slot in ordinary writable memory and branches to it, or calls the
 // exit linker while the slot is 0. Linking stores the target into the slot; delinking (the target was invalidated)
-// stores 0 again. Slots are never freed: a thunk of a retired code buffer may still name one, and the slot memory
-// is 8 bytes per compiled exit.
+// stores 0 again. The published buffer owns the writable slots.
 namespace {
-std::mutex LinkSlotLock;
-uint64_t* LinkSlotChunk {};
-size_t LinkSlotsLeft {};
-
-uint64_t* AllocateLinkSlot() {
-  std::lock_guard Lock {LinkSlotLock};
-  if (!LinkSlotsLeft) {
-    constexpr size_t SlotsPerChunk = 8192;
-    LinkSlotChunk = static_cast<uint64_t*>(std::calloc(SlotsPerChunk, sizeof(uint64_t)));
-    if (!LinkSlotChunk) {
-      ERROR_AND_DIE_FMT("Out of memory for Switch 2 block link slots");
-    }
-    LinkSlotsLeft = SlotsPerChunk;
-  }
-  --LinkSlotsLeft;
-  return LinkSlotChunk++;
-}
-
 std::atomic_ref<uint64_t> LinkSlot(const FEXCore::Context::ExitFunctionLinkData* Record) {
   return std::atomic_ref<uint64_t>(*reinterpret_cast<uint64_t*>(Record->HostCode));
 }
@@ -664,7 +646,7 @@ uint64_t Arm64JITCore::ExitFunctionLink(FEXCore::Core::CpuStateFrame* Frame, FEX
   }
 #else
   {
-    // The record's HostCode field holds the address of the exit's link slot (see AllocateLinkSlot).
+    // The record's HostCode field holds the address of the exit's link slot.
     auto lk_inval = GuardSignalDeferringSection<std::shared_lock>(static_cast<Context::ContextImpl*>(Thread->CTX)->CodeInvalidationMutex, Thread);
     // Lock here is necessary to prevent simultaneous linking and delinking
     auto lk = Thread->LookupCache->AcquireWriteLock();
@@ -981,10 +963,15 @@ CPUBackend::CompiledCode Arm64JITCore::EmitJITCode(uint64_t Entry, uint64_t Size
   JumpTargets.clear();
   CallReturnTargets.clear();
   PendingJumpThunks.clear();
+#ifdef __SWITCH2__
+  LinkSlotOffsets.clear();
+#endif
   JumpTargets.resize(IR->GetHeader()->BlockCount, {});
   Relocations.resize(PrevNumAllocations, FEXCore::CPU::Relocation::Default()); // Discard any relocations generated from a previous attempt
 
   CodeData.EntryPoints.clear();
+  DebugData->GuestOpcodes.clear();
+  DebugData->Subblocks.clear();
 
   // Fairly excessive buffer range to make sure we don't overflow
   // One page baseline, plus SSANodeMultipler bytes, plus another page for guard page.
@@ -997,6 +984,14 @@ CPUBackend::CompiledCode Arm64JITCore::EmitJITCode(uint64_t Entry, uint64_t Size
   const uint32_t UsableBufferRange = TempCodeBufferInfo.Size - FEXCore::Utils::FEX_PAGE_SIZE;
 
   SetBuffer(TempCodeBuffer, UsableBufferRange);
+  if (CTX->GuestMemory) {
+    // Translated loads and stores can emit much more code than their IR
+    // size suggests. Retry without relying on a host guard-page handler.
+    SetOverflowHandler([](void* Context) {
+      auto& JIT = *static_cast<Arm64JITCore*>(Context);
+      FEXCore::UncheckedLongJump::LongJump(JIT.ThreadState->RestartJump, FEXCore::ToUnderlying(RestartOptions::Control::NeedsLargerJITSpace));
+    }, this);
+  }
 
   ThreadState->JITGuardPage = reinterpret_cast<uintptr_t>(TempCodeBuffer) + UsableBufferRange;
   ThreadState->JITGuardOverflowArgument = FEXCore::ToUnderlying(RestartOptions::Control::NeedsLargerJITSpace);
@@ -1114,6 +1109,9 @@ CPUBackend::CompiledCode Arm64JITCore::EmitJITCode(uint64_t Entry, uint64_t Size
   }
   PendingTargetLabel = nullptr;
 
+#ifdef __SWITCH2__
+  LinkSlotOffsets.reserve(PendingJumpThunks.size());
+#endif
   ARMEmitter::ForwardLabel l_ExitLink;
   for (auto& PendingJumpThunk : PendingJumpThunks) {
     // Align as 64-bit atomics are used on the HostCode field.
@@ -1137,7 +1135,8 @@ CPUBackend::CompiledCode Arm64JITCore::EmitJITCode(uint64_t Entry, uint64_t Size
     // This is a ExitFunctionLinkData struct
     BindOrRestart(&l_Record);
     BindOrRestart(&l_ExitLink);
-    dc64(reinterpret_cast<uint64_t>(AllocateLinkSlot())); // HostCode: the link slot
+    LinkSlotOffsets.push_back(GetCursorOffset());
+    dc64(0); // HostCode: the owning code buffer fills in the link slot on publication.
 #else
     b_OrRestart(&l_DoLink);
     br(TMP1);
@@ -1167,6 +1166,7 @@ CPUBackend::CompiledCode Arm64JITCore::EmitJITCode(uint64_t Entry, uint64_t Size
 
   // Add the JitCodeTail (written later)
   Align(alignof(JITCodeTail));
+  EnsureSpace(sizeof(JITCodeTail));
   const auto JITBlockTailLocation = GetCursorAddress<uint8_t*>();
   CodeHeader->OffsetToBlockTail = JITBlockTailLocation - CodeData.BlockBegin;
 
@@ -1208,6 +1208,8 @@ CPUBackend::CompiledCode Arm64JITCore::EmitJITCode(uint64_t Entry, uint64_t Size
       int64_t HostPCOffset = GuestOpcode.HostEntryOffset - CurrentPCOffset;
       int64_t GuestRIPOffset = GuestOpcode.GuestEntryOffset - CurrentRIPOffset;
 
+      EnsureSpace(FEXCore::Utils::vl64pair::EncodedSize(HostPCOffset, GuestRIPOffset),
+                  JITRIPEntriesLocation - JITBlockTailLocation);
       JITRIPEntriesLocation += FEXCore::Utils::vl64pair::Encode(JITRIPEntriesLocation, HostPCOffset, GuestRIPOffset);
 
       CurrentPCOffset = GuestOpcode.HostEntryOffset;
@@ -1235,6 +1237,7 @@ CPUBackend::CompiledCode Arm64JITCore::EmitJITCode(uint64_t Entry, uint64_t Size
 
     // Emitter buffer is no longer used, guard against misuse by setting to nullptr.
     SetBuffer(nullptr, 0);
+    SetOverflowHandler(nullptr, nullptr);
   }
 
   // Migrate the compile output from temporary storage to the actual CodeBuffer.
@@ -1258,8 +1261,11 @@ CPUBackend::CompiledCode Arm64JITCore::EmitJITCode(uint64_t Entry, uint64_t Size
     // Copy over CodeBuffer contents
 #ifdef __SWITCH2__
     FEXCore::Switch2::TraceGuest("Publish JIT block", Entry, CodeData.Size);
-#endif
+    FEXCORE_PROFILE_ACCUMULATION(ThreadState, AccumulatedJITPublishTime);
+    CurrentCodeBuffer->StoreCode(AllocatedInfo.BufferAllocationOffset, TempCodeBuffer, CodeData.Size, CodeOnlySize, LinkSlotOffsets);
+#else
     CurrentCodeBuffer->StoreCode(AllocatedInfo.BufferAllocationOffset, TempCodeBuffer, CodeData.Size, CodeOnlySize);
+#endif
   }
 
   TempCodeBufferAllocator.DelayedDisownBuffer();

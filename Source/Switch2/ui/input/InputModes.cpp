@@ -240,7 +240,8 @@ void InputModes::Feed(const Event& E, std::vector<UiEvent>& Out) {
         PointerActive = Now;
     }
     break;
-  case T::KeyDown: break;
+  case T::KeyDown:
+  case T::KeyState: break;
   case T::SizeChanged:
     break;
   }

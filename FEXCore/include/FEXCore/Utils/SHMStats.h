@@ -78,7 +78,7 @@ struct ThreadStats {
   uint64_t AccumulatedDiskCacheHitCount;
   uint64_t AccumulatedDiskCacheMissCount;
   uint64_t AccumulatedDiskCacheLookupTime;
-  uint64_t Padding;
+  uint64_t AccumulatedJITPublishTime;
 };
 
 // Ensure 16-byte alignment to take advantage of ARM single-copy atomicity.
@@ -112,7 +112,7 @@ private:
 #define FEXCORE_PROFILE_INSTANT_INCREMENT(ThreadState, Stat, value) \
   do {                                                              \
     if (ThreadState->ThreadStats) {                                 \
-      ThreadState->ThreadStats->Stat += value;                      \
+      std::atomic_ref(ThreadState->ThreadStats->Stat).fetch_add(value, std::memory_order_relaxed); \
     }                                                               \
   } while (0)
 

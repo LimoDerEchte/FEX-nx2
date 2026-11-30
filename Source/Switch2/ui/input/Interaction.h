@@ -50,6 +50,7 @@ public:
   Frame FrameFor(const Frame& Base, const Widget& W) const { return Frame {Base.Dc, Base.Now, W.Fixed ? 0.0f : ScrollOffset(Base.Now)}; }
   InputModes& GetModes() { return Modes; }
   const InputModes& GetModes() const { return Modes; }
+  bool HasDrag(const Widget& W) const { return PressedW == &W; }
   uint64_t Count(const char* What) const;  // counters for the probe/tests: "nav", "activate", "back"
 
   // The ring around the focused widget (hidden in touch mode) and the pointer arrow (mouse mode, hidden after 3 s idle).

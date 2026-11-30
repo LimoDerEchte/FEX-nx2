@@ -272,7 +272,7 @@ void Execute(GuestRun& R, size_t Entry, uint64_t Rdi, uint64_t Rsi = 0, uint64_t
     R.Ctx->ExecuteThread(R.Core);
     // Returned without exit(): a poll stop.
     const auto Target = PollWord(R.Core, FEXCore::Core::InterruptPollTargetOffset).load(std::memory_order_relaxed);
-    R.StopRip = Target ? R.Ctx->RestoreRIPFromHostPC(R.Core, Target) : 0;
+    R.StopRip = Target ? R.Ctx->RestoreRIPFromHostPC(R.Core, Target, true) : 0;
   }
   R.EndNs = NowNs();
   PollWord(R.Core, FEXCore::Core::InterruptPollRequestOffset).store(0, std::memory_order_relaxed);

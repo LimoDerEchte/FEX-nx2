@@ -338,6 +338,10 @@ void TestShellAndDev() {
   S.Frames(5);
   CHECK(S.B.DevStarted.size() == 1 && S.A->TopKind() == ScreenKind::Home);
 
+  S.Press(Button::Plus);
+  CHECK(S.A->TopKind() == ScreenKind::Settings);
+  S.Press(Button::B);
+
   // Root shell.
   Request Root;
   Root.K = Request::Kind::DevAction;
@@ -353,9 +357,20 @@ void TestShellAndDev() {
 void TestSettingsApplied() {
   Session S(true);
   S.Frames(2);
-  S.A->Settings().Set("log_level", "trace");
   S.Press(Button::Plus);
   CHECK(S.A->TopKind() == ScreenKind::Settings);
+  auto& Settings = static_cast<SettingsScreen&>(S.A->Top());
+  Settings.Input().SetFocus(Settings.RowFor("log_level")->Id, S.A->LastNow());
+  S.Press(Button::Right);
+  CHECK(S.B.Applied["log_level"] == "detailed");
+  S.Press(Button::A);
+  CHECK(Settings.Modals().IsOpen());
+  Settings.Picker().OnSelect(2);
+  CHECK(S.B.Applied["log_level"] == "trace");
+  Settings.OpenRestoreConfirm();
+  Settings.Confirm().OnConfirm();
+  CHECK(S.B.Applied["log_level"] == "standard");
+  S.A->Settings().Set("log_level", "trace");
   S.Press(Button::B);
   CHECK(S.A->TopKind() == ScreenKind::Home);
   CHECK(S.B.Applied["log_level"] == "trace");

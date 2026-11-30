@@ -94,10 +94,13 @@ private:
 
   void EmitGuestMemoryFailure();
   void EmitSynchronousFaultExit();
-  void EmitGuestMemoryCall(ARMEmitter::Register Address, size_t Size, bool Write, bool Atomic = false, size_t ScratchSize = 32, size_t ScratchOffset = 0);
+  void EmitGuestMemoryCall(ARMEmitter::Register Address, size_t Size, bool Write, bool Atomic = false, size_t ScratchSize = 32, size_t ScratchOffset = 0,
+                           bool Stack = false);
   ARMEmitter::Register ResolveGuestAtomic(ARMEmitter::Register Address, size_t Size);
-  void GuestLoad(ARMEmitter::Register Address, IR::OpSize Size, ARMEmitter::Register Destination);
-  void GuestStore(ARMEmitter::Register Address, IR::OpSize Size, ARMEmitter::Register Source);
+  ARMEmitter::Register LookupGuestPage(ARMEmitter::Register Address, size_t Size, bool Write, ARMEmitter::ForwardLabel& Miss,
+                                       bool Stack = false);
+  void GuestLoad(ARMEmitter::Register Address, IR::OpSize Size, ARMEmitter::Register Destination, bool Stack = false);
+  void GuestStore(ARMEmitter::Register Address, IR::OpSize Size, ARMEmitter::Register Source, bool Stack = false);
   void SaveGuestVector(ARMEmitter::VRegister Value, IR::OpSize Size, size_t Offset);
   void LoadGuestVector(ARMEmitter::VRegister Value, IR::OpSize Size, size_t Offset);
   void GuestMaskedAccess(ARMEmitter::Register Base, ARMEmitter::VRegister Mask, ARMEmitter::VRegister Data, IR::OpSize Size,
@@ -127,6 +130,9 @@ private:
     uint8_t PatchSiteSize = 0;
   };
   fextl::vector<PendingJumpThunk> PendingJumpThunks;
+#ifdef __SWITCH2__
+  fextl::vector<size_t> LinkSlotOffsets;
+#endif
 
   Utils::PoolBufferWithTimedRetirement<uint8_t*, 5000, 500> TempCodeBufferAllocator;
 

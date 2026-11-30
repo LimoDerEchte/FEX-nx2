@@ -17,6 +17,7 @@
 #include <vector>
 
 #include "GuestInputFeed.h"
+#include "GuestEvdev.h"
 #include "platform/HidKeyMap.h"
 #include "platform/Log.h"
 #include "platform/Platform.h"
@@ -375,9 +376,14 @@ private:
     HidKeyboardState States[16];
     const size_t Count = hidGetKeyboardStates(States, std::size(States));
     const bool Owned = InputFeed().IsOwned(InputClass::Keyboard);
+    const auto EmitEdge = [&](uint16_t Code, bool Pressed) {
+      if (Code) Out.push_back({.Kind = Event::Type::KeyState, .TimeMs = Now, .Pressed = Pressed, .LinuxKeyCode = Code});
+    };
     if (Owned)
       RepeatUsage = 0;
     if (!Count) {
+      if (!Owned) for (int Usage = 0; Usage < 256; ++Usage)
+        if (hidKeyboardStateGetKey(&Keyboard, HidKeyboardKey(Usage))) EmitEdge(Evdev::HidUsageToKey(Usage), false);
       InputFeed().PublishKeyboard({}, FrameNs);
       Keyboard = {};
       RepeatUsage = 0;
@@ -401,6 +407,10 @@ private:
       if (Owned) {
         Keyboard = Current;
         continue;
+      }
+      for (int Usage = 0; Usage < 256; ++Usage) {
+        const bool Pressed = Held(Usage);
+        if (Pressed != hidKeyboardStateGetKey(&Keyboard, HidKeyboardKey(Usage))) EmitEdge(Evdev::HidUsageToKey(Usage), Pressed);
       }
       if (RepeatUsage && !Held(RepeatUsage))
         RepeatUsage = 0;
@@ -857,9 +867,11 @@ public:
   Switch2System() {
     Result Rc = timeInitialize();
     TimeOk = R_SUCCEEDED(Rc);
+    PowerOk = R_SUCCEEDED(psmInitialize());
     Log("step timeInitialize: %s (rc=0x%x)", TimeOk ? "ok" : "FAIL", unsigned(Rc));
   }
   ~Switch2System() override {
+    if (PowerOk) psmExit();
     if (TimeOk)
       timeExit();
   }
@@ -878,13 +890,28 @@ public:
   // Not implemented in Task 1: the tasks that need them add and test them on the console.
   bool FreeSpace(const char*, uint64_t&, uint64_t&) override { return false; }
   bool NetworkAddress(std::string&) override { return false; }
-  bool Battery(int&, bool&) override { return false; }
+  bool Battery(int& Percent, bool& Charging) override {
+    if (!PowerOk) return false;
+    const auto Now = NowMs();
+    if (Now >= NextBatteryRead) {
+      NextBatteryRead = Now + 2000;
+      BatteryValid = R_SUCCEEDED(psmGetBatteryChargePercentage(&ChargePercent)) &&
+                     R_SUCCEEDED(psmGetChargerType(&Charger));
+    }
+    Percent = int(ChargePercent);
+    Charging = Charger == PsmChargerType_EnoughPower;
+    return BatteryValid;
+  }
   bool ShowKeyboard(const char*, std::string&) override { return false; }
   // The applet main loop also handles the console's HOME and sleep messages.
   bool KeepRunning() override { return appletMainLoop(); }
 
 private:
   bool TimeOk = false;
+  bool PowerOk {}, BatteryValid {};
+  uint64_t NextBatteryRead {};
+  u32 ChargePercent {};
+  PsmChargerType Charger {};
 };
 
 class Switch2Platform final : public Platform {

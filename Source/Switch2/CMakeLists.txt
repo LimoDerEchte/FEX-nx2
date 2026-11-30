@@ -93,7 +93,7 @@ set(UI_SOURCES
   input/InputModes input/Focus input/Interaction components/Basic components/Chrome components/Controls components/Modals components/Progress
   components/Rows components/LicenseModal Storage PathUtil Json RootfsIndex SettingsSchema LicenseStore FileBrowser screens/home screens/settings
   screens/filepicker components/Tiles components/Terminal TerminalGrid TerminalKeys FtpModel InstallModel RootfsSelection screens/ftp screens/rootfs_setup
-  screens/install screens/shell App RootfsState platform/switch2/Switch2Platform platform/switch2/Switch2AppInit)
+  screens/install screens/shell desktop/DesktopScreen desktop/DesktopApps desktop/DesktopIcon App RootfsState platform/switch2/Switch2Platform platform/switch2/Switch2AppInit)
 list(TRANSFORM UI_SOURCES PREPEND "${UI_DIR}/")
 list(TRANSFORM UI_SOURCES APPEND ".cpp")
 set(UI_SHADER_HEADERS "${UI_GEN}/ui_vert.h" "${UI_GEN}/ui_frag.h")
@@ -121,9 +121,14 @@ foreach(Dir runtime runtime/fs runtime/process runtime/memory runtime/ipc host .
   target_include_directories(fex-switch2-guest PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/${Dir}")
 endforeach()
 target_include_directories(fex-switch2-guest PRIVATE "${CMAKE_BINARY_DIR}/include" "${CMAKE_CURRENT_SOURCE_DIR}/ui" "${UI_GEN}" launcher
-  "${DKP}/portlibs/switch/include/freetype2" "${DKP}/portlibs/switch/include/harfbuzz")
+  "${DKP}/portlibs/switch/include/freetype2" "${DKP}/portlibs/switch/include/harfbuzz"
+  "${DKP}/portlibs/switch/include/libpng16")
 target_link_directories(fex-switch2-guest PRIVATE "${DKP}/portlibs/switch2/lib" "${DKP}/portlibs/switch/lib" "${DKP}/libounce/lib")
 target_link_libraries(fex-switch2-guest PRIVATE fex_switch2_host FEXCore FEXCore_Base JemallocLibs xxHash::xxhash kaihen vulkan harfbuzz freetype png16 bz2 z m nx)
+option(FEX_SWITCH2_WAYLAND "Build the native Wayland client preview" OFF)
+if(FEX_SWITCH2_WAYLAND)
+  include(ThirdParty/display/Wayland.cmake)
+endif()
 # abort() goes through __wrap_abort (launcher/GuestProbe.cpp), which logs before aborting.
 target_link_options(fex-switch2-guest PRIVATE LINKER:--wrap=abort)
 set_target_properties(fex-switch2-guest PROPERTIES SUFFIX ".elf")
@@ -132,7 +137,7 @@ set(GUEST_NACP "${CMAKE_CURRENT_BINARY_DIR}/fex-switch2-guest.nacp")
 set(GUEST_NRO "${CMAKE_CURRENT_BINARY_DIR}/fex-switch2-guest.nro")
 set(GUEST_ICON "${CMAKE_CURRENT_SOURCE_DIR}/launcher/FexIcon.jpg")
 add_custom_command(OUTPUT "${GUEST_NACP}"
-  COMMAND "${DKP}/tools/bin/nacptool" --create "FEX for Switch 2" "FEX Team, Limo (nx2)" "0.19.11" "${GUEST_NACP}"
+  COMMAND "${DKP}/tools/bin/nacptool" --create "FEX for Switch 2" "FEX Team, Limo (nx2)" "0.20.43" "${GUEST_NACP}"
   DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/CMakeLists.txt"
   VERBATIM)
 add_custom_command(OUTPUT "${GUEST_NRO}"

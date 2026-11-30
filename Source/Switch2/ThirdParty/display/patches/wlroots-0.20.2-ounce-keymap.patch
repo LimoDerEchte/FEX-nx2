@@ -1,0 +1,39 @@
+--- a/types/wlr_keyboard.c
++++ b/types/wlr_keyboard.c
+@@ -1,8 +1,15 @@
+ #include <assert.h>
++#ifdef __SWITCH2__
++#include "OunceShm.h"
++enum { BTN_LEFT = 0x110, BTN_RIGHT, BTN_MIDDLE };
++#else
+ #include <linux/input-event-codes.h>
++#endif
+ #include <stdlib.h>
+ #include <string.h>
++#ifndef __SWITCH2__
+ #include <sys/mman.h>
++#endif
+ #include <unistd.h>
+ #include <wayland-server-core.h>
+ #include <wlr/interfaces/wlr_keyboard.h>
+@@ -217,6 +224,12 @@
+ 	}
+ 	size_t keymap_size = strlen(keymap_str) + 1;
+ 
++#ifdef __SWITCH2__
++	int ro_fd = fex_wayland_create_keymap_fd(keymap_str, keymap_size);
++	if (ro_fd < 0) {
++		goto error_keymap_str;
++	}
++#else
+ 	int rw_fd = -1, ro_fd = -1;
+ 	if (!allocate_shm_file_pair(keymap_size, &rw_fd, &ro_fd)) {
+ 		wlr_log(WLR_ERROR, "Failed to allocate shm file for keymap");
+@@ -233,6 +246,7 @@
+ 
+ 	memcpy(dst, keymap_str, keymap_size);
+ 	munmap(dst, keymap_size);
++#endif
+ 
+ 	keyboard_unset_keymap(kb);
+ 	kb->keymap = xkb_keymap_ref(keymap);

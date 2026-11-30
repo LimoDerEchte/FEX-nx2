@@ -2,6 +2,1179 @@
 
 ## Restart checkpoint
 
+- Filesystem work is deferred until after M7. Prior measurements are in
+  [RuntimeProfiling.md](docs/RuntimeProfiling.md#package-installation-bottleneck).
+
+### M7 accepted (0.20.43, 2026-11-30)
+
+- Console Final Pass (`.superpowers/sdd/console-0.20.43.log`):
+  1267/0/12, 0 failed, both display suites 6/0/0. It took 196 s; the
+  0.20.40 run took 479 s (fs-suite harness fix). Settings > Developer
+  order confirmed. M7 committed on `nx2` and pushed.
+- Next: M8 (32-bit guests with the performance track,
+  `docs/Milestone8Plan.md`). Its plan needs review with the user before
+  work starts.
+
+### Display suite results line (0.20.43, 2026-11-30)
+
+- Console Final Pass (`.superpowers/sdd/console-0.20.42.log`, launcher
+  0.20.40): 1255/0/12, all suites passed, but display-suite.elf and
+  display-suite-root.elf were reported as "no results (exit 42)" after
+  printing 6/0/0. The suite wrote "P F S" to `$FEX_SUITE_RESULTS`; the
+  runner parses "name P F S". It now writes "display-suite P F S",
+  opened with O_APPEND and without O_CREAT, as the other suites do.
+- Host: `check-display-suite-native` with `FEX_SUITE_RESULTS` writes
+  `display-suite 6 0 0`; without `XDG_RUNTIME_DIR`, `display-suite 0 0 6`
+  and exit 42. Staged; archived
+  `.superpowers/sdd/fex-switch2-guest-0.20.43.nro`.
+- Console pending: full Final Pass Suite; expect 0 failed, exit 42.
+  Then commit M7 and push.
+
+### Settings cleanup and fs-suite speed-up (0.20.42, 2026-11-30)
+
+- Settings > Developer: "Run Wayland ELF" moved above "Final Pass
+  Suite". "Desktop UI preview" and "Wayland color probe" are removed,
+  with their App/LauncherBackend handlers, `stage-wayland-probe` and
+  the unused `tests/guest/WaylandColorProbe.args`. The `DesktopPreview`
+  class stays: the host UI tool (`ui/HostMain.cpp`) uses it.
+- Final Pass time (`console-0.19.9-final.log`, 586 s): fs-suite took
+  152 s as user and 157 s as root. 84,396 of its log lines were
+  `close()` returning EBADF, from the harness closing every descriptor
+  up to 1024 after each case, each written to the SD log. The harness now
+  uses `close_range` around the kept descriptors.
+- User/root split: not done. A root run goes through other runtime
+  branches (uid 0 bypasses DAC and capability checks, and /proc access
+  modes differ), so a case with the same assertions can still catch
+  root-only runtime bugs. Most of the duplicated time was the fs
+  harness waste above.
+- Host: `check-ui` passed (settings count 11), `check-fs-suite-native`
+  83/0/2 (user and root), `check-nro-assets` passed, `guest_nro` built.
+  Staged; archived `.superpowers/sdd/fex-switch2-guest-0.20.42.nro`.
+- Console pending: Settings > Developer order; fs-suite.elf and
+  fs-suite-root.elf (expect 83/0/0 as root, 81/0/2 as user, much
+  faster). Then commit M7 and push.
+
+### M7 final build (0.20.41, 2026-11-30)
+
+- Console 0.20.40 (`.superpowers/sdd/console-0.20.40.log`): no
+  `Handled guest SIGSEGV`, no `Fatal guest fault`; fastfetch ran 4 times
+  and xterm 3 times; 1282 preemption switches, 0 unresolved. The
+  preemption resume fix holds.
+- That run showed a separate start-up race: Xwayland writes the
+  `-displayfd` number and then `"\n"` in two writes and aborts if the
+  second fails ("Cannot write display number to fd 5"). `PollXwayland`
+  dropped the notify end after the first byte, so 3 starts failed
+  before one worked. Fixed: it waits for the newline.
+- Konsole could not save `~/.config/konsolerc`: Qt's QSaveFile links
+  its O_TMPFILE file with `linkat(AT_FDCWD, "/proc/self/fd/N", ...,
+  AT_SYMLINK_FOLLOW)`, and `LinkGuest` treated that as a path on the
+  proc mount (EXDEV). Following `/proc/self/fd/N` or
+  `/proc/thread-self/fd/N` now reaches the open file, as Linux's
+  proc_fd_link does. New `path/tmpfile` check in `FsSuite.c`.
+- `display-suite` started without a compositor (no `XDG_RUNTIME_DIR`)
+  now reports 0/0/6 skipped and exits 42 instead of failing at
+  "connecting".
+- The 0.20.39 EXPERIMENT logging is removed. The bounded `Handled guest
+  SIGSEGV` report stays (permanent). The older multithreading EXPERIMENT
+  logs (`Runtime lock held`, `Thread N blocked`, `Perf:`) stay for the
+  M8 performance baseline.
+- Host: `check-fs-suite-native` 83/0/2 (user and root);
+  `check-display-suite-native` 6/0/0; with no `XDG_RUNTIME_DIR`, 0/0/6
+  and exit 42; `check-guest-memory`, `check-guest-elf`,
+  `check-xcb-transport` and `check-nro-assets` passed. The
+  `GuestJITEmissionTest` preemption check passed. Linux FEX callers of
+  `RestoreRIPFromHostPC` (`SignalDelegator.cpp`, `SeccompEmulator.cpp`)
+  compile. Switch 2 `guest_nro` built. Staged
+  `build/guest/sd/switch/fex-switch2-guest.nro` and
+  `build/guest/sd/fex/games` (`make filesystem-runtime`). Archived
+  `.superpowers/sdd/fex-switch2-guest-0.20.41.nro`.
+- Console pending: Final Pass Suite (Settings > Developer > Final Pass
+  Suite > Run) from the desktop session, expect 0 failed and exit 42;
+  then commit M7 and push.
+
+### Preemption resume fix (0.20.40, 2026-11-30)
+
+- Root cause of the XWayland libXfont2 crash (console 0.20.39,
+  `.superpowers/sdd/console-0.20.39b.log` line 8794): the GPRs showed
+  `r11` (encoding) valid and `edx=0x30`, but `rsi=0x15f1dc1`, which is the
+  previous segment pointer shifted right by 7. Execution had resumed at
+  `shr $7,%esi` (0x10ca2) and skipped `mov %edx,%esi` (0x10ca0). With
+  multiblock, the JIT folds that mov into the `lsr`, so both guest
+  instructions get the same host offset in the RIP table. A preemption
+  poll at the backward `jb` stores that host address, and
+  `RestoreRIPFromHostPC` returned the last guest RIP at the address.
+- Fix: `RestoreRIPFromHostPC(Thread, HostPC, true)` returns the first
+  guest instruction recorded at exactly a resume target. The runtime and
+  the multithread probe pass `true`. Fault-time lookups are unchanged.
+- The fastfetch segfault in `ld-linux-x86-64.so.2+0x14617` (0.20.39b log
+  line 11676) sits right after `mov %r12,%rax; shl $4,%rax`, the same
+  pattern. It is expected to be the same bug; confirm on the console.
+- Host: `GuestJITEmissionTest` has a new check (multiblock on, immutable
+  code). It compiles a folded `mov; shr; sub; jb` loop with polling and
+  checks the resume RIP. It passes with the fix and fails with the old
+  lookup. The emission test was built against a host FEXCore build in the
+  session scratchpad, with the commands of
+  `tools/CheckGuestJITEmission.sh`. Switch 2 `guest_nro` built. Staged and
+  archived `.superpowers/sdd/fex-switch2-guest-0.20.40.nro`. The
+  0.20.39 EXPERIMENT logging is still in; remove it after the console
+  run.
+- Console pending: repeat the 0.20.39 xterm/Konsole steps and run
+  fastfetch several times; expect no `Handled guest SIGSEGV`, no
+  XWayland restart and no fastfetch fault.
+
+### XWayland libXfont2 crash experiment (0.20.39, 2026-11-30)
+
+- Console 0.20.38 (`.superpowers/sdd/console-0.20.38.log`): the crash
+  recurred at log line 10019, with the identical address 0x24ba87ce88 as
+  0.20.37. The restart hid it (XWM ready again 1 s later). The address
+  lies inside Xwayland's 1 GiB brk reservation (0x24af800000), 176 MiB
+  above the break (0x24afe8a000). No mmap can land there, so the pointer
+  is either heap memory from a larger past break or a corrupted value.
+  The first xterm had exited just before; the crash came while a later
+  xterm drew text (`ImageText8` -> `bitmapGetGlyphs`).
+- Exact console packages: xwayland 2:24.1.6-1ubuntu0.1~kisak~n (no
+  debuginfod symbols), libxfont2 1:2.0.6-1+deb13u1build0.24.04.2.
+- EXPERIMENT logging (remove before the M7 commit, all marked
+  `EXPERIMENT (XWayland libXfont2 crash)` in `GuestRuntime.cpp` and
+  `GuestAddressSpace.h`): `Map trace` lines for munmap, mremap, fixed or
+  >= 16 MiB mmap, large MADV_DONTNEED/FREE, brk shrinks and >= 16 MiB brk
+  growth; heap start/end/peak, nearby regions and all 16 GPRs in the
+  `Handled guest SIGSEGV` report.
+- Host: Switch 2 `guest_nro` built. Staged and archived
+  `.superpowers/sdd/fex-switch2-guest-0.20.39.nro`.
+- Console pending: Konsole, xterm, close xterm, open xterm two or three
+  times until the crash.
+
+### XWayland restart and fault diagnostic (0.20.38, 2026-11-30)
+
+- Console 0.20.37 (`.superpowers/sdd/console-0.20.37.log`): xterm and Konsole
+  opened. XWayland then hit SIGSEGV in `libXfont2+0x10ca5` (Ubuntu
+  2.0.6-1build1). The same site crashed in 0.20.34. That instruction is
+  `bitmapGetGlyphs` loading `encoding[idx >> 7]`, and the index is
+  bounds-checked. So the font's `encoding` pointer itself (about
+  0x24ba87ce88) points at memory our address space considers unmapped. It
+  is not in brk range (Xwayland at 0x4ca6da0000). The cause is still open:
+  either a lost mapping or a corrupted pointer.
+- After the crash, `PollXwayland` never relaunched the server, so later
+  xterm launches had no DISPLAY. Fixed: the server is restarted up to 3
+  times per desktop session, 1 s after it exits. `fex_wayland_stop_xwm`
+  clears the stale server client.
+- Diagnostic (permanent, bounded): the first 4 SIGSEGVs per process that
+  go to a guest handler log `Handled guest SIGSEGV`. The report includes
+  the VMAs below, holding and above the address, the address space's
+  view of the page, and mapping syscalls within 16 MiB of the address
+  from a 256-entry per-process ring (plus the last 4).
+- Perf track and backlog: `docs/Milestone8Plan.md` "Performance track";
+  backlog additions (swap, checked-memory atomics, ELF page sharing,
+  XWayland transport) at the end of this file.
+- Host: `check-display-suite-native` 6/0/0, `check-xcb-transport` passed.
+  Switch 2 `guest_nro` and `check-nro-assets` passed (62 assets). Staged
+  and archived `.superpowers/sdd/fex-switch2-guest-0.20.38.nro`.
+- Console pending. Repeat the 0.20.37 steps until XWayland crashes. Then
+  check that xterm opens again after about 1 s. Pull the log; the
+  `Handled guest SIGSEGV` block identifies the mapping.
+
+### Review, milestone reorder and shm hole fix (0.20.37, 2026-11-30)
+
+- Claude took over from Codex. Codex's final edit (the guard in
+  `desktop/wayland/OunceWaylandLoop.c` became `FEX_OUNCE_XWM`, also defined
+  for `fex-wayland-server`) is in the build. Before it, the native test
+  build defined `__SWITCH2__` and could not link. 0.20.36 was built but
+  never handed over.
+- Review of M6 (03f871424) and uncommitted M7: findings are in the user
+  report of 2026-11-30. Fixed here:
+  - Host tests `check-guest-memory` and `check-guest-elf` failed to build.
+    `CheckedGuestMemory.h` now includes `CoreState.h`, which pulls in
+    upstream FEXCore headers. Those headers fail `-Werror`. The two
+    Makefile rules now take FEXCore with `-isystem`. Both pass.
+  - `fex_wayland_map_guest_fd` commits the pool range before the
+    compositor reads it. Without this, a page the client never mapped or
+    wrote would fault the host.
+- Milestones reordered (user): M8 is 32-bit guests plus performance work.
+  M9 is graphics acceleration. Plan files were renamed to match.
+- Host: every `check-*` Makefile target except `check-nro-assets` and
+  `check-rootfs-install` passed, 54 in total (52 on the first run, plus the
+  two fixed above). No native FEXCore Linux build was run. The
+  32-bit plan needs a refresh against checked memory before Task 1.
+- Switch 2 `guest_nro` and `check-nro-assets` passed (62 assets). Staged
+  `build/guest/sd/switch/fex-switch2-guest.nro`, archived
+  `.superpowers/sdd/fex-switch2-guest-0.20.37.nro`. Console pending, with
+  the same checklist as 0.20.36 below.
+
+### XWayland clipboard and launch timing (0.20.36)
+
+- Desktop exports DISPLAY while the XWayland guest owns the listener,
+  allowing early X11 clients to queue while the server starts.
+- X11 selection transfers use guest-backed pipe FDs in both directions.
+  The native event loop polls them through the guest pipe state.
+- Switch 2 guest_nro and embedded asset checks passed (62 assets).
+  Staged `build/guest/sd/switch/fex-switch2-guest.nro` and archived
+  `.superpowers/sdd/fex-switch2-guest-0.20.36.nro`.
+- Console pending. Launch xterm early from Start. Test clipboard both
+  ways between xterm and Konsole, then end Desktop. Run Final Pass with
+  the current staged games bundle. Its display suites cover Wayland.
+  X11 clipboard and window acceptance are manual in this build.
+- Per user direction, defer Desktop polish (pins, switcher, reduce
+  motion and OSK work area) and RootFS setup (desktop package
+  installer and persistent home migration) to a later milestone.
+  Thunar HOS crash remains backlogged.
+
+### Python package configuration (0.20.35)
+
+- Ubuntu's python3.12-minimal postinst hit guest execve E2BIG when
+  executing Python with the package's module paths. The old runtime
+  capped argv and envp at 256 entries each. The runtime now counts
+  strings and pointer slots against the same byte budget. The Linux
+  quarter-stack budget and 128 KiB floor are bounded by the fixed
+  initial stack backing. The 128 KiB per-string limit remains.
+- Native `Source/Switch2/build/proc-suite-host proc/execve_many_arguments`
+  passed 1/0/0. The regression execs /bin/true with 1024 path arguments.
+  `make -C Source/Switch2 -j8 filesystem-runtime` staged the updated
+  process suite and existing final-pass bundle.
+- Switch 2 `cmake --build Source/Switch2/build/guest --target guest_nro -j8`
+  and `make -C Source/Switch2 check-nro-assets` passed (62 assets).
+  Staged `build/guest/sd/switch/fex-switch2-guest.nro` and archived
+  `.superpowers/sdd/fex-switch2-guest-0.20.35.nro`.
+- Console 0.20.35 passed `dpkg --configure python3.12-minimal python3.12`.
+  Both packages configured and `python3.12 --version` printed
+  `Python 3.12.3`.
+- Console 0.20.34 also confirmed xterm opens after XWM readiness with the
+  X11 fonts installed. The user reported a successful second launch.
+
+### Rootless XWayland console probe (0.20.34)
+
+- Desktop starts the guest's `/usr/bin/Xwayland` using inherited X11
+  listener, XWM and ready streams and the existing guest Wayland bridge.
+  XCB waits yield the runtime lock so the guest can reply. Desktop
+  programs receive `DISPLAY=:0` after the XWM reports ready. The
+  listener uses Linux's abstract X11 socket namespace for this probe.
+- Associated X11 surfaces use the desktop's window, pixel and input
+  paths. Basic configure, focus, maximize and close are wired. Clipboard
+  transport in both directions, complete X11 hints and X11 suite checks
+  remain pending. The Wayland-to-X11 pipe transfer reports failure on
+  Ounce until it has a guest-backed pipe.
+- Host `make -C Source/Switch2 check-xcb-transport check-display-suite-native`
+  passed. This checks the XCB roundtrip against a controlled peer and
+  the native Wayland suite (6/0/0). It does not run a real XWayland server.
+  Switch 2 `cmake --build Source/Switch2/build/guest --target guest_nro -j8`
+  and `make -C Source/Switch2 check-nro-assets` passed (62 assets).
+  Staged `build/guest/sd/switch/fex-switch2-guest.nro` and archived
+  `.superpowers/sdd/fex-switch2-guest-0.20.34.nro`.
+- Console pending. Install Ubuntu `xwayland xterm x11-apps` in the
+  guest if needed. Replace only the NRO. Launch Desktop, allow up to a
+  minute for XWayland startup, then launch xterm from Start. If it maps,
+  check typing, move/snap and close, then end the desktop. Pull the log
+  even on failure. The readiness marker is `XWayland: XWM ready on :0.`
+- Console 0.20.34 reached XWM ready, mapped UXTerm, and passed top/left/right
+  snapping. xterm attempted once before DISPLAY was set. The connected
+  attempt reported a missing fixed X11 bitmap font. XWayland later caught
+  SIGSEGV in libXfont2 (+0x10ca5), after which xterm reported lost X I/O and
+  subsequent launches had no DISPLAY. User observed exit 84 during that
+  session. The log does not record that numeric exit status. Retest the
+  same NRO with Ubuntu `xfonts-base` installed before changing the JIT or
+  the XWM. The font failure and server fault are separately observed.
+
+### XWayland XWM transport build
+
+- `make -C Source/Switch2 display-deps` generates the needed XCB protocols
+  from xcb-proto 1.17 or newer and prepares pinned libxcb and xcb-util-wm
+  sources. `cmake --build Source/Switch2/build/guest --target fex-xwm -j8`
+  cross-builds wlroots XWM, selections and the XWayland shell protocol.
+- The XCB port attaches to an inherited XWM stream. Its readiness and
+  transfers reuse the Wayland transport callbacks. A synchronous X11
+  reply wait invokes a guest-progress callback and times out on a stall.
+  wlroots registers that stream with the same synthetic event loop.
+- `make -C Source/Switch2 check-xcb-transport` passes the native XCB
+  setup, synchronous roundtrip with peer progress, and disconnect.
+  This test uses a controlled X11 peer. No console milestone artifact
+  includes the new code yet.
+- Next wire the guest `/usr/bin/Xwayland` launch with its inherited
+  `-listenfd`, `-wm` and readiness descriptors. The runtime must allow
+  guest execution during XCB waits without redispatching the Wayland
+  event loop. Then route X11 surfaces through the same window/input
+  model and enable DISPLAY after the XWM handshake. X11 acceptance still
+  needs real XWayland and test clients on host and console.
+
+### Wayland snapping and display suite (0.20.33)
+
+- Client-decorated Wayland windows now use the same snapping targets as
+  compositor title bars. A client-requested move shows an edge preview;
+  pointer or touch release applies it, and mouse cancellation clears it.
+- The staged `display-suite.elf` and `display-suite-root.elf` are registered
+  in Final Pass with their own user identities. The runner supplies the
+  runtime Wayland endpoint to these suites. They exercise socket and peer
+  credentials on console, global discovery, configure, shared buffers,
+  frame delivery, keymap mapping, clipboard and the second window.
+- Native `make -C Source/Switch2 -j8 check-display-suite-native
+  check-wayland-first-client build/ui-app-test build/ui-screens-test`
+  passed. The native transport harness returned 6/0/0 with an inherited
+  socket. The pathname endpoint, root runner and visual snapping still
+  need console acceptance. The two host UI binaries passed 107 and 827 checks.
+- `make -C Source/Switch2 -j8 filesystem-runtime` staged both display ELFs,
+  sidecars and the updated Final Pass runner. The current suite covers
+  Wayland. Remaining planned checks include X11, mode/scale changes,
+  presentation timing, and the unauthorized guest uid check.
+- Switch 2 `cmake --build Source/Switch2/build/guest --target guest_nro -j8`
+  and `make -C Source/Switch2 check-nro-assets` passed (60 assets).
+  Staged `build/guest/sd/switch/fex-switch2-guest.nro` and archived
+  `.superpowers/sdd/fex-switch2-guest-0.20.33.nro`.
+- XWayland remains open. The installed `xwayland` package supplies the
+  guest server. The NRO still needs the rootless XWM connection and
+  surface routing. wlroots' `xwm_create` immediately makes synchronous
+  XCB calls; it cannot be invoked in a runtime poll holding the guest
+  scheduler lock while its X server waits for guest time. Next verify
+  transport and progress for the XWM handshake before enabling DISPLAY.
+  Keep the full test handoff pending until XWayland and its tests are ready.
+
+### Window snap preview and Thunar backlog (0.20.32)
+
+- Dragging a compositor title bar to the top, left or right edge previews
+  the same target used on release. The preview follows pointer capture
+  and clears when the drag ends or is cancelled.
+- Console 0.20.31 (`.superpowers/sdd/console-0.20.31-thunar.log`) confirmed
+  the GVfs metadata helper's EAGAIN came from the 32-task RLIMIT_NPROC.
+  It still ends during gvfsd-trash startup, without a final HOS exception
+  or enough samples to establish an idle leak. Per user direction, defer
+  the Thunar HOS investigation. Review per-thread resource cost and the
+  32-task cap together when resuming.
+- Host UI app and screen tests passed (107 and 827 checks). Switch 2
+  `cmake --build Source/Switch2/build/guest --target guest_nro -j8` and
+  `make -C Source/Switch2 check-nro-assets` passed. Staged
+  `build/guest/sd/switch/fex-switch2-guest.nro` and archived
+  `.superpowers/sdd/fex-switch2-guest-0.20.32.nro`.
+- Console pending. Open a window with a compositor title bar. Drag to
+  each side and the top, check preview and snap on release. Drag away
+  from an edge before release and check that the preview clears.
+- XWayland bridge, remaining window polish and final display suite
+  acceptance are open. M7 is not ready to commit.
+
+### Desktop allocation pressure (0.20.31)
+
+- Console 0.20.30 (`.superpowers/sdd/console-0.20.30-thunar.log`) passed
+  the previous Thunar stack-pointer fault and reached Wayland and GVfs.
+  Free heap fell from 2718 to 780 MiB during startup. At the second sample
+  there were 28 live threads. The GVfs metadata helper later hit clone3
+  EAGAIN and trapped (signal 5). Code buffer allocations fell back to
+  smaller sizes repeatedly. The log ends during gvfsd-trash startup and
+  does not identify the final HOS exception.
+- Switch 2 now allocates an 8192-entry decoder buffer instead of 65536
+  entries, above the launcher limit of 64 and the earlier 5000 profiling
+  setting. The 32 MiB executable cache cap is an experiment to reduce
+  allocation peaks during desktop startup. Measure its console behavior
+  before keeping it. Heap size and thread limits are unchanged.
+- Memory samples include live executable code buffer bytes. Thread failures
+  distinguish RLIMIT_NPROC, exhausted slots, return-stack allocation
+  failure, and a host threadCreate error.
+- Switch 2 `cmake --build Source/Switch2/build/guest --target guest_nro -j8`
+  and `make -C Source/Switch2 check-nro-assets` passed (60 assets). Staged
+  `build/guest/sd/switch/fex-switch2-guest.nro` and archived
+  `.superpowers/sdd/fex-switch2-guest-0.20.31.nro`.
+- Console pending. Launch Thunar from Start once, leave it idle for a few
+  minutes if it opens, then pull the log. Compare heap, JIT buffers and
+  thread counts across samples and check the failure reason if it closes.
+
+### Checked-memory register preservation (0.20.30)
+
+- The 0.20.29 log (`.superpowers/sdd/console-0.20.29-thunar.log`) confirmed
+  the bad CALL follows a PUSH and a full-width RBP setup. Compiling the
+  captured instruction sequence on the host showed that x26 holds the
+  full-width SUB result across the checked PUSH. The architectural flag
+  spill kept only its low 32 bits. Checked memory calls now preserve the
+  full x26/x27 pair on the host stack around the helper.
+- Host `FEX_TEST_JOBS=12 bash Source/Switch2/tools/CheckGuestJITEmission.sh`
+  and the captured instruction corpus passed. Disassembly shows the
+  64-bit save and restore around the helper. Switch 2
+  `cmake --build Source/Switch2/build/guest --target guest_nro -j8` and
+  `make -C Source/Switch2 check-nro-assets` passed. Staged
+  `build/guest/sd/switch/fex-switch2-guest.nro` and archived
+  `.superpowers/sdd/fex-switch2-guest-0.20.30.nro`.
+- Console pending. Launch Thunar from Start and verify that its window
+  opens. Leave it idle for a few minutes to sample the heap, then pull
+  the log. The separate idle heap investigation remains open.
+
+### Thunar stack pointer diagnostic (0.20.29)
+
+- Fatal guest SIGSEGV logs now include dispatch-entry RIP/RSP, fault RBP,
+  and up to 40 guest code bytes around RIP. This build gathers evidence
+  for the stack pointer truncation seen in 0.20.28.
+- Switch 2 `cmake --build Source/Switch2/build/guest --target guest_nro -j8`
+  and `make -C Source/Switch2 check-nro-assets` passed (60 assets). Staged
+  `build/guest/sd/switch/fex-switch2-guest.nro` and archived
+  `.superpowers/sdd/fex-switch2-guest-0.20.29.nro`.
+- Console pending. Open Desktop, launch Thunar from Start once and pull
+  the log after it faults. The relevant lines start with
+  `Fatal guest fault` and `Guest fault context`.
+
+### Desktop host heap exhaustion (0.20.28)
+
+- 0.20.27 console log archived in `.superpowers/sdd/console-0.20.27-desktop.log`.
+  It confirms 853×480 output and Konsole startup. During Thunar's accessibility
+  service startup, a new thread could not allocate its lookup cache. The
+  runtime aborted before capturing a fatal guest fault or stack bounds.
+- The Switch 2 L2 lookup window is now 256 MiB. This cuts the immediate heap
+  allocation from 13 MiB to 5.5 MiB per guest thread. C++ and the dispatcher
+  share the index mask and compare full guest addresses on hits. L1 and L2
+  backing capacities are unchanged.
+- Desktop logs heap free space, committed guest arena, live process and
+  thread counts, and Wayland connections at startup and every 30 seconds.
+  Heap growth at steady counts is still an open investigation.
+- Switch 2 `cmake --build Source/Switch2/build/guest --target guest_nro -j8`
+  and `make -C Source/Switch2 check-nro-assets` passed (60 assets). Staged
+  `build/guest/sd/switch/fex-switch2-guest.nro` and archived
+  `.superpowers/sdd/fex-switch2-guest-0.20.28.nro`.
+- 0.20.28 console run ended normally after two Thunar SIGSEGVs at GLib
+  file offset `0x5e75b`. Both RSP values match the low 32 bits of a
+  valid stack address exactly `0x1010` bytes below the stack top. Each
+  fault accesses RSP minus eight. This points to pointer truncation,
+  not stack exhaustion. The staged GLib binary has a CALL at
+  `0x5e75a`, so confirm the installed instruction bytes before changing
+  the JIT. The earlier Perl failure also faults on a CALL stack write.
+- Free heap fell from 1343 to 1153 MiB between the two later samples
+  while Konsole was starting. Guest arena rose from 202 to 614 MiB.
+  This run did not establish an idle baseline. For that check, leave
+  Konsole open without launching other apps for several sample intervals.
+
+### Desktop resolution limit and launch diagnostics (0.20.27)
+
+- Settings > Appearance > Desktop resolution limit supports Auto, 480p,
+  720p, 1080p, 1440p and 4K. A new desktop session advertises a guest output
+  at or below the cap, follows dock changes, and scales client geometry and
+  work area to match. The host interface stays at the display's native size.
+  When Steam has a launch path, reuse the guest output cap for its session.
+- The 0.20.26 console log shows Thunar launched from Start (guest PID 102,
+  Xfconf and GVfs activated), then died with SIGSEGV at an unmapped address
+  eight bytes below RSP. Developer Run Wayland ELF reached a window without
+  the desktop D-Bus session. Perl in the libpam-systemd postinst shows the
+  same fault shape. Fatal guest faults in 0.20.27 now log the main stack
+  range to distinguish exhaustion from an invalid stack pointer. Python's
+  E2BIG and the i386 pixbuf helper's ENOEXEC are separate. polkit and KDE
+  have downstream package configuration failures.
+- Native `make -C Source/Switch2 -j8 build/ui-app-test build/ui-screens-test
+  check-wayland-first-client` passed, including 480p fullscreen geometry.
+  `Source/Switch2/build/ui-app-test` passed 107 checks and
+  `Source/Switch2/build/ui-screens-test` passed 827 checks.
+- Native `make -C Source/Switch2 check-wayland-gtk` passed with local IPC.
+  Switch 2 `cmake --build Source/Switch2/build/guest --target guest_nro -j8`
+  and `make -C Source/Switch2 check-nro-assets` passed (60 assets). Staged
+  `build/guest/sd/switch/fex-switch2-guest.nro` and archived
+  `.superpowers/sdd/fex-switch2-guest-0.20.27.nro`.
+- Console pending. Install the 0.20.27 NRO, select 480p, open Desktop,
+  launch Thunar from Start and maximize a working app. Check input and
+  layout, then end the session and return to Auto. Pull the log to verify
+  the two output modes and Thunar's stack range if it fails again.
+
+### Desktop app discovery and icons (0.20.26)
+
+- Start reads installed desktop entries through the live guest VFS using the
+  desktop user's permissions. Home entries override system entries. Hidden
+  and unavailable apps are filtered. Exec arguments are parsed before passing
+  them to Linux exec, with D-Bus and Wayland environment and an activation
+  token. Run program remains available for direct ELF selection.
+- Icons resolve through Breeze, inherited themes, hicolor and pixmaps. PNG
+  and LunaSVG output are cached by icon and pixel size, with cache invalidation
+  on scale, text color, or application and icon file changes. View app IDs
+  and StartupWMClass match installed icons. Named/SHM xdg toplevel icons
+  supply fallback artwork on desktop controls when an installed icon cannot
+  be drawn. SVG decoding disables host file and embedded raster loads.
+- Host `make -C Source/Switch2 -j8 check-desktop-icons build/ui-app-test
+  build/ui-screens-test check-wayland-first-client` passed. UI checks were
+  107/0 and 827/0. Native `make -C Source/Switch2 check-wayland-gtk` passed
+  window, resize, popup, maximize, scaling and close. Native
+  `Source/Switch2/build/desktop-icons-test '' org.kde.dolphin org.kde.konsole`
+  decoded the installed host icons at 32 px. The staged Ubuntu RootFS does
+  not contain all planned KDE/browser fixture packages.
+- `make -C Source/Switch2 display-deps`,
+  `cmake --build Source/Switch2/build/guest --target guest_nro -j8` and
+  `make -C Source/Switch2 check-nro-assets` (60 assets) passed.
+- Console pending. Replace only `build/guest/sd/switch/fex-switch2-guest.nro`
+  (archive `.superpowers/sdd/fex-switch2-guest-0.20.26.nro`). Open Home >
+  Launch Desktop. Check battery, then use Start to check real Dolphin and
+  Konsole entries and icons if installed. Launch both if possible. Use
+  Run program with the existing GTK ELF if a Qt app fails. Close all
+  windows, verify Start still opens apps, then end and reopen the desktop.
+  Pull one log for session startup, discovery, app launches and shutdown.
+- XWayland, pinned apps, and the remaining Task 5 home/package work are
+  open. The icon resolver supports PNG and SVG. XPM-only entries use fallback
+  artwork. Console app discovery, D-Bus activation and Qt startup remain
+  unverified.
+
+### Persistent Wayland desktop session (0.20.25)
+
+- Home > Launch Desktop starts a dedicated guest runtime and Wayland socket
+  for the session. Closing the last app leaves the desktop open. Start
+  offers Dolphin, Konsole and an SD/RootFS program picker. Apps share the
+  Wayland environment and the session D-Bus socket when dbus-daemon is
+  installed. The Switch 2 tray uses live battery data from PSM.
+- End session requests close on all open windows, gives them up to 5 seconds,
+  then stops the dedicated runtime and returns to Home. Host lifecycle test
+  covers app exit without desktop exit and the close deadline.
+- Host `make -C Source/Switch2 -j8 build/ui-app-test build/ui-screens-test
+  check-wayland-first-client` passed. UI tests reported 107/0 and 784/0.
+  `cmake --build Source/Switch2/build/guest --target guest_nro -j8` and
+  `make -C Source/Switch2 check-nro-assets` (58 assets) passed.
+- Console pending. Replace `build/guest/sd/switch/fex-switch2-guest.nro`.
+  Open Home > Launch Desktop and check the battery percentage. Launch
+  Dolphin and Konsole from Start, or use Run program to select the existing
+  GTK ELF as a known Wayland client. Close all windows, launch another app,
+  then use Start > End session and confirm with a window open. Expect Home
+  with Launch Desktop focused. Reopen once to verify the socket was cleaned
+  up, and pull one log. NRO archive: `.superpowers/sdd/fex-switch2-guest-0.20.25.nro`.
+- App discovery and installed icons, pinning, home migration, desktop package
+  setup, text-input protocol support, XWayland and guest GPU acceleration
+  remain open. Dolphin, Konsole and D-Bus startup are console checks.
+
+### Stack and jump-table memory fast paths (0.20.24)
+
+- Byte and wider loads use different recent-page slots to avoid the eviction
+  seen in switch_table. Push and pop share a recent stack translation filled
+  only for read-write pages. Aligned stack accesses avoid the general
+  cross-page test. Unaligned or split stack operands use the checked helper.
+- Host `FEX_TEST_JOBS=8 Source/Switch2/tools/CheckGuestJITEmission.sh` passed.
+  Native `make -C Source/Switch2 check-non-pie-suite-native stage-non-pie-suite`
+  passed 23/0/0 in both suites, including a call and return with a return
+  address split across pages. NRO build with `cmake --build
+  Source/Switch2/build/guest --target guest_nro -j8` and
+  `make -C Source/Switch2 check-nro-assets` (58 assets) passed.
+- Console 0.20.24 passed static non-PIE 23/0/0 and printed 15 timings.
+  Switch_table improved to 18,628 ps from 23,462 ps on 0.20.23 and
+  table_crc to 11,888 ps from 21,171 ps. Direct_call stayed flat at
+  22,681 vs 22,603 ps. Log: `.superpowers/sdd/console-0.20.24-op-bench.log`.
+  Sysbench 1.0.20 scored 1,081.17 events/s at 1 thread and max prime 10,000.
+  The historical 2,526.86 run used 6 threads and max prime 20,000, so
+  rerun the same parameters before assessing the throughput difference.
+  NRO archive: `.superpowers/sdd/fex-switch2-guest-0.20.24.nro`.
+
+### Checked JIT emission buffer growth (0.20.23)
+
+- A block of 64 checked vector stores reproduced an emission-time host
+  segfault in `CheckGuestJITEmission.sh` (exit 139). The emitter wrote
+  past the temporary buffer and relied on a host guard-page handler.
+  Translated JIT emission now retries with a larger buffer before a write
+  exceeds capacity and resets PC and block debug metadata on retry.
+- `FEX_TEST_JOBS=8 Source/Switch2/tools/CheckGuestJITEmission.sh` passed
+  with the dense store regression. Native non-PIE passed 22/0/0 each via
+  `make -C Source/Switch2 check-non-pie-suite-native`.
+  `cmake --build Source/Switch2/build/guest --target guest_nro -j8` and
+  `make -C Source/Switch2 check-nro-assets` (58 assets) passed.
+- Console 0.20.23 completed all 15 timings without the earlier HOS crash.
+  Compared with 0.20.21, switch_table was 23,462 vs 20,267 ps, and
+  direct_call was 22,603 vs 23,278 ps. The corresponding same-console
+  direct-mode baseline was 11,786 and 8,072 ps. Log:
+  `.superpowers/sdd/console-0.20.23-op-bench.log`. NRO archive:
+  `.superpowers/sdd/fex-switch2-guest-0.20.23.nro`.
+
+### Reuse recent checked translations (0.20.22)
+
+- ARM64 scalar and full-width vector memory ops check the last page for each
+  access type before indexing the per-thread cache. One resolver lookup can
+  seed both directions for a read-write page. Read-only entries never seed
+  write hits. Both levels clear on guest reentry; cross-page accesses and
+  locked operations retain their previous paths.
+- `FEX_TEST_JOBS=8 Source/Switch2/tools/CheckGuestJITEmission.sh` passed.
+  `make -C Source/Switch2 check-non-pie-suite-native stage-non-pie-suite`
+  passed 22/0/0 for each native ELF, including a read from a page after
+  revoking write permission before testing the store fault.
+  `cmake --build Source/Switch2/build/guest --target guest_nro -j8` and
+  `make -C Source/Switch2 check-nro-assets` (58 assets) passed.
+- Console 0.20.22 passed static non-PIE 22/0/0. Op-bench crashed HOS
+  twice after dynamic loader startup, before any timings. Archived
+  `.superpowers/sdd/console-0.20.22-op-bench.log`.
+
+### Checked-mode code validation and translation cache (0.20.21)
+
+- Skip per-instruction checksums on private executable pages without write
+  permission. Writable or shared code keeps validation. Mapping changes
+  invalidate affected native code, including advice that zeros private
+  executable pages. Grow each thread's read and write translation caches to
+  256 entries to raise hit rates for larger working sets.
+- PIE classification is available from the loader. It does not predict how an
+  executable or its descendants use fixed mappings or exec. The diagnostic
+  direct-mode op-bench path remains limited to that benchmark.
+- Host `FEX_TEST_JOBS=6 Source/Switch2/tools/CheckGuestJITEmission.sh` passed,
+  including the immutable-code emission assertion. Native Linux
+  `make -C Source/Switch2 check-non-pie-suite-native stage-non-pie-suite`
+  passed 22/0/0 per ELF, including code rewritten with RX/RW transitions.
+  `cmake --build Source/Switch2/build/guest --target guest_nro -j8` and
+  `make -C Source/Switch2 check-nro-assets` passed.
+- Console 0.20.21 passed static non-PIE 22/0/0 and emitted 15 checked
+  timings. Median per-kernel speedup versus 0.20.20 was 5.68×. Median
+  time per step was 2.33× the 0.20.19 same-console direct baseline. The
+  largest remaining ratios are stack spills, store/load forwarding and byte
+  copy. Log: `.superpowers/sdd/console-0.20.21-op-bench.log`. NRO archive:
+  `.superpowers/sdd/fex-switch2-guest-0.20.21.nro`.
+
+### Inline checked-memory translation (0.20.20)
+
+- The ARM64 JIT caches validated translations per thread, with separate read
+  and write entries. Cached scalar and full-width vector operations within
+  one page avoid saving the guest registers and calling the C++ resolver.
+  Misses and cross-page accesses keep the checked helper. Atomic RMW and
+  bulk string helpers retain their existing paths. The runtime clears
+  entries on every entry to guest code, including syscall returns, since
+  mappings or backing can change while a thread is outside the JIT.
+- Host `FEX_TEST_JOBS=6 Source/Switch2/tools/CheckGuestJITEmission.sh` passed.
+  `make -C Source/Switch2 check-non-pie-suite-native stage-non-pie-suite`
+  passed on native Linux (22/0/0 each), including warmed read/write mappings
+  followed by protection changes and checks for SIGSEGV/SEGV_ACCERR.
+  `cmake --build Source/Switch2/build/guest --target guest_nro -j8` and
+  `make -C Source/Switch2 check-nro-assets` (58 assets) passed.
+- Console 0.20.20 passed static non-PIE 22/0/0 and printed all 15 checked
+  timings. Aligned loads took 28,342 ps versus 92,452 ps on 0.20.19 checked
+  and 2,244 ps on 0.20.19 direct. Log:
+  `.superpowers/sdd/console-0.20.20-op-bench.log`. NRO archive:
+  `.superpowers/sdd/fex-switch2-guest-0.20.20.nro`.
+
+### Checked versus direct memory experiment (0.20.19)
+
+- Compare the same single-threaded PIE op-bench on one console build to measure the
+  cost of M6 checked memory. The direct run requires the sidecar
+  `/fex/games/op-bench-direct.elf.direct-memory`.
+- Console 0.20.17 log `.superpowers/sdd/console-0.20.17-op-bench.log` confirms both
+  selected memory modes. It contains no timing output. 0.20.18 logs both benchmarks'
+  terminal output at every log level.
+- `cmake --build Source/Switch2/build/guest --target guest_nro -j6` and
+  `make -C Source/Switch2 check-nro-assets` passed. Native Linux ran the unchanged
+  staged `op-bench.elf` with all 15 timing lines. The staged ELF copies match byte for byte.
+- 0.20.19 applies Log level immediately from the Settings enum control,
+  picker, and Restore defaults. Host `build/ui-app-test` passed 107/0 and
+  `build/ui-screens-test` passed 764/0 after building both with
+  `make -C Source/Switch2 -j6 build/ui-app-test build/ui-screens-test`.
+- Switch 2 0.20.19 printed all 15 timings per mode with immediate trace writes.
+  Log: `.superpowers/sdd/console-0.20.19-op-bench.log`. Checked mode took
+  6.5–94.1× as long per step (median 37.4×). Aligned loads were 92,452 vs
+  2,244 ps, and stack spills 188,445 vs 2,003 ps. The direct PIE results are
+  close to the pre-M6 console baseline.
+- Next performance step: prototype inline cached checked-memory translation,
+  validate mapping and permission invalidation, then rerun op-bench against
+  this baseline. Diagnostic NRO archive:
+  `.superpowers/sdd/fex-switch2-guest-0.20.19.nro`.
+
+### GTK decoration and popup acceptance (0.20.16)
+
+- The compositor honors explicit client-side xdg decoration requests
+  and treats clients without server decoration negotiation as
+  client-decorated. Desktop chrome and the frame inset are omitted in
+  that case. Popup placement uses the current workspace origin and
+  taskbar boundary. Pointer grabs get outside clicks for dismissal
+  and guest clicks take priority over desktop widgets.
+- Native GTK passed pointer opening of the GtkMenu, outside-click
+  dismissal, client decorations, resize, maximize, scaling and close.
+  Native Wayland probes and host screen checks (764/0) passed.
+  NRO build and asset check passed. Staged NRO
+  `build/guest/sd/switch/fex-switch2-guest.nro`, archive
+  `.superpowers/sdd/fex-switch2-guest-0.20.16.nro`.
+- Switch 2 console passed the GTK decoration and popup retest per user
+  report. Archived log `.superpowers/sdd/console-0.20.16-gtk.log`
+  confirms the launcher version and GTK ELF.
+- GTK slice accepted. When resumed, continue M7 with the persistent
+  Launch Desktop session.
+
+### Checked-memory x87 fix for GTK (0.20.15)
+
+- Console 0.20.15 reached the GTK window. The user reports seconds per
+  frame. The log shows 117 and 95 seconds of main-thread CPU across
+  the two sessions, about 1.8 seconds of SD calls each, and no
+  per-frame timing. It does not identify the redraw bottleneck.
+  `make -C Source/Switch2 stage-wayland-gtk-profile` stages a 64-cap
+  profiler sidecar for the same build. Move or resize repeatedly once
+  the window appears, then close and collect the log.
+- The GTK profile (`.superpowers/sdd/console-0.20.15-gtk-profile.log`)
+  recorded 143.4 seconds elapsed, 119.1 seconds of GTK main-thread CPU,
+  14.9 seconds in JIT, 1.74 seconds in SD calls and 353 ms in the
+  Wayland server poll. From the 90-second sample to exit, JIT rose
+  by 218 ms and Wayland work by 200 ms. The largest individual guest
+  sample site in that interval was a libc SSE store loop at 0xbb33a
+  (606 new samples), with several Pixman sites also growing.
+  Checked guest vector memory is the performance target. The sample
+  low was 1673 MiB free of 3073 MiB, so this GTK run does not fit
+  the 1 GiB heap target without further memory work. Main-thread
+  Vulkan upload/presentation timing is not measured by this profile.
+- The 0.20.14 GTK diagnostic faulted during `cairo_arc` at Cairo file
+  offset `0x8e882`. The x87 slow path formed host CPU-state addresses
+  for the emulated x87 stack and used guest memory IR on them.
+  Use indexed CPU-state IR for both reads and writes. The checked JIT
+  emission test now verifies a register-only x87 instruction emits
+  CPU-state accesses and no guest loads or stores.
+- Guest NRO build, asset checks, native Wayland probe and
+  `FEX_TEST_JOBS=8 Source/Switch2/tools/CheckGuestJITEmission.sh` passed.
+  Copy `build/guest/sd/switch/fex-switch2-guest.nro` (archive
+  `.superpowers/sdd/fex-switch2-guest-0.20.15.nro`), then run the
+  same `gtk-builder-tool.elf` via Settings > Developer > Run Wayland
+  ELF. Test popup, entry, resize and close if the window opens.
+  Record `.superpowers/sdd/console-0.20.15-gtk.log`.
+
+### GTK guest fault diagnostic (0.20.14)
+
+- The GTK retry on 0.20.13 connected to Wayland, continued past theme
+  and font setup, then terminated with guest signal 11 after about
+  69 seconds. See `.superpowers/sdd/console-0.20.13-gtk-retry.log`.
+  The available log has no fault address or guest instruction location.
+- The 0.20.14 diagnostic logs fatal synchronous faults with their guest
+  instruction and address mappings, plus queued fatal SIGSEGV codes.
+  Retry the existing `gtk-builder-tool.elf` via Settings > Developer >
+  Run Wayland ELF and record `.superpowers/sdd/console-0.20.14-gtk.log`.
+  Use the standard NRO stage path and the 0.20.14 archive.
+
+- Console 0.20.13 Wayland color probe passed resize, keyboard input,
+  fullscreen, animation, and exit 42. The downloaded log
+  `.superpowers/sdd/console-0.20.13-wayland-color.log` records
+  `wayland-color-probe.elf`. The GTK builder preview is still pending.
+- GTK log `.superpowers/sdd/console-0.20.13-gtk.log` confirms that GTK
+  loaded and connected. The listener stopped after 17 seconds with
+  no window observed. Its main thread spent about 16 seconds in guest
+  execution. Retry for 90 seconds to distinguish startup cost from a
+  stall before the first frame.
+
+### Final memcmp profiling probe (0.20.13)
+
+- `make -C Source/Switch2 -j6 stage-runtime-profile-final` passed.
+  The locale sidecar is empty again (64). The revised memcmp ELF
+  retains the original libc measurements and adds 32-byte and
+  512-byte inline SSE2 scans with guest loads and with registers.
+- The staged ELF passed natively (exit 42). Disassembly shows libc
+  memcmp calls and the SSE2 compare/mask instructions. Native
+  results are in `.superpowers/sdd/memcmp-profile-final-native.log`.
+- Keep the 0.20.13 NRO, copy the revised `profile-memcmp.elf` and
+  its 64 sidecar from `build/guest/sd/fex/games`, and run via
+  Settings > Developer > Run ELF. Expect 16 memcmp lines, four
+  SSE2 lines, and `memcmp profile passed`. Record
+  `.superpowers/sdd/console-0.20.13-final-perf.log`.
+- Console passed in 18.728 s at 64. For 512-byte scans, inline SSE2
+  took 1.500 us with register operands and 6.944 us with guest loads.
+  Libc memcmp took 6.688 us on equal 512-byte inputs. Guest loads are
+  the next performance target. This benchmark does not separately
+  quantify address translation and load instruction costs.
+
+### MaxInst 256 and memcmp comparison probes (0.20.13)
+
+- `make -C Source/Switch2 -j6 stage-runtime-profile-middle` passed.
+  Use the existing 0.20.13 NRO. Replace
+  `profile-localedef.elf.profile` with the staged 256 sidecar and add
+  `profile-memcmp.elf` and `profile-memcmp.elf.profile` (64).
+- Run both from Settings > Developer > Run ELF with Standard logging.
+  The locale workload should list both locales and log MaxInst=256.
+  The memcmp benchmark should print 16 measurements and exit 42.
+  Record the new console log separately from the 5000 baseline.
+- The staged guest memcmp ELF passed natively and disassembly shows
+  real libc calls. Native timings are in
+  `.superpowers/sdd/memcmp-profile-native.log`. On-console timings
+  remain pending.
+- Console 0.20.13 middle run passed both probes. MaxInst 256 took
+  462.889 s versus 461.495 s at 64. It used 7.964 s JIT time and
+  597 MiB sampled host heap versus 5.782 s and 530 MiB at 64.
+  Keep 64 as the default on this evidence. At 64, memcmp early
+  mismatch cost about 0.775 us across 8–512 bytes, while equal 512-byte
+  inputs cost 6.658 us. The one-byte call control cost 0.417 us.
+  Console evidence is `.superpowers/sdd/console-0.20.13-middle.log`.
+
+### MaxInst comparison probe (0.20.13, uncommitted)
+
+- The optional cap in the `.profile` sidecar is scoped to the launched
+  process tree. Empty sidecars keep 64. Staged
+  `profile-localedef.elf.profile` contains 5000. The ELF and arguments
+  match the 0.20.12 workload, and the host heap setting is unchanged.
+- NRO build, asset check and staged artifact comparisons passed.
+  Copy `build/guest/sd/switch/fex-switch2-guest.nro` (archive
+  `.superpowers/sdd/fex-switch2-guest-0.20.13.nro`) and replace
+  `sdmc:/fex/games/profile-localedef.elf.profile` with the staged
+  version. Run the same ELF at Standard log level. Expect both locales
+  and `Profile config: MaxInst=5000` in the log.
+- Record `.superpowers/sdd/console-0.20.13.log` and compare elapsed,
+  JIT, preemption, and sampled heap against 0.20.12.
+- Console 0.20.13 passed both locales at MaxInst 5000. Elapsed 479.462 s
+  versus 461.495 s at 64. JIT 26.604 s versus 5.782 s, with 9312 versus
+  19846 blocks. Sampled free heap fell to 2423 MiB versus 2543 MiB.
+  Keep the 64 default for now. This profile gives no reason to raise
+  it for locale generation. Investigate checked guest execution in the
+  hot memcmp call path and measure heap under full dpkg separately.
+
+### Runtime profiling and locale archive mappings (0.20.12, uncommitted)
+
+- Checked-memory Run ELF supports file-backed no-access reservations
+  without allocating file data, and fixed shared overlays with
+  guest-to-host translated writeback. Added regression coverage for
+  overlapping archive growth, partial sync, unmap, and mprotect
+  after closing the original descriptor. The direct-memory path and
+  growth across an independently live alias still have restrictions.
+- The `.profile` sidecar enables guest CPU samples, JIT compilation
+  and publication, cache and runtime lock timing, scheduler totals,
+  syscall and SD breakdowns, inode store, memory, and Wayland server
+  polling. Writable JIT link slots now retire with the code buffer.
+  Mainline comparison and interpretation are in
+  [RuntimeProfiling.md](docs/RuntimeProfiling.md).
+- `cmake --build Source/Switch2/build/guest --target guest_nro -j6`,
+  `make -C Source/Switch2 check-nro-assets stage-runtime-profile`,
+  arena/address-space/guest-memory/inode-store and Wayland checks
+  passed. `Source/Switch2/build/fs-suite-host -d /tmp io/shared_`
+  passed 2/0/0. The profiling command built and listed both locales
+  natively using the installed Linux localedef and Ubuntu i18n data.
+- Copy the staged `build/guest/sd/switch/fex-switch2-guest.nro`
+  (archive `.superpowers/sdd/fex-switch2-guest-0.20.12.nro`), and
+  `profile-localedef.elf`, `profile-localedef.elf.args` and
+  `profile-localedef.elf.profile` from `build/guest/sd/fex/games`
+  to the SD card. Select **Settings > Developer > Run ELF**, then
+  `profile-localedef.elf`. Expect two timings and both
+  `en_AG.utf8` and `en_AU.utf8` listed. Export the log to
+  `.superpowers/sdd/console-0.20.12.log`; inspect archive correctness,
+  dispatch/JIT/SD time and sampled host heap before testing a lower
+  host heap. This build keeps the 0.20.11 heap setting for comparison.
+- Console 0.20.12 passed. Stock localedef created and grew the archive;
+  both locales were listed. Profile elapsed 461.5 seconds (locale runs
+  229.5 and 228.5 seconds), JIT 5.78 seconds including 1.38 seconds of
+  publication, SD 1.01 seconds and mmap 0.41 seconds. Free host heap
+  reached a sampled minimum of 2543 MiB of 3073 MiB. The two hottest
+  localedef PCs were the memcmp PLT entry and its caller's return site
+  (8208 of 32641 samples across both locales). Sampling clusters at
+  dispatch boundaries, so this identifies the hot call path without
+  isolating memcmp's own cost. Baseline log is
+  `.superpowers/sdd/console-0.20.12.log`. Next comparison is the same
+  workload with a different MaxInst, then a real dpkg run to measure
+  heap under the full workload.
+
+### Locale archive compatibility investigation
+
+- glibc 2.39 `prepare_address_space` reserves 512 MiB with file-backed
+  `PROT_NONE | MAP_SHARED` (protection and mapping flags respectively).
+  It overlays that reservation with a writable `MAP_SHARED | MAP_FIXED`
+  map and repeats the overlay when the archive grows. Guest `MapGuest`
+  rejects fixed shared SD-file maps with EINVAL. It also eagerly commits
+  the inaccessible reservation and snapshots its full size for a writable
+  descriptor. This wastes guest arena and host heap before the overlay.
+- Native Linux confirmed the 512 MiB reservation, a 4 KiB writable fixed
+  overlay, and writeback after unmapping the full range. Console 0.20.11
+  logged the matching archive-header EINVAL. The individual console
+  mmap arguments and peak allocator use have yet to be captured.
+- Shipping work: implement file-backed reservations without eager data
+  or snapshot allocation, and overlay or replace only the requested
+  pages using existing shared SD-file writeback. Cover growth, file
+  offsets and full-range unmap in the filesystem suite. Establish
+  archive validity with stock localedef, then profile compile/guest CPU
+  time and peak heap under normal dpkg before evaluating the 1 GiB target.
+
+### Milestone 7 host heap experiment (0.20.11, uncommitted)
+
+- Console 0.20.10 recovered from a failed 32 MiB JIT allocation by
+  allocating 16 MiB. It then aborted through C++ termination after
+  `localedef` looked up `/usr/lib/locale/locale-archive`.
+  The exception type and available allocator space were absent from
+  that log.
+- 0.20.11 keeps 3 GiB of host heap on launches with at least 8 GiB of
+  process memory, up from 2 GiB. SDK allocator totals are logged at
+  startup, and fatal logs include the active exception type and free
+  heap. The heap increase is experimental.
+- Guest NRO rebuild and asset checks passed. Staged NRO
+  `build/guest/sd/switch/fex-switch2-guest.nro`, archive
+  `.superpowers/sdd/fex-switch2-guest-0.20.11.nro`. Retry
+  `sudo env DEBIAN_FRONTEND=noninteractive dpkg --configure -a`.
+  Record `.superpowers/sdd/console-0.20.11.log`.
+- Console 0.20.11 reached generation at 3 GiB and exited after Ctrl+C
+  without a host abort. `en_AG.UTF-8` spent 227 seconds in guest code
+  and then failed to map the locale archive header (`mmap`, EINVAL).
+  `en_AU.UTF-8` was interrupted. The cause of the rejected mapping
+  needs its syscall arguments. Ubuntu's locale-gen merges
+  `/etc/locale.gen` with `/var/lib/locales/supported.d`; both selections
+  must be set aside to configure with only the bundled `C.UTF-8`.
+
+### Milestone 7 JIT allocation fallback (0.20.10, uncommitted)
+
+- Console 0.20.9 reached `localedef` before a 32 MiB code cache
+  allocation failed. Nine buffers remained live (274 MiB total).
+  3,791 of 3,800 created buffers closed successfully. This rules out an
+  accumulating set of live FEX buffers in this run. The SDK allocator
+  uses mimalloc and its `mallinfo` stub returns zero, so heap pressure
+  versus fragmentation is still unknown.
+- Switch 2 retries libounce allocation exhaustion at smaller code
+  cache sizes down to 1 MiB. Existing code remains mapped during
+  rollover. The build logs any successful retry and retains failure
+  counters. Rebuild and asset checks passed.
+- Use `build/guest/sd/switch/fex-switch2-guest.nro` (archive
+  `.superpowers/sdd/fex-switch2-guest-0.20.10.nro`) and rerun
+  `sudo env DEBIAN_FRONTEND=noninteractive dpkg --configure -a`.
+  GTK files and launch steps remain in the workspace checkpoint below.
+  Record `.superpowers/sdd/console-0.20.10.log`.
+
+### Milestone 7 JIT allocation diagnostic (0.20.9, uncommitted)
+
+- The second 0.20.8 run (`.superpowers/sdd/console-0.20.8-retry.log`)
+  ran 310 grep processes during locale configuration. After Ctrl+C,
+  dpkg continued and the next debconf frontend (`libc6:i386.postinst`)
+  hit the same libounce JIT allocation error `0x559`, then host abort.
+- 0.20.9 logs requested bytes, live code buffer bytes, creation and
+  close counts, and allocator usage on allocation failure. The linked
+  libounce implementation uses `0x559` on several allocation paths.
+  The new counters help distinguish growth from accumulated retention.
+- `cmake --build Source/Switch2/build/guest --target guest_nro -j6`
+  and `make -C Source/Switch2 check-nro-assets` passed. Staged NRO
+  `build/guest/sd/switch/fex-switch2-guest.nro`, archive
+  `.superpowers/sdd/fex-switch2-guest-0.20.9.nro`.
+- Console pending. Run `sudo env DEBIAN_FRONTEND=noninteractive dpkg
+  --configure -a` in the guest shell. On success resume apt and the GTK
+  preview below. Record `.superpowers/sdd/console-0.20.9.log`.
+
+### Milestone 7 GTK retry with case-sensitive guest paths (0.20.8, uncommitted)
+
+- Console 0.20.7 stopped in apt while unpacking `linux-libc-dev`, at
+  `xt_connmark.h.dpkg-new`. Native exFAT lookup could alias it with
+  `xt_CONNMARK.h.dpkg-new`. Guest lookup now checks exact spelling at
+  each path component. A colliding create, mkdir, or rename uses the
+  existing object store. Startup cleanup also checks exact spelling.
+- Native directory listings are cached and updated after SD mutations.
+  Managed open and stat reuse the resolved backing path. Managed link
+  counts use the journal's name counts plus pending name changes.
+  Console performance is still unmeasured.
+- `cmake --build Source/Switch2/build/guest --target guest_nro -j6`
+  passed. `make -C Source/Switch2 check-nro-assets` passed with 58 assets.
+  The inode store unit test and `check-wayland-first-client` passed.
+  `Source/Switch2/build/fs-suite-host -d /tmp path/` passed 21/0/0,
+  including the new case collision regression. The full native FS run
+  reported 81/1/2. Its ownership failure (`EINVAL` instead of `EPERM`)
+  also reproduced on HEAD in this environment.
+- Install `build/guest/sd/switch/fex-switch2-guest.nro` (archive
+  `.superpowers/sdd/fex-switch2-guest-0.20.8.nro`). In the guest shell,
+  run `sudo apt --fix-broken install` and expect the header package
+  to unpack, then run `sudo apt install libgtk-3-0t64`. Use the same GTK
+  files in `build/guest/sd/fex/games` and the Wayland launch steps below.
+  Record `.superpowers/sdd/console-0.20.8.log`. The updated regular
+  FS suite includes the case collision test through Run ELF.
+- Console 0.20.8 unpacked and set up `linux-libc-dev`. It then aborted
+  allocating JIT code cache (`0x559`, libounce out of memory) in the
+  `locales.postinst` debconf frontend. The failed allocation size and
+  memory pressure source are unknown. Restart the NRO and retry
+  `sudo apt --fix-broken install` with a fresh process before GTK install.
+
+### Milestone 7 Wayland workspace (0.20.7, uncommitted)
+
+- The developer session keeps multiple independently mapped xdg-toplevels,
+  raises and focuses windows, and lays out popup and subsurface trees.
+  The workspace handles move, resize edges, maximize, snap, minimize,
+  restore, close and confirmed force quit. The output reports integer and
+  fractional scale. Physical keys, mouse, touch and controller navigation
+  route through the seat. Clipboard pipes retain their guest open file
+  description through the native bridge. The window content is clipped
+  to the 7 du rounded frame, and desktop control corners are tighter.
+- `make -C Source/Switch2 -j6 stage-wayland-gtk stage-wayland-probe
+  check-wayland-first-client` passed. The workspace probe checks
+  simultaneous windows, subsurface pixels and position, focus,
+  minimize/restore and clipboard pipe transfer. Native
+  `make -C Source/Switch2 check-wayland-gtk` passed with the host GTK
+  builder preview, including popup, resize, maximize, close, and
+  GTK repainting when output changes to 1920×1080 at 1.5 scale.
+- Host screen, app and input tests passed 762, 103 and 200 checks,
+  respectively. The screen test checks the rounded content clip and a
+  left-edge resize. The console cross-build
+  `cmake --build Source/Switch2/build/guest --target guest_nro -j6` and
+  `make -C Source/Switch2 check-nro-assets` passed with 58 assets.
+- Console acceptance pending. Copy
+  `build/guest/sd/switch/fex-switch2-guest.nro` (archive
+  `.superpowers/sdd/fex-switch2-guest-0.20.7.nro`) and the staged
+  `gtk-builder-tool.elf`, `gtk-builder-tool.elf.args`, and
+  `wayland-gtk.ui` into `sdmc:/fex/games`. The guest Ubuntu RootFS
+  needs its normal GTK 3 runtime. Use Settings > Developer > Run
+  Wayland ELF to select the GTK executable. Open the popup, type into
+  the entry, and drag an edge or corner. The client should stay
+  inside the rounded frame and close using the title-bar close button.
+  Record `.superpowers/sdd/console-0.20.7.log`.
+- Next after the console run: persistent Launch Desktop, app discovery,
+  real session lifecycle, and remaining protocol polish in
+  [DisplayInventory.md](docs/DisplayInventory.md).
+
+### Milestone 7 docked fullscreen fix (0.20.6, uncommitted)
+
+- Console 0.20.5 verified resize and the native keyboard through the guest
+  keymap and text-input commit. Fullscreen negotiation delivered
+  2560×1440, then the probe exited 1 because it capped buffers at
+  1920×1080 (`.superpowers/sdd/console-0.20.5.log`). The runtime also had
+  a redundant 2048-pixel cap. The probe now covers up to 3840×2160 and
+  the runtime uses the compositor's existing 4096-pixel per-axis cap.
+- `make -C Source/Switch2 -j6 stage-wayland-probe check-wayland-first-client`
+  passed on Linux. The keyboard-only case now asserts that 2560×1440
+  buffers reach the compositor and the guest exits 42. The color probe
+  calculates colors per band to reduce guest CPU time at docked sizes.
+- Console 0.20.6 passed. The log confirms resize, native keyboard text,
+  fullscreen animation, exit 42 and listener teardown
+  (`.superpowers/sdd/console-0.20.6.log`).
+- The verified build uses the 0.20.6 NRO in `build/guest/sd/switch`
+  (archive `.superpowers/sdd/fex-switch2-guest-0.20.6.nro`) and an updated
+  `wayland-color-probe.elf` from `build/guest/sd/fex/games`. Keep the
+  keyboard-only sidecar from 0.20.5. Run the color probe while docked,
+  press both sticks and submit `fex`. Expect visible fullscreen animation
+  followed by exit 42. Archive the log as
+  `.superpowers/sdd/console-0.20.6.log`.
+
+### Milestone 7 native keyboard fix (0.20.5, uncommitted)
+
+- Console 0.20.4 rendered and resized the guest window
+  (`.superpowers/sdd/console-0.20.4.log`). The sticks chord called the
+  Switch 2 platform's keyboard stub. The Wayland screen now calls the
+  same Horizon keyboard backend as the shell.
+- `cmake --build Source/Switch2/build/guest --target guest_nro -j6`
+  passed. `make -C Source/Switch2 -j6 stage-wayland-probe
+  check-wayland-first-client` and `make -C Source/Switch2
+  check-nro-assets` passed. Running
+  `Source/Switch2/build/wayland-probe/first-client
+  Source/Switch2/build/wayland-color-probe-guest.elf --desktop-keyboard`
+  passed on Linux with 161 frames. The console verified the keyboard and
+  hit the docked fullscreen limit described above.
+- Copy the 0.20.5 `build/guest/sd/switch/fex-switch2-guest.nro` (archive
+  `.superpowers/sdd/fex-switch2-guest-0.20.5.nro`) and both probe files
+  from `build/guest/sd/fex/games`. Run Settings > Developer > Wayland
+  color probe, press both sticks together and submit `fex`. The new
+  sidecar bypasses the manual resize step. Expect borderless fullscreen,
+  then exit 42. Archive the log as `.superpowers/sdd/console-0.20.5.log`.
+
+### Milestone 7 wlroots window and keyboard gate (0.20.4, uncommitted)
+
+- The developer desktop uses pinned wlroots 0.20.2 for Wayland protocol
+  state over the console-verified guest listener. It uploads committed
+  SHM buffers, sends xdg-shell resize configures, and covers the workspace
+  and bar when a client commits fullscreen. Mouse buttons and motion reach
+  the active surface. Pressing both sticks together on one controller
+  opens the native keyboard. Confirmed text goes over text-input-v3 or,
+  for ASCII on older clients, over the seat's US keymap.
+- Settings > Developer > Run Wayland ELF opens a selected program with
+  the same guest environment. The color probe remains the acceptance
+  entry point. Surface trees, multiple visible toplevels, full input
+  mapping, app discovery and Xwayland remain pending. See
+  [DisplayInventory.md](docs/DisplayInventory.md).
+- `make -C Source/Switch2 display-deps` prepared the pinned sources and
+  cross libraries. `cmake --build Source/Switch2/build/guest --target
+  guest_nro -j6` passed with Wayland enabled. `make -C Source/Switch2 -j6
+  stage-wayland-probe check-wayland-first-client check-nro-assets` passed,
+  with 58 embedded assets. The native compositor test rendered 120
+  baseline frames and 163 desktop-test frames. The latter checked real
+  resize buffers, transport of the keymap FD, text commit and fullscreen.
+  The baseline ELF opened on the PC Wayland desktop and exited 42.
+  Host UI checks passed 760 screen and 103 app checks.
+- Console acceptance pending. Copy
+  `build/guest/sd/switch/fex-switch2-guest.nro` (archive
+  `.superpowers/sdd/fex-switch2-guest-0.20.4.nro`) and both
+  `wayland-color-probe.elf` and `wayland-color-probe.elf.args` from
+  `build/guest/sd/fex/games` to their SD paths. Run Settings > Developer >
+  Wayland color probe. Wait two seconds after the bands appear, then drag
+  the bottom-right grip with touch or mouse. Press both sticks and submit
+  `fex`. Expect the keyboard to dismiss, borderless animation to cover
+  the bar, then exit 42. Archive the log as
+  `.superpowers/sdd/console-0.20.4.log`.
+
+### Milestone 7 pathname Wayland listener (0.20.3, uncommitted)
+
+- The isolated Wayland probe now binds a guest VFS AF_UNIX stream socket
+  at `/run/user/1000/wayland-0`. The runtime mounts temporary storage at
+  `/run/user`, creates the uid-owned 0700 directory and drains the normal
+  Unix socket accept queue into libwayland. Teardown closes clients and
+  unlinks the socket. The runtime reclaims temporary storage at shutdown.
+- `make -C Source/Switch2 -j5 stage-wayland-probe check-wayland-first-client`
+  passed with 120 frames and exit 42. `make -C Source/Switch2 -j5
+  check-guest-mounts check-guest-socket check-guest-credentials` passed.
+  On the PC Wayland desktop, running
+  `Source/Switch2/build/guest/sd/fex/games/wayland-color-probe.elf`
+  passed pathname, permissions, peer credentials and animation checks.
+- `cmake --build Source/Switch2/build/guest --target guest_nro -j5`
+  with Wayland enabled passed. `make -C Source/Switch2 check-nro-assets`
+  verified 53 embedded assets. The staged NRO
+  `build/guest/sd/switch/fex-switch2-guest.nro` matches
+  `.superpowers/sdd/fex-switch2-guest-0.20.3.nro`.
+- Console 0.20.3 passed one run. The listener opened, accepted the client,
+  completed the animation with exit 42, and stopped
+  (`.superpowers/sdd/console-0.20.3.log`). A second launch is unverified.
+  To rerun, copy the staged NRO and replace
+  `build/guest/sd/fex/games/wayland-color-probe.elf` on the SD card.
+  Run Settings > Developer > Wayland color probe > Run. Expect animated
+  bands and exit 42. Leave the screen and run it again to verify clean
+  relaunch. Archive the log as `.superpowers/sdd/console-0.20.3.log`.
+  Native-to-guest FD transfer, guest input and broader compositor support
+  are still pending.
+
+### Milestone 7 first Wayland client gate (0.20.2, uncommitted)
+
+- Console acceptance passed twice. Both runs connected, completed the
+  animation and exited 42 (`.superpowers/sdd/console-0.20.2.log`).
+- Reused the shelved Ounce event loop, Wayland transport and shared-buffer
+  compositor, rebased to the Wayland 1.26.0 release. The FEX guest runtime
+  connects the isolated probe's Unix stream to the native Wayland server
+  and imports its SCM_RIGHTS memfd through the guest memory file. The
+  launcher draws committed pixels inside the desktop window.
+- This gate exposes compositor, shm and xdg-shell version 1. Its endpoint
+  is scoped to the test session at `/run/user/1000/wayland-0`. A guest VFS
+  listener, native-to-guest FD transfer, guest input and the rest of the
+  wlroots compositor plan remain pending.
+- `make -C Source/Switch2 display-deps` prepares pinned Wayland and libffi
+  sources. `cmake -S Source/Switch2 -B Source/Switch2/build/guest
+  -DFEX_SWITCH2_WAYLAND=ON` enables the gate. `cmake --build
+  Source/Switch2/build/guest --target guest_nro -j 5` and
+  `make -C Source/Switch2 check-nro-assets` passed, including 53 embedded assets.
+- `make -C Source/Switch2 stage-wayland-probe check-wayland-first-client`
+  passed. The same x86-64 probe ELF ran natively through the reused stream,
+  SCM_RIGHTS and compositor with Linux fd backing. It submitted 120 real
+  frames and exited 42. Host UI screen and app tests passed 720 and 103 checks.
+- Copy the staged NRO from `build/guest/sd/switch/fex-switch2-guest.nro`
+  (archive `.superpowers/sdd/fex-switch2-guest-0.20.2.nro`) and copy
+  `build/guest/sd/fex/games/wayland-color-probe.elf` onto the SD card.
+  The RootFS needs its stock `libwayland-client.so.0`.
+  Use Settings > Developer > Wayland color probe > Run. Expect animated
+  color bands followed by `Exited with status 42`. Archive the hardware
+  log as `.superpowers/sdd/console-0.20.2.log`.
+
+### Milestone 7 desktop preview styling (0.20.1, uncommitted)
+
+- Console feedback on 0.20.0 requested thinner Start menu app outlines,
+  higher contrast for Start, Search and End session, flat caption controls
+  with hover highlights, and neutral active title bar and border colors.
+  The revised desktop uses the launcher's dialog button palette and
+  KDE theme tokens in both color modes.
+- Host screen, input and app checks passed. The cross-build and asset
+  checks passed. Staged `build/guest/sd/switch/fex-switch2-guest.nro`
+  matches `.superpowers/sdd/fex-switch2-guest-0.20.1.nro`.
+- Open Settings > Developer > Desktop UI preview with the revised NRO.
+  The console appearance and pointer hover are pending user feedback.
+
+### Milestone 7 on-device desktop UI preview (0.20.0, uncommitted)
+
+- Settings > Developer > Desktop UI preview opens the same shell used by
+  `fex-ui-host --screen desktop`. Plus opens Start. Selecting a sample
+  entry opens a decorated preview surface. Mouse and touch can drag the
+  title and resize grip. Window controls and the taskbar exercise maximize,
+  restore, minimize and close. B opens End session and returns to Settings
+  on confirm. Search opens the platform keyboard when selected.
+- Host screen, input and app tests passed 704, 200 and 103 checks,
+  respectively, after `make -C Source/Switch2 -j6 build/ui-screens-test
+  build/ui-input-test build/ui-app-test ui-host check-ui-includes check-ui-colors`.
+  Host preview: `/tmp/fex-desktop-preview-0.20.0.png`.
+- `cmake --build Source/Switch2/build/guest --target guest_nro -j 5`
+  passed and `make -C Source/Switch2 check-nro-assets` verified 51 assets.
+  Staged `build/guest/sd/switch/fex-switch2-guest.nro`, matching
+  `.superpowers/sdd/fex-switch2-guest-0.20.0.nro`. Existing SD data suffices.
+- Next: collect the user's UI feedback on the console before wiring real
+  Wayland clients. The preview uses one sample window at a time. Toplevel
+  stacking, app discovery, pinned apps and guest text input remain pending.
+
+### Milestone 7 desktop UI first slice (uncommitted)
+
+- Start from the M6 commit `03f871424` on `nx2`. The user requested solo
+  development and UI before the Wayland integration.
+- `ui/desktop/DesktopScreen` draws the themed workspace, 56 du bar,
+  clock and battery, searchable Start menu, end-session confirmation and
+  server-drawn window decorations. The renderer accepts client content
+  and the window controls emit callbacks. `fex-ui-host --screen desktop`
+  supplies sample app entries and a preview surface. The console Launch
+  Desktop capability still depends on the real session backend.
+- `make -C Source/Switch2 -j6 build/ui-screens-test ui-host check-ui-includes
+  check-ui-colors` passed and `Source/Switch2/build/ui-screens-test` passed
+  684 checks. It exercises app filtering and activation, touch on the
+  maximize control, and end-session cancel and confirm.
+- Host Vulkan previews rendered with the locally staged llvmpipe ICD.
+  `--screen desktop --script P --theme dark --size 1280x720` produced
+  `/tmp/fex-desktop-dark.png`. `--screen desktop --script P,D,A,.,P
+  --theme light --size 1920x1080` produced `/tmp/fex-desktop-light.png`.
+  These are preview renders. Part 3 mockup references were unavailable
+  in the checkout, so use them for layout comparison once available.
+- `cmake --build Source/Switch2/build/guest --target guest_nro -j 5`
+  passed and `make -C Source/Switch2 check-nro-assets` verified 51 assets.
+  This is a build check, with no new SD bundle or console run.
+- Next UI work: window placement and manipulation, taskbar running and
+  pinned items, and OSK. Wire app discovery and real client surfaces
+  after the UI work. Follow the [M7 plan](docs/Milestone7Plan.md).
+
 ### Milestone 6 complete on Switch 2 (0.19.11)
 
 - Console Final Pass passed all 15 suites with 1247 passed, zero failed and
@@ -2685,6 +3858,36 @@ and their hardware history (0.12.1–0.12.12) are on branch
 native Vulkan layer. Steam Big Picture remains the long-term goal.
 
 ## Backlog for future milestone selection
+
+- **Swap support (user, 2026-11-30).** Guest-visible swap: `swapon`/`swapoff`,
+  `/proc/swaps`, `SwapTotal`/`SwapFree` in `/proc/meminfo`, backed by a swap file
+  on the SD. This lets guests use more memory than the console's RAM. HOS does
+  not deliver host faults to us, so paging must happen in software. Checked
+  memory already routes non-resident pages through the `Fault::Backing` slow
+  path, so an evicted private page can be made non-resident and read back on
+  access. Needs eviction policy, page-cache interaction and accounting.
+- **Unaligned and split-lock atomics in checked memory (review 2026-11-30).**
+  `CheckedGuestMemory::ResolveAtomic` returns `Fault::Unsupported` for an
+  unaligned or page-crossing locked access, and the guest gets SIGILL. Linux
+  executes these (slowly). The A78C has no LSE2, so this needs emulation: a
+  global split-lock mutex with the RMW done by a helper that knows the IR op.
+- **Non-PIE segments sharing a page (review 2026-11-30).** `ValidateElf`
+  rejects ET_EXEC load segments whose page-rounded ranges overlap. Linux maps
+  them (the later mapping wins the shared page). Rare with current linkers.
+- **XWayland transport (review 2026-11-30).** Only the abstract
+  `@/tmp/.X11-unix/X0` socket exists, with no `/tmp/.X11-unix/X0` path for
+  clients that skip the abstract namespace. Synchronous XWM requests wait
+  in 1 ms sleeps.
+- **M6 checked-memory leftovers (from the M6 plan).** Gather faults do not
+  preserve partial result and mask state. Cross-mm invalidation for shared
+  executable writes is missing. Partially overlapping SD file views that need
+  a larger backing fail with ENOMEM.
+- **Upstream-visible FEXCore changes (review 2026-11-30).** `CpuStateFrame`
+  grew by about 8 KiB on every platform. `FEXCORE_PROFILE_INSTANT_INCREMENT`
+  became an atomic RMW everywhere. `Buffer.h` checks for overflow on every
+  emission. The stock Linux/Windows FEX build has not been rebuilt since M6.
+  Gate these behind the Switch 2 build or verify them upstream before any
+  upstreaming.
 
 - **apt-get update closed the app on the console (0.17.13, 0.17.14; HOS error screen, no fault/abort line).** Both times
   while apt was "store"-ing a large Packages file (6.7 / 15 MB). Did not recur on 0.17.15 (2026-11-26). Evidence tools in

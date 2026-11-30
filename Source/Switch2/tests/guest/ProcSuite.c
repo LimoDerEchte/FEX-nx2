@@ -1505,6 +1505,19 @@ TEST(proc, execveat_empty_path) {
   CHECK_ERRNO(syscall(SYS_execveat, AT_FDCWD, "/bin/true", Argv, Envp, 0x10), EINVAL);
 }
 
+TEST(proc, execve_many_arguments) {
+  enum { Count = 1024 };
+  char *Argv[Count + 2] = {"true"}, *Envp[] = {NULL};
+  for (unsigned I = 1; I <= Count; ++I) Argv[I] = "/usr/lib/python3.12/example.py";
+  const pid_t Child = fork();
+  if (Child == 0) {
+    execve("/bin/true", Argv, Envp);
+    _exit(127);
+  }
+  int Status;
+  CHECK(Child > 0 && waitpid(Child, &Status, 0) == Child && WIFEXITED(Status) && WEXITSTATUS(Status) == 0);
+}
+
 static int WriteScript(const char *Path, const char *Text) {
   const int Fd = open(Path, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0755);
   if (Fd < 0) return -1;

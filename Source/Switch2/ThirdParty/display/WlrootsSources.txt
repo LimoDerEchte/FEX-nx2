@@ -1,0 +1,11 @@
+  types/wlr_compositor.c types/wlr_subcompositor.c types/wlr_region.c types/wlr_shm.c
+  types/wlr_xdg_activation_v1.c types/wlr_xdg_toplevel_icon_v1.c util/token.c types/wlr_text_input_v3.c types/wlr_viewporter.c types/wlr_fractional_scale_v1.c types/wlr_xdg_decoration_v1.c
+  types/xdg_shell/wlr_xdg_popup.c types/xdg_shell/wlr_xdg_positioner.c
+  types/xdg_shell/wlr_xdg_shell.c types/xdg_shell/wlr_xdg_surface.c types/xdg_shell/wlr_xdg_toplevel.c
+  types/buffer/buffer.c types/buffer/client.c types/buffer/resource.c
+  types/seat/wlr_seat.c types/seat/wlr_seat_pointer.c types/seat/wlr_seat_keyboard.c types/seat/wlr_seat_touch.c
+  types/data_device/wlr_data_device.c types/data_device/wlr_data_offer.c
+  types/data_device/wlr_data_source.c types/data_device/wlr_drag.c
+  types/output/output.c types/wlr_primary_selection.c types/wlr_input_device.c types/wlr_keyboard.c
+  render/drm_format_set.c render/pixel_format.c render/wlr_texture.c
+  util/addon.c util/array.c util/box.c util/global.c util/log.c util/region.c util/set.c util/time.c util/transform.c util/utf8.c

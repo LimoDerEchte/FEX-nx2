@@ -243,6 +243,79 @@ public:
     return true;
   }
 
+  // Checked guests can replace a virtual range without reusing its host address.
+  // Slice existing reservations so protection changes cannot resurrect shadowed pages.
+  bool ReplaceWithSharedFile(uint64_t Start, size_t Size, uint8_t Flags, std::shared_ptr<void> Storage, bool MayWrite,
+                             uint64_t Host) {
+    if (!Storage || !Size || Start % PageSize || Size % PageSize || Size > UINT64_MAX - Start) return false;
+    for (const auto& Region : Regions) {
+      const auto [First, End] = Overlap(Region, Start, Size);
+      if (First != End && (!Region.Storage || Region.KeepEmpty)) return false;
+    }
+    std::vector<Region> Kept;
+    Kept.reserve(Regions.size() + 2);
+    for (auto& Existing : Regions) {
+      const auto [First, End] = Overlap(Existing, Start, Size);
+      if (First == End) {
+        Kept.emplace_back(std::move(Existing));
+        continue;
+      }
+      const auto Slice = [&](size_t Begin, size_t Limit) {
+        if (Begin == Limit) return;
+        auto& Part = Kept.emplace_back(Existing.Base + Begin * PageSize, (Limit - Begin) * PageSize, 0);
+        Part.HostBase = Existing.HostBase + Begin * PageSize;
+        Part.Storage = Existing.Storage;
+        Part.ImageBacking = Existing.ImageBacking;
+        Part.FileIdentity = Existing.FileIdentity;
+        Part.FileBacked = Existing.FileBacked;
+        Part.MayWrite = Existing.MayWrite;
+        Part.Arena = Existing.Arena;
+        std::copy(Existing.Pages.begin() + Begin, Existing.Pages.begin() + Limit, Part.Pages.begin());
+        for (auto It = Existing.SharedReplacements.lower_bound(Begin);
+             It != Existing.SharedReplacements.end() && It->first < Limit; ++It) {
+          Part.SharedReplacements.emplace(It->first - Begin, It->second);
+        }
+      };
+      ReleasePages(Existing, First, End);
+      Slice(0, First);
+      Slice(End, Existing.Pages.size());
+    }
+    Regions = std::move(Kept);
+    return RegisterSharedFile(Start, Size, Flags, std::move(Storage), MayWrite, {}, Host);
+  }
+
+  // Contiguous guest-to-host translation within a single mapped region.
+  std::pair<uint64_t, size_t> BackingSpan(uint64_t Start, size_t Size) const {
+    const auto Top = TopIndex(Start);
+    if (Top == NoRegion) return {0, 0};
+    const auto& Region = Regions[Top];
+    return {Region.Host(Start), std::min<size_t>(Size, Region.Size - (Start - Region.Base))};
+  }
+
+  // Growing a view with new storage is safe only when all of the replaced
+  // file pages in the old backing cease to be visible at their old address.
+  bool HasSharedFileAlias(const std::shared_ptr<void>& Storage, uint64_t Host, size_t Size,
+                          uint64_t Replaced, size_t Length) const {
+    for (const auto& Region : Regions) {
+      if (Region.Storage != Storage) continue;
+      const auto First = std::max(Host, Region.HostBase);
+      const auto End = std::min(Host + Size, Region.HostBase + Region.Size);
+      for (auto At = First; At < End; At += PageSize) {
+        if (Region.Pages[(At - Region.HostBase) / PageSize] & Unmapped) continue;
+        const auto Guest = Region.Base + At - Region.HostBase;
+        if (Guest < Replaced || Guest - Replaced >= Length) return true;
+      }
+    }
+    return false;
+  }
+
+  void MarkDeferredSharedFile(uint64_t Start, bool MayWrite) {
+    auto& Region = Regions[TopIndex(Start)];
+    Region.FileBacked = true;
+    Region.MayWrite = MayWrite;
+    Region.FileIdentity = Region.Storage;
+  }
+
   bool HasWritableFileMapping(const std::shared_ptr<void>& Storage) const {
     return std::any_of(Regions.begin(), Regions.end(), [&](const auto& Region) {
       return Region.FileBacked && Region.MayWrite && Region.Storage == Storage;

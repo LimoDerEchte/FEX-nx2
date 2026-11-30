@@ -222,6 +222,21 @@ static int CompareTests(const void *Left, const void *Right) {
   return strcmp(((const struct Test *) Left)->Name, ((const struct Test *) Right)->Name);
 }
 
+// Closes every descriptor from First up, except the three in Keep.
+static void CloseAllExcept(int First, int Keep[3]) {
+  for (int I = 0; I < 3; ++I) {
+    for (int J = I + 1; J < 3; ++J) {
+      if (Keep[J] < Keep[I]) { const int T = Keep[I]; Keep[I] = Keep[J]; Keep[J] = T; }
+    }
+  }
+  for (int I = 0; I < 3; ++I) {
+    if (Keep[I] < First) continue;
+    if (Keep[I] > First) syscall(SYS_close_range, (unsigned) First, (unsigned) Keep[I] - 1, 0);
+    First = Keep[I] + 1;
+  }
+  syscall(SYS_close_range, (unsigned) First, ~0U, 0);
+}
+
 int main(int argc, char **argv) {
   const char *Location = ".";
   int List = 0, Count = 0;
@@ -274,10 +289,10 @@ int main(int argc, char **argv) {
     }
     umask(022);
     Tests[Index].Function();
-    // Leave no descriptors behind for the next case.
-    for (int FD = Baseline > 0 ? Baseline : 3; FD < 1024; ++FD) {
-      if (FD != Root && FD != Dir && FD != Origin) close(FD);
-    }
+    // Leave no descriptors behind for the next case. close_range skips numbers
+    // that are not open; closing each number up to 1024 made ~1000 failing
+    // close calls per case.
+    CloseAllExcept(Baseline > 0 ? Baseline : 3, (int[]) {Root, Dir, Origin});
     fchdir(Root);
     close(Dir);
     RemoveTree(Root, Name);
@@ -323,6 +338,44 @@ TEST(io, read_write_roundtrip) {
   CHECK(read(FD, Buffer, sizeof(Buffer)) == 5 && !memcmp(Buffer, "hello", 5));
   CHECK(read(FD, Buffer, sizeof(Buffer)) == 0);
   CHECK(write(FD, "", 0) == 0);
+}
+
+TEST(io, shared_fixed_file_mapping) {
+  const size_t Page = sysconf(_SC_PAGESIZE);
+  const size_t Reserve = 512UL << 20;
+  const int File = openat(Dir, "archive", O_CREAT | O_EXCL | O_RDWR, 0600);
+  OK(File);
+  OK(ftruncate(File, 3 * Page));
+  char *Base = mmap(NULL, Reserve, PROT_NONE, MAP_SHARED, File, 0);
+  CHECK(Base != MAP_FAILED);
+  if (Base == MAP_FAILED) return;
+  void *Header = mmap(Base, 2 * Page, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_FIXED, File, 0);
+  CHECK(Header == Base);
+  if (Header == Base) {
+    Base[0] = 'a';
+    Base[Page] = 'b';
+  }
+  void *Growth = mmap(Base + Page, 2 * Page, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_FIXED, File, Page);
+  CHECK(Growth == Base + Page);
+  if (Growth == Base + Page) {
+    CHECK(Base[Page] == 'b');
+    Base[2 * Page] = 'c';
+    OK(msync(Base + 2 * Page, Page, MS_SYNC));
+    char Byte = 0;
+    CHECK(pread(File, &Byte, 1, 2 * Page) == 1 && Byte == 'c');
+  }
+  OK(munmap(Base, Reserve));
+  char Byte = 0;
+  CHECK(pread(File, &Byte, 1, 0) == 1 && Byte == 'a');
+  Base = mmap(NULL, 3 * Page, PROT_NONE, MAP_SHARED, File, 0);
+  CHECK(Base != MAP_FAILED);
+  OK(close(File));
+  if (Base != MAP_FAILED) {
+    const int Error = mprotect(Base + Page, Page, PROT_READ);
+    OK(Error);
+    if (!Error) CHECK(Base[Page] == 'b');
+    OK(munmap(Base, 3 * Page));
+  }
 }
 
 TEST(io, shared_readonly_file_mapping) {
@@ -688,6 +741,47 @@ TEST(path, create_exclusive) {
   CHECK(Exists("missing"));
 }
 
+TEST(path, case_collisions) {
+  OK(MakeFile("Header.dpkg-new", "upper"));
+  FAILS(openat(Dir, "header.dpkg-new", O_RDONLY), ENOENT);
+  const int Lower = openat(Dir, "header.dpkg-new", O_CREAT | O_EXCL | O_WRONLY, 0644);
+  OK(Lower);
+  CHECK(write(Lower, "lower", 5) == 5);
+  OK(close(Lower));
+  FAILS(openat(Dir, "header.dpkg-new", O_CREAT | O_EXCL | O_WRONLY, 0644), EEXIST);
+  OK(renameat(Dir, "Header.dpkg-new", Dir, "Header"));
+  OK(renameat(Dir, "header.dpkg-new", Dir, "header"));
+  CHECK(Contents("Header", "upper") && Contents("header", "lower"));
+  CHECK(InodeOf("Header", 0) != InodeOf("header", 0));
+  OK(MakeFile("replacement", "updated"));
+  OK(renameat(Dir, "replacement", Dir, "HEADER"));
+  CHECK(Contents("Header", "upper") && Contents("header", "lower") && Contents("HEADER", "updated"));
+  OK(linkat(Dir, "header", Dir, "linked", 0));
+  struct stat Info = {};
+  OK(fstatat(Dir, "header", &Info, 0));
+  CHECK(Info.st_nlink == 2);
+  OK(unlinkat(Dir, "header", 0));
+  CHECK(!Exists("header") && Contents("Header", "upper") && Contents("linked", "lower"));
+  OK(fstatat(Dir, "linked", &Info, 0));
+  CHECK(Info.st_nlink == 1);
+  OK(renameat(Dir, "Header", Dir, "header")); // Case-only native rename.
+  CHECK(!Exists("Header") && Contents("header", "upper"));
+  OK(MakeFile("Data", "keep"));
+  const int Truncate = openat(Dir, "data", O_CREAT | O_TRUNC | O_WRONLY, 0644);
+  OK(Truncate);
+  OK(close(Truncate));
+  CHECK(Contents("Data", "keep") && Contents("data", ""));
+
+  OK(mkdirat(Dir, "Parent", 0755));
+  OK(MakeFile("Parent/child", "native"));
+  FAILS(openat(Dir, "parent/child", O_RDONLY), ENOENT);
+  OK(mkdirat(Dir, "parent", 0755));
+  OK(MakeFile("parent/child", "store"));
+  CHECK(Contents("Parent/child", "native") && Contents("parent/child", "store"));
+  OK(renameat(Dir, "parent", Dir, "PARENT"));
+  CHECK(!Exists("parent") && Contents("Parent/child", "native") && Contents("PARENT/child", "store"));
+}
+
 TEST(path, open_type_errors) {
   OK(MakeFile("file", NULL));
   OK(symlinkat("file", Dir, "link"));
@@ -1030,6 +1124,17 @@ TEST(path, tmpfile) {
   OK(Exclusive = openat(Dir, ".", O_TMPFILE | O_RDWR | O_EXCL, 0600));
   CHECK(fcntl(FD, F_GETFL) & O_RDWR);
   CHECK(Exclusive >= 0);
+  // Qt's QSaveFile publishes its O_TMPFILE file through the /proc/self/fd magic link.
+  char Link[64];
+  snprintf(Link, sizeof(Link), "/proc/self/fd/%d", FD);
+  OK(linkat(AT_FDCWD, Link, Dir, "published", AT_SYMLINK_FOLLOW));
+  OK(fstat(FD, &Info));
+  CHECK(Info.st_nlink == 1);
+  char Bytes[4] = {0};
+  int Published;
+  OK(Published = openat(Dir, "published", O_RDONLY));
+  CHECK(read(Published, Bytes, sizeof(Bytes)) == 3 && !memcmp(Bytes, "tmp", 3));
+  close(Published);
 }
 
 TEST(path, handles) {

@@ -77,6 +77,7 @@ private:
   void SwitchPane(bool About);
   void SetRoot();
   void Press(RowInfo& R);
+  void SelectEnum(const SettingDef& Def, int Index);
   void OpenPickerFor(RowInfo& R);
   void RequestPath(RowInfo& R);
   void SectionStep(int Dir, uint64_t Now);

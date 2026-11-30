@@ -41,7 +41,7 @@ LookupCache::LookupCache(FEXCore::Context::ContextImpl* CTX)
   PagePointer = reinterpret_cast<uintptr_t>(FEXCore::Allocator::VirtualAlloc(TotalCacheSize, false, false));
 #ifdef __SWITCH2__
   if (!PagePointer) {
-    ERROR_AND_DIE_FMT("Failed to allocate Switch 2 guest lookup cache");
+    ERROR_AND_DIE_FMT("Failed to allocate Switch 2 guest lookup cache ({} bytes)", TotalCacheSize);
   }
 #else
   LOGMAN_THROW_A_FMT(PagePointer != -1ULL, "Failed to allocate PagePointer");

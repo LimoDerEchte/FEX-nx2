@@ -74,13 +74,15 @@ public:
   std::string Text;
   Kind K = Kind::Normal;
   float PadX = 18;
+  std::function<void(const Frame&, Rect)> DrawLeading;
   float FixedWidth = 0;  // 0 = text width + 2 PadX
+  float CornerRadius = 0; // 0 follows the button height.
   // Updates Bounds.W for the current text (needs the fonts and the scale).
   void Layout(const Frame& F);
   void Draw(const Frame& F) override;
   float RingOutset() const override { return 6; }
   float RingStroke() const override { return 3; }
-  float RingRadius() const override { return Bounds.H / 2; }
+  float RingRadius() const override { return CornerRadius > 0 ? CornerRadius : Bounds.H / 2; }
 };
 
 struct Hint {

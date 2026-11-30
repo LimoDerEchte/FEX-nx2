@@ -129,7 +129,7 @@ struct alignas(FEXCore::Utils::FEX_PAGE_SIZE) InternalThreadState : public FEXCo
 // nonzero value. The next poll at an entry point or before a backward branch
 // stores the host address to resume at (the entry point or the branch
 // target; never 0) at InterruptPollTargetOffset, spills the static registers
-// and returns from the dispatcher. RestoreRIPFromHostPC maps that address to
+// and returns from the dispatcher. RestoreRIPFromHostPC(..., true) maps that address to
 // the guest RIP: with polling on, every guest instruction has a RIP entry. The dispatcher's signal-guarded regions store to offset 0,
 // so these words stay clear of it.
 inline constexpr size_t InterruptPollRequestOffset = 64;

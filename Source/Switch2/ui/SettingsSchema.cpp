@@ -83,6 +83,14 @@ std::vector<SettingDef> BuildSchema() {
     D = Enum("accent", "Appearance", "Accent color", "Focus ring, toggles and progress", Opts({{"cyan", "Cyan"}, {"red", "Red"}, {"violet", "Violet"}, {"blue", "Blue"}}), "cyan");
     D.Honored = true;
     S.push_back(D);
+#ifdef FEX_OUNCE_WAYLAND
+    D = Enum("desktop_resolution", "Appearance", "Desktop resolution limit",
+             "Maximum guest display resolution. Applied when opening the desktop.",
+             Opts({{"auto", "Auto"}, {"480", "480p"}, {"720", "720p"}, {"1080", "1080p"},
+                   {"1440", "1440p"}, {"2160", "4K"}}), "auto");
+    D.Honored = true;
+    S.push_back(D);
+#endif
   }
 
   // Logging: the launcher applies the log level to itself and the runtime.
@@ -122,6 +130,12 @@ std::vector<SettingDef> BuildSchema() {
     D.PickerTitle = "Choose an ELF file";
     D.PickerStart = "fex";
     S.push_back(D);
+#ifdef FEX_OUNCE_WAYLAND
+    D = Dev("wayland_elf", "Run Wayland ELF", "Open an x86-64 Wayland program in the desktop", "Choose \xe2\x80\xba");
+    D.PickerTitle = "Choose a Wayland ELF file";
+    D.PickerStart = "fex";
+    S.push_back(D);
+#endif
     D = Dev("final_pass", "Final Pass Suite", "Runs every suite a milestone's final pass needs and adds up the results", "Run");
     D.ShownWhenFile = "sdmc:/fex/games/final-pass-suite.elf";
     S.push_back(D);

@@ -2,6 +2,14 @@
 #include "SdPath.h"
 #include "GuestRuntime.h"
 #include "GuestService.h"
+#ifdef FEX_OUNCE_WAYLAND
+#include "OunceShm.h"
+#include "WaylandStream.h"
+#include "WaylandWindow.h"
+#ifdef FEX_OUNCE_XWM
+#include "XcbTransport.h"
+#endif
+#endif
 #include "CheckedGuestMemory.h"
 #include "GuestMemoryView.h"
 #include "GuestVmaList.h"
@@ -51,6 +59,8 @@
 #include <FEXCore/Core/SignalDelegator.h>
 #include <FEXCore/Core/X86Enums.h>
 #include <FEXCore/Debug/InternalThreadState.h>
+#include <FEXCore/Utils/SHMStats.h>
+#include <switch2/memory/heap.h>
 #include <FEXCore/HLE/SyscallHandler.h>
 #include <FEXCore/Utils/Switch2/GuestTrace.h>
 
@@ -168,23 +178,31 @@ struct GuestPerfCounters {
 };
 GuestPerfCounters PerfCounters;
 
-// Native SD paths known to be directories. Path walks check every parent
-// folder with fsFsGetEntryType (0.16.8 RootFS install: 25 checks per entry,
-// 102 of 405 s). A directory only stops being one when it is deleted or
-// renamed, and SdRetry drops the whole cache on every such call. A change
-// made outside the launcher while it runs (another FTP server) can leave a
-// stale entry; the call on the path itself then still reports ENOENT.
-std::unordered_set<std::string> SdDirectories;
-constexpr size_t SdDirectoriesLimit = 65536;
+// Horizon lookup folds case. Directory entries provide the exact guest names.
+// Native mutations update this cache, which is cleared between sessions.
+using SdDirectoryNames = std::map<std::string, FsDirEntryType, std::less<>>;
+std::map<std::string, SdDirectoryNames, std::less<>> SdNames;
+constexpr size_t SdNamesLimit = 256;
 
-// Drops Path (unless only its contents go) and every cached path below it.
-inline void ForgetSdDirectory(const char* Path, bool ContentsOnly) {
-  const std::string_view Removed(Path);
-  std::erase_if(SdDirectories, [&](const std::string& Known) {
-    if (Known == Removed) return !ContentsOnly;
-    return Known.size() > Removed.size() && Known.starts_with(Removed) &&
-           (Removed.ends_with('/') || Known[Removed.size()] == '/');
-  });
+std::string_view NativeParent(std::string_view Path) {
+  return Path.substr(0, std::max(size_t {1}, Path.rfind('/')));
+}
+
+void UpdateSdName(std::string_view Path, std::optional<FsDirEntryType> Type) {
+  const auto Parent = NativeParent(Path);
+  auto Directory = SdNames.find(Parent);
+  if (Directory == SdNames.end()) return;
+  const auto Name = Path.substr(Path.rfind('/') + 1);
+  if (Type) Directory->second.insert_or_assign(std::string(Name), *Type);
+  else if (auto Entry = Directory->second.find(Name); Entry != Directory->second.end()) Directory->second.erase(Entry);
+}
+
+void ForgetSdSubtree(std::string_view Path) {
+  for (auto It = SdNames.lower_bound(Path); It != SdNames.end() && It->first.starts_with(Path);) {
+    const auto& Known = It->first;
+    if (Known.size() == Path.size() || Path.ends_with('/') || Known[Path.size()] == '/') It = SdNames.erase(It);
+    else ++It;
+  }
 }
 
 inline void CountSdSite(uintptr_t Caller, uint64_t Ticks) {
@@ -207,19 +225,43 @@ template<typename... Parameters, typename... Arguments>
   constexpr Result InvalidMemoryState = MAKERESULT(Module_Kernel, KernelError_InvalidMemoryState);
   const auto Caller = reinterpret_cast<uintptr_t>(__builtin_return_address(0));
   const auto PerfStart = armGetSystemTick();
-  if constexpr (std::is_same_v<Result (*)(Parameters...), decltype(&fsFsDeleteDirectory)>) {
-    if (Call == fsFsDeleteDirectory || Call == fsFsDeleteDirectoryRecursively || Call == fsFsCleanDirectoryRecursively) {
-      ForgetSdDirectory(std::get<1>(std::tuple<Arguments...> {Values...}), Call == fsFsCleanDirectoryRecursively);
-    }
-  } else if constexpr (std::is_same_v<Result (*)(Parameters...), decltype(&fsFsRenameDirectory)>) {
-    if (Call == fsFsRenameDirectory) ForgetSdDirectory(std::get<1>(std::tuple<Arguments...> {Values...}), false);
-  }
   const std::tuple<SdArgument<Parameters>...> Copies {SdArgument<Parameters>(Values)...};
   const Result Status = std::apply([&](const auto&... Copy) { return Call(Copy.Get()...); }, Copies);
   const auto PerfTicks = armGetSystemTick() - PerfStart;
   ++PerfCounters.SdCalls;
   PerfCounters.SdTicks += PerfTicks;
   CountSdSite(Caller, PerfTicks);
+  if (R_SUCCEEDED(Status) && !SdNames.empty()) {
+    if constexpr (sizeof...(Parameters) >= 2) {
+      if constexpr (std::is_same_v<std::tuple_element_t<1, std::tuple<Parameters...>>, const char*>) {
+        const auto Args = std::tie(Values...);
+        const std::string_view Path {std::get<1>(Args)};
+        if constexpr (std::is_same_v<decltype(Call), decltype(&fsFsCreateFile)>) {
+          if (Call == fsFsCreateFile) UpdateSdName(Path, FsDirEntryType_File);
+        }
+        if constexpr (std::is_same_v<decltype(Call), decltype(&fsFsCreateDirectory)>) {
+          if (Call == fsFsCreateDirectory) UpdateSdName(Path, FsDirEntryType_Dir);
+          if (Call == fsFsDeleteFile || Call == fsFsDeleteDirectory || Call == fsFsDeleteDirectoryRecursively) {
+            UpdateSdName(Path, std::nullopt);
+          }
+          if (Call == fsFsDeleteDirectory || Call == fsFsDeleteDirectoryRecursively || Call == fsFsCleanDirectoryRecursively) {
+            ForgetSdSubtree(Path);
+          }
+        }
+        if constexpr (std::is_same_v<decltype(Call), decltype(&fsFsRenameFile)>) {
+          if (Call == fsFsRenameFile || Call == fsFsRenameDirectory) {
+            UpdateSdName(Path, std::nullopt);
+            const std::string_view Destination {std::get<2>(Args)};
+            UpdateSdName(Destination, Call == fsFsRenameDirectory ? FsDirEntryType_Dir : FsDirEntryType_File);
+            if (Call == fsFsRenameDirectory) {
+              ForgetSdSubtree(Path);
+              ForgetSdSubtree(Destination);
+            }
+          }
+        }
+      }
+    }
+  }
   if (Status == InvalidMemoryState) {
     char Message[512];
     char* Out = Message;
@@ -401,11 +443,8 @@ const TraceMapping* FindTraceMapping(uint64_t RIP) {
   return nullptr;
 }
 
-// EXPERIMENT: a .profile session records mappings too, to name sampled guest addresses.
-bool ProfileMappings {};
-
 void RecordMapping(uint64_t Start, size_t Size, uint64_t Offset, std::string_view Path) {
-  if (Logging == LogLevel::Trace || ProfileMappings) TraceMappings.push_back({Start, Size, Offset, std::string {Path}});
+  if (Logging == LogLevel::Trace) TraceMappings.push_back({Start, Size, Offset, std::string {Path}});
 }
 
 unsigned FirstDispatchCompileCheckpoints {};
@@ -629,6 +668,9 @@ public:
 
   ~GuestSyscalls() override {
     StopPreemptWatchdog();
+#ifdef FEX_OUNCE_WAYLAND
+    StopWayland();
+#endif
     // A host thread that was made and never started (RunThreads did not run) has no one to join it.
     for (auto& Thread : Threads) {
       if (!Thread.HostCreated) continue;
@@ -906,8 +948,8 @@ public:
   // Loads the program of a launch into Image. The calling Task is the new process (its root and mounts), so paths resolve as they
   // do for the guest. Returns an error text or nullptr.
   const char* LoadLaunchImage(const Switch2Guest::SessionLaunch& Launch, ExecImage& Image) {
-    auto* Arena = Task->Memory.GetArena();
-    if (!Arena) return "Could not initialize checked guest memory.";
+    auto* Arena = Launch.DirectMemoryBench ? nullptr : Task->Memory.GetArena();
+    if (!Arena && !Launch.DirectMemoryBench) return "Could not initialize checked guest memory.";
     Image.Path = Launch.Program;
     Image.ProgramPath = Launch.Program;
     if (Launch.OnCard) {
@@ -996,6 +1038,9 @@ public:
     Slave->LinkPath = RootPath + SlaveName;
     Slave->Inode = VirtualInode(SlaveName);
     for (size_t FD = 0; FD < 3; ++FD) Child.PendingDescriptors->Files[FD] = Slave;
+#ifdef FEX_OUNCE_XWM
+    if (Launch.XwaylandServer) PrepareXwaylandDescriptors();
+#endif
     Child.Image = std::make_shared<ExecImage>(std::move(Loaded));
     const auto& Image = *Child.Image;
     Child.ExecutableInode = Image.Inode;
@@ -1017,12 +1062,33 @@ public:
     const auto Stack = CreateStack(MainStackSize);
     std::vector<std::string> Argv {Image.Path};
     Argv.insert(Argv.end(), Launch.Arguments.begin(), Launch.Arguments.end());
+    Child.Profile = Launch.Profile;
+    Child.MaxInst = Launch.MaxInst;
     bool Ok = Stack != 0;
     if (Ok) {
+      auto Environment = Launch.Environment;
+#ifdef FEX_OUNCE_XWM
+      if (Launch.DesktopOwner && !Launch.XwaylandServer && XwaylandHost) Environment.emplace_back("DISPLAY=:0");
+#endif
+#ifdef FEX_OUNCE_WAYLAND
+      if (Launch.DesktopOwner) {
+        if (const char* Token = fex_wayland_window_activation_token(WaylandWindow))
+          Environment.push_back(std::string("XDG_ACTIVATION_TOKEN=") + Token);
+      }
+#endif
       State.gregs[FEXCore::X86State::REG_RSP] =
-        InitialStack(Stack, Image.Path, Argv, Launch.Environment, &Image.Program, Image.Interpreter.Base);
-      Ok = InitializeProcessContext(Child, true) && AddThread(*Child.Context, State, PID, 0, PID);
+        InitialStack(Stack, Image.Path, Argv, Environment, &Image.Program, Image.Interpreter.Base);
+      Ok = InitializeProcessContext(Child, !Launch.DirectMemoryBench) && AddThread(*Child.Context, State, PID, 0, PID);
     }
+#ifdef FEX_OUNCE_WAYLAND
+    if (Ok && Launch.WaylandProbe) {
+      if (const auto Result = StartWayland(Host); Result) {
+        WriteLog(("Wayland: listener setup failed: " + std::to_string(Result)).c_str());
+        Error = "Could not start the Wayland listener.";
+        Ok = false;
+      }
+    }
+#endif
     Task = SavedTask;
     Current = SavedCurrent;
     if (!Ok) {
@@ -1031,21 +1097,36 @@ public:
       }
       Child.Ctty.reset();
       Tty->Master.reset();
-      return Fail("Could not create the guest process.");
+      return Fail(Error ? Error : "Could not create the guest process.");
+    }
+    if (Launch.OnCard && (Launch.Program == "/fex/games/op-bench.elf" ||
+                          Launch.Program == "/fex/games/op-bench-direct.elf")) {
+      WriteLog(Launch.DirectMemoryBench ? "op-bench memory mode: direct" : "op-bench memory mode: checked");
     }
     Child.Host = Host;
-    Child.InputSession = Host->Id;
+    Child.InputSession = Launch.DesktopOwner ? Launch.DesktopOwner : Host->Id;
     Child.TraceFirstDispatch = true;
     Child.HasDispatched = false;
     Child.SerialGuest = Launch.SingleThread;
     Child.IndependentFork = true;
     Child.NoTso = Launch.NoTso;
-    Child.Profile = Launch.Profile;
-    if (Launch.Profile) ProfileMappings = true;
+    if (Launch.Profile && !ProfileStart) {
+      WriteRunCheckpoint(("Profile config: MaxInst=" + std::to_string(Child.MaxInst)).c_str());
+      ProfileStart = armGetSystemTick();
+      NextProfileReport = ProfileStart;
+      ProfileRootPID = PID;
+      ProfileMinHeap = UINT64_MAX;
+      ProfileJitTicks = ProfileJitBlocks = ProfilePublishTicks = ProfileCacheReadTicks = ProfileCacheWriteTicks = 0;
+      ProfileDispatchNs = ProfileBlockedNs = ProfileYieldNs = 0;
+      ProfileWaylandTicks = ProfileWaylandPolls = 0;
+    }
     if (Launch.SingleThread) WriteLog(("Guest session " + std::to_string(Host->Id) + ": single-thread mode").c_str());
     WriteLog(("Guest session " + std::to_string(Host->Id) + ": " + Image.Path + " as process " + std::to_string(PID) + " on /dev/pts/" +
               std::to_string(Tty->Index)).c_str());
     Sessions.push_back({Host, Tty, PID, Child.Creds.Uid[0], Activity, Cols, Rows});
+#ifdef FEX_OUNCE_XWM
+    if (Launch.XwaylandServer) XwaylandPID = PID;
+#endif
     Host->State.store(Switch2Guest::HostSession::Running);
     return nullptr;
   }
@@ -1064,6 +1145,37 @@ public:
   // when no session is left.
   void ServicePoll() {
     const auto Now = MonotonicNs();
+#ifdef FEX_OUNCE_WAYLAND
+    if (WaylandDisplay && Now >= NextWaylandPoll) {
+      const auto Start = ProfileStart ? armGetSystemTick() : 0;
+      NextWaylandPoll = Now + 16'000'000;
+      AcceptWaylandClients();
+      wl_event_loop_dispatch(wl_display_get_event_loop(WaylandDisplay), 0);
+      PumpWaylandCommands();
+      fex_wayland_window_frame(WaylandWindow);
+      wl_display_flush_clients(WaylandDisplay);
+#ifdef FEX_OUNCE_XWM
+      PollXwayland();
+#endif
+      std::erase_if(WaylandClients, [](const auto& Client) { return !Client->Connected(); });
+      if (Now >= NextWaylandMemoryReport) {
+        NextWaylandMemoryReport = Now + 30'000'000'000ULL;
+        const auto LiveProcesses = std::ranges::count_if(Processes, [](const auto& Entry) { return !Entry.second.Exited; });
+        const auto LiveThreads = std::ranges::count_if(Threads, [](const auto& Thread) { return Thread.Core && !Thread.Exited; });
+        char Line[192];
+        std::snprintf(Line, sizeof(Line), "Desktop memory: guest arena %zu MiB, live JIT code buffers %zu MiB, processes %zu, threads %zu, Wayland connections %zu.",
+                      GuestArenaInstance ? GuestArenaInstance->Committed() >> 20 : 0,
+                      FEXCore::Switch2::LiveCodeBufferBytes() >> 20,
+                      size_t(LiveProcesses), size_t(LiveThreads), WaylandClients.size());
+        WriteRunCheckpoint(Line);
+        WriteRunCheckpoint(HostHeapReport().c_str());
+      }
+      if (Start) {
+        ++ProfileWaylandPolls;
+        ProfileWaylandTicks += armGetSystemTick() - Start;
+      }
+    }
+#endif
     for (auto& Listing : Service->TakeListings()) {
       Listing->Status = HasNativeDirectory(Listing->Folder) ? ReadDirectory(Listing->Folder, Listing->Entries) : 0;
       if (R_SUCCEEDED(Listing->Status)) AppendGuestDirectoryEntries(Listing->Folder, Listing->Entries);
@@ -1086,6 +1198,9 @@ public:
       if (!Record.HungUp && (Ended || Host.CloseRequested.load())) {
         // The leader exited or the tab closed: closing the master hangs the session up (SIGHUP and SIGCONT to its leader).
         Record.HungUp = true;
+#ifdef FEX_OUNCE_WAYLAND
+        if (Record.Host == WaylandHost) StopWayland();
+#endif
         HangupTty(Record.Tty);
         Tty.Master.reset();
         continue;
@@ -1270,6 +1385,8 @@ public:
       const auto Changed = RunMappingSyscall(Frame, Registers[REG_RAX], Arguments);
       if (!Changed) ReturnToHostLoop();
       Result = *Changed;
+      Task->RecentMappings[Task->MappingCount++ % Task->RecentMappings.size()] = {
+        static_cast<uint16_t>(Registers[REG_RAX]), {Arguments[0], Arguments[1], Arguments[2], Arguments[3]}, Result};
       break;
     }
     case 26: Result = SyncMemory(A, B, C); break;
@@ -1599,6 +1716,11 @@ public:
     if (!ClosedFiles.empty() || !ClosedPtys.empty()) DrainClosedFiles();
     ++PerfCounters.SyscallCount[PerfNumber];
     PerfCounters.SyscallTicks[PerfNumber] += armGetSystemTick() - PerfStart;
+    if (ProfileStart && armGetSystemTick() >= NextProfileReport) {
+      LogRuntimeProfile();
+      if (Task->Profile) LogProfile(*Task);
+      NextProfileReport = armGetSystemTick() + armNsToTicks(30'000'000'000ULL);
+    }
     if (!Denied && Result != RetrySyscall) CountIo(Registers[REG_RAX], Result);
     if (Result == RetrySyscall || Task->PendingExec) {
       if (Result == RetrySyscall) {
@@ -1795,6 +1917,7 @@ private:
 
   struct GuestThread {
     FEXCore::Core::InternalThreadState* Core {};
+    FEXCore::SHMStats::ThreadStats JitStats {};
     std::shared_ptr<DescriptorState> Descriptors;
     std::shared_ptr<OpenFile> PendingFifo;
     std::optional<RecordLockWait> PendingRecordLock;
@@ -1930,6 +2053,7 @@ private:
     Slot.HostState = State;
     Slot.WakeWord = Wake;
     Slot.GuestSince = Since;
+    Slot.BornNs = MonotonicNs();
   }
 
   // The slot whose guest code the calling host thread runs (set when the thread starts). Generated code reaches
@@ -2195,6 +2319,18 @@ private:
 
   void DestroyCore(GuestThread& Slot) {
     if (!Slot.Core) return;
+    if (Slot.Core->ThreadStats) {
+      ProfileJitTicks += Slot.JitStats.AccumulatedJITTime;
+      ProfileJitBlocks += Slot.JitStats.AccumulatedJITCount;
+      ProfilePublishTicks += Slot.JitStats.AccumulatedJITPublishTime;
+      ProfileCacheReadTicks += Slot.JitStats.AccumulatedCacheReadLockTime;
+      ProfileCacheWriteTicks += Slot.JitStats.AccumulatedCacheWriteLockTime;
+      ProfileDispatchNs += Slot.InGuestNs;
+      ProfileBlockedNs += Slot.BlockedNs;
+      ProfileYieldNs += Slot.YieldNs;
+      Slot.JitStats.~ThreadStats();
+      std::construct_at(&Slot.JitStats);
+    }
     Slot.Core->CTX->DestroyThread(Slot.Core);
     Slot.Core = nullptr;
   }
@@ -2262,11 +2398,11 @@ private:
                     Ms(Slot.YieldNs), Ms(armTicksToNs(HostLockWaitTicks)));
       WriteLog(Line);
     }
+    DestroyCore(Slot);
     Slot.CoresSeen = 0;
     Slot.Dispatches = 0;
     Slot.BornNs = Slot.FirstGuestNs = Slot.InGuestNs = Slot.BlockedNs = Slot.YieldNs = 0;
     HostLockWaitTicks = 0;
-    DestroyCore(Slot);
     Slot.HostState = GuestThread::HostRun::Finished;
     GuestThreadsWantingCore.fetch_sub(1, std::memory_order_relaxed);
     NotifyQuiesce();
@@ -2369,7 +2505,14 @@ private:
   bool CreateHostThread(GuestThread& Slot) {
     Slot.Owner = this;
     Slot.BornNs = MonotonicNs();
-    if (R_FAILED(threadCreate(&Slot.Host, &GuestThreadEntry, &Slot, nullptr, GuestHostStackSize, GuestThreadPriority, -2))) return false;
+    const auto Result = threadCreate(&Slot.Host, &GuestThreadEntry, &Slot, nullptr, GuestHostStackSize, GuestThreadPriority, -2);
+    if (R_FAILED(Result)) {
+      char Line[128];
+      std::snprintf(Line, sizeof(Line), "Guest thread %u: host threadCreate failed with %#x, heap free %llu MiB.",
+                    Slot.TID, Result, static_cast<unsigned long long>(heapGetFreeSize() >> 20));
+      WriteRunCheckpoint(Line);
+      return false;
+    }
     Slot.HostCreated = true;
     ApplyHostAffinity(Slot); // the CPU mask it inherited (all cores by default)
     if (Serving && !StartHostThread(Slot)) {
@@ -2392,16 +2535,23 @@ private:
         ReapFinishedThreads();
         Free = std::find_if(Threads.begin(), Threads.end(), [](const auto& Thread) { return !Thread.Core && Thread.HostState == GuestThread::HostRun::None; });
       }
-      if (Free == Threads.end()) return false;
+      if (Free == Threads.end()) {
+        WriteRunCheckpoint("Guest thread creation: all thread slots are occupied.");
+        return false;
+      }
       Slot = &*Free;
     }
     constexpr auto Size = FEXCore::Core::InternalThreadState::CALLRET_STACK_SIZE;
     Slot->ReturnStack.reset(std::aligned_alloc(GuestPageSize, Size));
-    if (!Slot->ReturnStack) return false;
+    if (!Slot->ReturnStack) {
+      WriteRunCheckpoint("Guest thread creation: could not allocate the JIT return stack.");
+      return false;
+    }
     std::memset(Slot->ReturnStack.get(), 0, Size);
     Slot->ReturnStackTop = reinterpret_cast<uint64_t>(Slot->ReturnStack.get()) + Size - 16;
     State.callret_sp = Slot->ReturnStackTop;
     Slot->Core = Context.CreateThread(&State);
+    if (Processes.at(PID).Profile) Slot->Core->ThreadStats = &Slot->JitStats;
     Slot->Core->CallRetStackBase = Slot->ReturnStack.get();
     Slot->TID = TID;
     Slot->PID = PID;
@@ -2440,6 +2590,8 @@ private:
     HostReturn = &Return;
     if (setjmp(Return) == 0) {
       Slot.GuestSince = MonotonicNs();
+      const auto EntryRIP = Frame->State.rip;
+      const auto EntryRSP = Frame->State.gregs[FEXCore::X86State::REG_RSP];
       BeginGuest(Slot);
       ReleaseRuntime(); // also asks the thread to leave again at once when a stop is already due
       Context.ExecuteThread(Slot.Core);
@@ -2450,7 +2602,7 @@ private:
       LeftGuest(Slot);
       Enter(Slot);
       if (Frame->SynchronousFaultData.ReturnToFrontend) {
-        DeliverSynchronousFault(Frame);
+        DeliverSynchronousFault(Frame, EntryRIP, EntryRSP);
       } else if (!ResumeAfterPreemption()) {
         DispatchFailed = true;
         PrintStage("Dispatcher returned before the guest reached its syscall.");
@@ -2504,7 +2656,7 @@ private:
     auto* Thread = Current->Core;
     const auto Target = PollWord(Thread, FEXCore::Core::InterruptPollTargetOffset).load(std::memory_order_relaxed);
     if (!Target) return false;
-    const auto RIP = Thread->CTX->RestoreRIPFromHostPC(Thread, Target);
+    const auto RIP = Thread->CTX->RestoreRIPFromHostPC(Thread, Target, true);
     if (!RIP) {
       ++Preempt.Unresolved;
       return false;
@@ -2512,7 +2664,22 @@ private:
     Thread->CurrentFrame->State.rip = RIP;
     ++Preempt.Switches;
     ++Current->InvoluntarySwitches;
-    if (Task->Profile) ++Task->ProfileSamples[RIP];
+    if (Task->Profile) {
+      const auto* Mapping = Task->Vmas.Find(RIP);
+      if (Mapping && !Mapping->Name.empty()) {
+        const auto Key = std::pair{Mapping->Name, RIP - Mapping->Start + Mapping->Offset};
+        if (const auto PC = Task->ProfileSamples.find(Key); PC != Task->ProfileSamples.end()) ++PC->second;
+        else if (Task->ProfileSamples.size() < 4096) Task->ProfileSamples.emplace(Key, 1);
+        else ++Task->DroppedProfileSamples;
+      } else {
+        ++Task->DroppedProfileSamples;
+      }
+      if (ProfileStart && armGetSystemTick() >= NextProfileReport) {
+        LogRuntimeProfile();
+        LogProfile(*Task);
+        NextProfileReport = armGetSystemTick() + armNsToTicks(30'000'000'000ULL);
+      }
+    }
     if (Logging == LogLevel::Trace) {
       char Message[96];
       std::snprintf(Message, sizeof(Message), "Preempted tid=%u at rip=%#llx", Current->TID, static_cast<unsigned long long>(RIP));
@@ -2525,20 +2692,22 @@ private:
   // back: publishes it to the watchdog, which decides when it has run long enough to yield. GuestSince is the time of
   // the Dispatch, so a thread that makes many syscalls is still preempted a quantum after it was dispatched.
   void BeginGuest(GuestThread& Slot) {
+    auto& Owner = Processes.at(Slot.PID);
+    // Mappings can change while a thread is out of the JIT, including
+    // during a syscall that returns without redispatching.
+    if (Owner.CheckedMemory) Slot.Core->CurrentFrame->ClearGuestPageCache();
     PollWord(Slot.Core, FEXCore::Core::InterruptPollTargetOffset).store(0, std::memory_order_relaxed);
     PollWord(Slot.Core, FEXCore::Core::InterruptPollRequestOffset).store(0, std::memory_order_relaxed);
     mutexLock(&Preempt.Lock);
-    Preempt.Entries[&Slot - Threads.data()] = {Slot.Core, Slot.GuestSince, false, Processes.at(Slot.PID).SerialGuest,
-                                               Processes.at(Slot.PID).Profile};
+    Preempt.Entries[&Slot - Threads.data()] = {Slot.Core, Slot.GuestSince, false, Owner.SerialGuest, Owner.Profile};
     Slot.CoresSeen |= 1u << svcGetCurrentProcessorNumber();
     ++Slot.Dispatches;
     if (!Slot.FirstGuestNs) Slot.FirstGuestNs = MonotonicNs();
     Slot.EnteredNs = MonotonicNs();
-    if (auto& Owner = Processes.at(Slot.PID); Owner.SerialYielder != Slot.TID) Owner.SerialYielder = 0; // the turn passed on
+    if (Owner.SerialYielder != Slot.TID) Owner.SerialYielder = 0; // the turn passed on
     Slot.StopArmed = false;
     mutexUnlock(&Preempt.Lock);
     Slot.HostState = GuestThread::HostRun::InGuest;
-    auto& Owner = Processes.at(Slot.PID);
     if (Owner.IndependentFork && !Owner.ForkOverlapLogged) {
       for (const auto& Other : Threads) {
         if (!Other.Core || Other.PID == Slot.PID || Other.HostState != GuestThread::HostRun::InGuest) continue;
@@ -4755,6 +4924,16 @@ private:
     // Task 1B runs the process's threads one at a time (<program>.single-thread). Inherited by fork and clone
     // children and kept across exec.
     bool SerialGuest {};
+    // The last mapping syscalls (number, first four arguments, result) and the
+    // count of handled SIGSEGV reports, for diagnosing faults on lost memory.
+    struct MappingRecord {
+      uint16_t Number;
+      uint64_t Arguments[4];
+      int64_t Result;
+    };
+    std::array<MappingRecord, 256> RecentMappings {};
+    uint32_t MappingCount {};
+    uint8_t HandledFaultReports {};
     bool CheckedMemory {};
     bool IndependentFork {};
     bool ForkOverlapLogged {};
@@ -4764,7 +4943,9 @@ private:
     // Until then plain loads and stores are translated (about 9 % faster). Inherited by fork, reset by exec.
     bool Tso {};
     bool Profile {}; // EXPERIMENT: the session's .profile sidecar: guest RIP samples per process
-    std::unordered_map<uint64_t, uint32_t> ProfileSamples;
+    uint32_t MaxInst {64};
+    std::map<std::pair<std::string, uint64_t>, uint32_t> ProfileSamples;
+    uint64_t DroppedProfileSamples {};
     // SerialGuest: the thread that gave up guest code (yield, preemption) waits until a sibling that was waiting for its
     // turn has run, so the turn passes on instead of going back to the thread that left.
     uint32_t SerialYielder {};
@@ -5399,22 +5580,29 @@ private:
       if (!Kgid) return Invalid;
       Options.Gid = *Kgid;
     }
+    return MountGuestFilesystem(Lookup, Type.Value, Source.Value, Options, Sd, Owner);
+  }
+
+  int64_t MountGuestFilesystem(const MountLookup& Lookup, std::string_view Type, std::string_view Source,
+                               const Switch2Guest::Mounts::FsOptions& Options, const Switch2Guest::Mounts::MountFlags& Sd,
+                               const std::shared_ptr<Switch2Guest::Ns::UserNs>& Owner) {
+    namespace Mn = Switch2Guest::Mounts;
     if (!Lookup.Directory) return -20;
     FlushTmpfsDeletes();
     // proc, sysfs and cgroup2 show the generated trees (a new superblock of the same kernel objects); the others get
     // their own tmpfs folder.
-    const bool Generated = Type.Value == "proc" || Type.Value == "sysfs" || Type.Value == "cgroup2";
-    std::string FsRoot = Type.Value == "proc"    ? RootPath + "/proc" :
-                         Type.Value == "sysfs"   ? RootPath + "/sys" :
-                         Type.Value == "cgroup2" ? RootPath + "/sys/fs/cgroup" :
+    const bool Generated = Type == "proc" || Type == "sysfs" || Type == "cgroup2";
+    std::string FsRoot = Type == "proc"    ? RootPath + "/proc" :
+                         Type == "sysfs"   ? RootPath + "/sys" :
+                         Type == "cgroup2" ? RootPath + "/sys/fs/cgroup" :
                                                    std::string(TmpfsArea) + "/" + std::to_string(MountIds.NextDev);
-    auto Sb = Mn::MakeSuperblock(MountIds, Type.Value, Source.Value, Options, Sd, Owner, FsRoot, Task->Creds.Uid[3], Task->Creds.Gid[3]);
-    if (Type.Value == "proc") Sb->Pid = Task->Ns.Pid; // proc_init_fs_context: the mounter's active PID namespace
+    auto Sb = Mn::MakeSuperblock(MountIds, Type, Source, Options, Sd, Owner, FsRoot, Task->Creds.Uid[3], Task->Creds.Gid[3]);
+    if (Type == "proc") Sb->Pid = Task->Ns.Pid; // proc_init_fs_context: the mounter's active PID namespace
     if (!Generated) {
       TmpfsFolders.insert(FsRoot);
       if (const auto Error = CreateTmpfsFolder(*Sb)) {
         char Message[160];
-        std::snprintf(Message, sizeof(Message), "mount: creating the %s folder %s failed with %lld.", Type.Value.c_str(), FsRoot.c_str(),
+        std::snprintf(Message, sizeof(Message), "mount: creating the %.*s folder %s failed with %lld.", int(Type.size()), Type.data(), FsRoot.c_str(),
                       static_cast<long long>(Error));
         WriteLog(Message);
         PendingTmpfsDeletes.push_back(FsRoot); // the folder may exist already
@@ -5427,7 +5615,7 @@ private:
         PendingTmpfsDeletes.push_back(Folder);
       });
     }
-    return Mn::NewMount(Table, MountIds, Lookup.At, Lookup.Directory, Sb, Sd.Mnt);
+    return Mn::NewMount(MntTable(), MountIds, Lookup.At, Lookup.Directory, Sb, Sd.Mnt);
   }
 
   uint64_t MemoryTotal() const {
@@ -5604,6 +5792,7 @@ private:
     Features.CPUMIDRs.assign(HostCpuCount(), 0x410f'd4b0u);
     // FEX reads its configuration when it creates the context.
     FEXCore::Config::Set(FEXCore::Config::CONFIG_TSOENABLED, Process.NoTso ? "0" : "1");
+    FEXCore::Config::Set(FEXCore::Config::CONFIG_MAXINST, std::to_string(Process.MaxInst));
     Process.CheckedMemory = CheckedMemory;
     Process.Context = CheckedMemory
       ? ContextType::CreateNewContext(Features, std::make_shared<Switch2Guest::CheckedGuestMemory>(Process.Mm))
@@ -5697,30 +5886,23 @@ private:
   // outlive either. This slot's own Core goes here, it does not return to guest code.
   // EXPERIMENT (.profile): the process's guest RIP samples, by file and by block, hottest first.
   static void LogProfile(const GuestProcess& Process) {
-    if (Process.ProfileSamples.empty()) return;
-    uint64_t Total = 0;
-    std::map<std::string, uint64_t> Files;
-    std::vector<std::pair<uint64_t, uint32_t>> Blocks(Process.ProfileSamples.begin(), Process.ProfileSamples.end());
-    for (const auto& [RIP, Count] : Blocks) {
+    if (Process.ProfileSamples.empty() && !Process.DroppedProfileSamples) return;
+    std::vector<std::tuple<uint32_t, std::string_view, uint64_t>> Blocks;
+    uint64_t Total {};
+    for (const auto& [PC, Count] : Process.ProfileSamples) {
       Total += Count;
-      const auto* Mapping = FindTraceMapping(RIP);
-      Files[Mapping && !Mapping->Path.empty() ? Mapping->Path : std::string {"(anonymous)"}] += Count;
+      Blocks.emplace_back(Count, PC.first, PC.second);
     }
-    std::sort(Blocks.begin(), Blocks.end(), [](const auto& A, const auto& B) { return A.second > B.second; });
+    std::sort(Blocks.rbegin(), Blocks.rend());
     char Line[384];
-    std::snprintf(Line, sizeof(Line), "Profile of process %u: %llu samples", Process.PID, static_cast<unsigned long long>(Total));
-    WriteLog(Line);
-    for (const auto& [File, Count] : Files) {
-      std::snprintf(Line, sizeof(Line), "Profile file %s: %llu samples", File.c_str(), static_cast<unsigned long long>(Count));
-      WriteLog(Line);
-    }
-    for (size_t Index = 0; Index < Blocks.size() && Index < 40; ++Index) {
-      const auto [RIP, Count] = Blocks[Index];
-      const auto* Mapping = FindTraceMapping(RIP);
-      std::snprintf(Line, sizeof(Line), "Profile block %#llx: %u samples, %s+%#llx", static_cast<unsigned long long>(RIP), Count,
-                    Mapping && !Mapping->Path.empty() ? Mapping->Path.c_str() : "(anonymous)",
-                    static_cast<unsigned long long>(Mapping ? RIP - Mapping->Start + Mapping->Offset : RIP));
-      WriteLog(Line);
+    std::snprintf(Line, sizeof(Line), "Profile PID %u: %llu samples, %llu uncaptured", Process.PID,
+                  static_cast<unsigned long long>(Total), static_cast<unsigned long long>(Process.DroppedProfileSamples));
+    WriteRunCheckpoint(Line);
+    for (size_t Index = 0; Index < std::min<size_t>(15, Blocks.size()); ++Index) {
+      const auto [Count, File, Offset] = Blocks[Index];
+      std::snprintf(Line, sizeof(Line), "Profile PID %u: %u samples %.*s+%#llx", Process.PID, Count,
+                    static_cast<int>(File.size()), File.data(), static_cast<unsigned long long>(Offset));
+      WriteRunCheckpoint(Line);
     }
   }
 
@@ -5728,6 +5910,7 @@ private:
     auto& Process = Processes.at(PID);
     Process.Retiring = true;
     LogProfile(Process);
+    Process.ProfileSamples.clear();
     auto* const Self = Current;
     ProcessStop Hold(*this, PID, Self, 0, true);
     for (auto& Thread : Threads) {
@@ -5745,12 +5928,17 @@ private:
     FlushViewsMappedBy(Process.Memory);
     Process.Memory = {};
     Process.Vmas = {};
-    if (!SharedFileViews.empty()) PruneSharedFileViews();
+    PruneSharedFileViews();
     Process.ForkView.reset();
     Process.InheritedImages.clear();
     Process.Image.reset();
     Process.Context.reset();
     Process.Retired = true;
+    if (PID == ProfileRootPID) {
+      LogPerfStats();
+      ProfileStart = 0;
+      ProfileRootPID = 0;
+    }
     ++IOEpoch;
   }
 
@@ -6040,6 +6228,7 @@ private:
     Child.NoTso = Task->NoTso;
     Child.Tso = Task->Tso; // its shared mappings stay; one thread alone may be enough, but this stays safe
     Child.Profile = Task->Profile;
+    Child.MaxInst = Task->MaxInst;
     Child.RestorePending = !Independent;
     if (Flags & CloneFiles) Child.PendingDescriptors = Current->Descriptors; // one table, two processes
     else *Child.PendingDescriptors = Descriptors();
@@ -6623,18 +6812,17 @@ private:
 
   int64_t CopyExecVector(uint64_t Address, std::vector<std::string>& Strings, size_t& Budget) {
     if (!Address) return 0;
-    for (size_t Index = 0; Index < 256; ++Index) {
-      const uint64_t Slot = Address + Index * sizeof(uint64_t);
+    for (uint64_t Slot = Address;; Slot += sizeof(uint64_t)) {
       uint64_t StringAddress {};
       if (!CopyIn(Slot, &StringAddress, sizeof(StringAddress))) return Fault;
       if (!StringAddress) return 0;
       const auto Text = GuestString(StringAddress, 32 * 4096, -7); // MAX_ARG_STRLEN
       if (!Text) return Text.Error;
-      if (Text->size() + 1 > Budget) return -7;
-      Budget -= Text->size() + 1;
+      const size_t Bytes = Text->size() + 1 + sizeof(uint64_t);
+      if (Bytes > Budget) return -7;
+      Budget -= Bytes;
       Strings.emplace_back(*Text);
     }
-    return -7;
   }
 
   // execve and execveat (AT_EMPTY_PATH 0x1000, AT_SYMLINK_NOFOLLOW 0x100).
@@ -6665,7 +6853,9 @@ private:
     }
     ExecImage Request;
     Request.Path = Name;
-    size_t Budget = 128 * 1024;
+    // The initial stack has fixed backing. Use Linux's quarter-stack
+    // budget and 128 KiB floor, bounded by that backing.
+    size_t Budget = std::clamp<uint64_t>(Task->Limits[ResourceStack][0] / 4, 128 * 1024, MainStackSize / 4);
     if (const auto Result = CopyExecVector(Argv, Request.Arguments, Budget); Result < 0) return Result;
     if (const auto Result = CopyExecVector(Envp, Request.Environment, Budget); Result < 0) return Result;
 
@@ -6985,6 +7175,7 @@ private:
   // Drops views whose mappings are gone, releasing their open files.
   void PruneSharedFileViews() {
     std::erase_if(SharedFileViews, [](const auto& Entry) { return Entry.second.Storage.expired(); });
+    std::erase_if(DeferredSharedFiles, [](const auto& Entry) { return Entry.first.expired(); });
   }
 
   // Refreshes every view of the file after its data changed. A writable
@@ -7925,6 +8116,21 @@ private:
   // A watched directory's child event, named.
   void NotifyChild(const std::string& Path, uint32_t Mask, uint32_t Cookie, bool Directory, bool Unlinked = false) {
     if (Path.empty() || Path == RootPath) return;
+#ifdef FEX_OUNCE_WAYLAND
+    if (WaylandHost && (Mask & (Switch2Guest::InCloseWrite | Switch2Guest::InMovedFrom | Switch2Guest::InMovedTo |
+                                Switch2Guest::InCreate | Switch2Guest::InDelete)) && PathContains(RootPath, Path)) {
+      const auto GuestPath = std::string_view(Path).substr(RootPath.size());
+      if (PathContains("/usr/share/applications", GuestPath) || PathContains("/usr/local/share/applications", GuestPath) ||
+          PathContains("/usr/share/icons", GuestPath) || PathContains("/usr/local/share/icons", GuestPath) ||
+          PathContains("/usr/share/pixmaps", GuestPath) || (GuestPath.starts_with("/home/") &&
+            (GuestPath.find("/.local/share/applications") != GuestPath.npos || GuestPath.find("/.local/share/icons") != GuestPath.npos ||
+             GuestPath.find("/.icons/") != GuestPath.npos))) {
+        DesktopIcons.Clear();
+        std::lock_guard Lock(WaylandHost->Mutex);
+        WaylandHost->DesktopAssets.Revision = ++DesktopAssetRevision;
+      }
+    }
+#endif
     const auto Parent = ParentPath(Path);
     const bool Input = PathContains(RootPath, Parent) &&
                        std::string_view(Parent).substr(RootPath.size()) == InputDirectory;
@@ -9383,7 +9589,15 @@ private:
     }
     for (size_t Index = 0; Index < Generations.size(); ++Index) {
       const auto Generation = Generations[Index];
-      InputFeed().SetOwned(static_cast<InputClass>(Index), Generation.has_value(), Generation.value_or(0));
+      const auto Device = static_cast<InputClass>(Index);
+#ifdef FEX_OUNCE_WAYLAND
+      if (WaylandHost && Device == InputClass::Pad) {
+        // Desktop fullscreen routing still needs the launcher's escape chord.
+        InputFeed().SetOwned(Device, false, 0);
+        continue;
+      }
+#endif
+      InputFeed().SetOwned(Device, Generation.has_value(), Generation.value_or(0));
     }
   }
 
@@ -10790,10 +11004,10 @@ private:
         return 0;
       }
     }
-    const auto Backing = FileBackingPath(Path);
+    std::string Backing;
     const bool Overflow = !Error && IsOverflowDirectory(Path);
     FsDirEntryType Type {};
-    if (!Error) Error = EntryType(SdCard, Path, Type);
+    if (!Error) Error = EntryType(SdCard, Path, Type, nullptr, &Backing);
     s64 Size {};
     int64_t Links = 0;
     if (!Error && Type == FsDirEntryType_File) {
@@ -11413,12 +11627,15 @@ private:
 
   static constexpr std::string_view InodeObjects = InodeFiles::Objects;
 
-  bool IsManagedFile(std::string_view Path) const {
+  std::optional<uint64_t> ManagedBackingObject(std::string_view Path) const {
     const auto Name = SdInodes.find(Path);
-    if (Name == SdInodes.end()) return false;
+    if (Name == SdInodes.end()) return std::nullopt;
     const auto Metadata = Inodes.find(Name->second);
-    return Metadata != Inodes.end() && Metadata->second.ManagedFile;
+    if (Metadata == Inodes.end() || !Metadata->second.ManagedFile) return std::nullopt;
+    return Metadata->second.BackingObject.value_or(Name->second);
   }
+
+  bool IsManagedFile(std::string_view Path) const { return ManagedBackingObject(Path).has_value(); }
 
   uint32_t SpecialNodeAt(std::string_view Path) const {
     const auto Name = SdInodes.find(Path);
@@ -11471,10 +11688,52 @@ private:
     return IsVirtualEntry(Path) || IsOverflowDirectory(Path);
   }
 
-  // Type of a guest entry. Managed files are looked up through their object;
-  // overflow directories and paths only the store can hold never reach the
-  // SD card, so a missing overflow entry is ENOENT rather than a Horizon error.
-  int64_t EntryType(FsFileSystem& SdCard, const std::string& Path, FsDirEntryType& Type) {
+  // A native hit is only a guest hit when the spelling also matches. On
+  // create/rename, a native hit with another spelling requires the store.
+  int64_t NativeEntryType(FsFileSystem& SdCard, const std::string& Path, FsDirEntryType& Type, bool* Collision = nullptr) {
+    if (Collision) *Collision = false;
+    const auto Probe = [&] { return SdFileError(SdRetry(fsFsGetEntryType, &SdCard, Path.c_str(), &Type)); };
+    if (Path == "/") return Probe();
+    const auto Parent = NativeParent(Path);
+    const auto Name = std::string_view(Path).substr(Path.rfind('/') + 1);
+    auto Directory = SdNames.find(Parent);
+    if (Directory == SdNames.end()) {
+      if (const auto Error = Probe()) return Error;
+      FsDir Listing {};
+      auto Error = SdFileError(SdRetry(fsFsOpenDirectory, &SdCard, std::string(Parent).c_str(),
+                                      FsDirOpenMode_ReadDirs | FsDirOpenMode_ReadFiles | FsDirOpenMode_NoFileSize, &Listing));
+      if (Error) return Error;
+      SdDirectoryNames Names;
+      std::array<FsDirectoryEntry, 8> Batch;
+      for (;;) {
+        s64 Count {};
+        Error = SdFileError(SdRetry(fsDirRead, &Listing, &Count, Batch.size(), Batch.data()));
+        if (Error || !Count) break;
+        for (s64 Index = 0; Index < Count; ++Index) {
+          const auto& Entry = Batch[Index];
+          Names.emplace(std::string(Entry.name, strnlen(Entry.name, sizeof(Entry.name))), static_cast<FsDirEntryType>(Entry.type));
+        }
+      }
+      fsDirClose(&Listing);
+      if (Error) return Error;
+      if (SdNames.size() >= SdNamesLimit) SdNames.clear();
+      Directory = SdNames.emplace(std::string(Parent), std::move(Names)).first;
+      if (Collision) *Collision = !Directory->second.contains(Name);
+    } else if (Collision && !Directory->second.contains(Name)) {
+      const auto Error = Probe();
+      if (Error != 0 && Error != -2) return Error;
+      *Collision = !Error;
+    }
+    const auto Entry = Directory->second.find(Name);
+    if (Entry == Directory->second.end()) return -2;
+    Type = Entry->second;
+    return 0;
+  }
+
+  int64_t EntryType(FsFileSystem& SdCard, const std::string& Path, FsDirEntryType& Type, bool* Collision = nullptr,
+                    std::string* Backing = nullptr) {
+    if (Collision) *Collision = false;
+    if (Backing) *Backing = Path;
     // The udev mount hides any database or control socket left behind in the RootFS.
     if (PathContains(RootPath, Path) && PathContains(UdevDirectory, std::string_view(Path).substr(RootPath.size())))
       return -2;
@@ -11482,20 +11741,13 @@ private:
       Type = FsDirEntryType_Dir;
       return 0;
     }
-    if (IsManagedFile(Path)) {
-      return SdFileError(SdRetry(fsFsGetEntryType, &SdCard, FileBackingPath(Path).c_str(), &Type));
+    if (const auto Object = ManagedBackingObject(Path)) {
+      const auto ObjectName = ObjectPath(*Object);
+      if (Backing) *Backing = ObjectName;
+      return SdFileError(SdRetry(fsFsGetEntryType, &SdCard, ObjectName.c_str(), &Type));
     }
     if (NeedsOverflow(Path)) return -2;
-    if (SdDirectories.contains(Path)) {
-      Type = FsDirEntryType_Dir;
-      return 0;
-    }
-    const auto Error = SdFileError(SdRetry(fsFsGetEntryType, &SdCard, Path.c_str(), &Type));
-    if (!Error && Type == FsDirEntryType_Dir) {
-      if (SdDirectories.size() >= SdDirectoriesLimit) SdDirectories.clear();
-      SdDirectories.insert(Path);
-    }
-    return Error;
+    return NativeEntryType(SdCard, Path, Type, Collision);
   }
 
   // Overflow subdirectories directly below Path, for st_nlink.
@@ -11558,9 +11810,8 @@ private:
   }
 
   std::string FileBackingPath(std::string_view Path) const {
-    if (!IsManagedFile(Path)) return std::string(Path);
-    const auto Inode = SdInodes.find(Path)->second;
-    return ObjectPath(Inodes.at(Inode).BackingObject.value_or(Inode));
+    const auto Object = ManagedBackingObject(Path);
+    return Object ? ObjectPath(*Object) : std::string(Path);
   }
 
   uint64_t InodeLinkCount(uint64_t Inode) const {
@@ -11569,6 +11820,16 @@ private:
     if (Metadata->second.Unlinked) return 0;
     if (const auto Names = ShmLinkCount(Inode)) return Names;
     if (!Metadata->second.ManagedFile && !Metadata->second.Symlink && !Metadata->second.SpecialType) return 1;
+    if (!SdInodes.AllTouched()) {
+      const auto Saved = JournalView.Links.find(Inode);
+      int64_t Count = Saved == JournalView.Links.end() ? 0 : Saved->second;
+      for (const auto& [Path, Original] : SdInodes.Originals()) {
+        if (Original == Inode) --Count;
+        const auto CurrentName = SdInodes.find(Path);
+        if (CurrentName != SdInodes.end() && CurrentName->second == Inode) ++Count;
+      }
+      return Count;
+    }
     return std::count_if(SdInodes.begin(), SdInodes.end(), [Inode](const auto& Name) { return Name.second == Inode; });
   }
 
@@ -12226,17 +12487,19 @@ private:
     if (!Error && !CanRemoveStickyEntry(OldPath)) Error = -1;
     if (!Error && NewLink && !CanRemoveStickyEntry(NewPath)) Error = -1;
     if (!Error && (Flags & 4)) Error = -1; // Whiteout requires privileges.
+    bool Collision = false;
+    const auto TargetError = Error || NewLink ? 0 : EntryType(SdCard, NewPath, NewType, &Collision);
+    if (!Error && TargetError && TargetError != -2) Error = TargetError;
     if (!Error && OldPath != NewPath) {
       // Exchange also moves the destination to the source's location.
-      FsDirEntryType Swapped {};
-      bool Store = IsOverflowDirectory(OldPath) || IsOverflowDirectory(NewPath) || NeedsOverflow(NewPath);
+      bool Store = Collision || IsOverflowDirectory(OldPath) || IsOverflowDirectory(NewPath) || NeedsOverflow(NewPath);
       if (!Store && OldType == FsDirEntryType_Dir && !OldLink) {
         const auto Exceeds = SubtreeExceedsLimit(OldPath, NewPath);
         if (Exceeds < 0) Error = Exceeds;
         Store = Exceeds > 0;
       }
-      if (!Error && !Store && (Flags & 2) && !NewLink && !EntryType(SdCard, NewPath, Swapped) &&
-          Swapped == FsDirEntryType_Dir) {
+      if (!Error && !Store && (Flags & 2) && !NewLink && !TargetError &&
+          NewType == FsDirEntryType_Dir) {
         const auto Exceeds = SubtreeExceedsLimit(NewPath, OldPath);
         if (Exceeds < 0) Error = Exceeds;
         Store = Exceeds > 0;
@@ -12254,7 +12517,6 @@ private:
     if (!Error && (OldPath != NewPath || Flags)) {
       if (OldType == FsDirEntryType_Dir && OldPath != NewPath && PathContains(OldPath, NewPath)) Error = Invalid;
       if (!Error) {
-        const auto TargetError = NewLink ? 0 : EntryType(SdCard, NewPath, NewType);
         if (!TargetError) {
           if (Flags & 1) Error = -17;
           else if (!CanRemoveStickyEntry(NewPath)) Error = -1;
@@ -12348,6 +12610,25 @@ private:
       Temporary = GetFile(OldFD);
       if (!Temporary) return BadFile;
       if (!Temporary->TemporaryLinkable || (Temporary->TemporaryPublished && IsUnlinked(Temporary->Inode))) return -2;
+    } else if (Flags & Follow) {
+      // Following /proc/self/fd/N reaches the open file itself (proc_fd_link), not
+      // a path on the proc mount. Qt's QSaveFile links its O_TMPFILE file this way.
+      std::string_view Name = *OldName;
+      for (const std::string_view Prefix : {"/proc/self/fd/", "/proc/thread-self/fd/"}) {
+        if (!Name.starts_with(Prefix)) continue;
+        Name.remove_prefix(Prefix.size());
+        uint64_t Number {};
+        const auto [End, Parse] = std::from_chars(Name.data(), Name.data() + Name.size(), Number);
+        if (Parse != std::errc {} || End != Name.data() + Name.size() || Name.empty()) break;
+        auto* File = Number <= INT32_MAX ? GetFile(Number) : nullptr;
+        if (!File) return -2;
+        if (File->TemporaryLinkable) {
+          // Other files (named, or O_TMPFILE with O_EXCL) take the path resolution below.
+          if (File->TemporaryPublished && IsUnlinked(File->Inode)) return -2;
+          Temporary = File;
+        }
+        break;
+      }
     }
 
     FsFileSystem SdCard {};
@@ -12706,11 +12987,15 @@ private:
   int64_t CreateDirectoryGuest(uint64_t FD, uint64_t Address, uint64_t Mode) {
     const auto Name = GuestString(Address);
     if (!Name) return Name.Error;
+    return CreateDirectoryPath(FD, *Name, Mode);
+  }
+
+  int64_t CreateDirectoryPath(uint64_t FD, std::string_view Name, uint64_t Mode) {
     FsFileSystem SdCard {};
     if (const auto Status = SdRetry(fsOpenSdCardFileSystem, &SdCard); R_FAILED(Status)) return SdFileError(Status);
     std::string Path;
-    const auto Last = Name->find_last_not_of('/');
-    const auto Pathname = Last == Name->npos ? *Name : Name->substr(0, Last + 1);
+    const auto Last = Name.find_last_not_of('/');
+    const auto Pathname = Last == Name.npos ? Name : Name.substr(0, Last + 1);
     auto Error = ResolveSdPath(FD, Pathname, SdCard, Path, false);
     const auto ParentMount = LastParentMount;
     const bool Entered = LastCrossed;
@@ -12720,8 +13005,9 @@ private:
       else if (!CanModifyParent(Path)) Error = -13;
       else {
         FsDirEntryType Type {};
-        Error = EntryType(SdCard, Path, Type);
-        if (Error == -2 && NeedsOverflow(Path)) {
+        bool Collision = false;
+        Error = EntryType(SdCard, Path, Type, &Collision);
+        if (Error == -2 && (Collision || NeedsOverflow(Path))) {
           if (!InodeStoreAvailable || InodeGeneration == UINT64_MAX) Error = -5;
           else {
             InodeMetadata Record {};
@@ -13364,7 +13650,7 @@ private:
   }
 
   void LoadInodeStore() {
-    SdDirectories.clear(); // the launcher may have changed the card since the last session
+    SdNames.clear(); // the launcher may have changed the card since the last session
     ObjectFolders.clear();
     FsFileSystem SdCard {};
     if (R_FAILED(SdRetry(fsOpenSdCardFileSystem, &SdCard))) return;
@@ -13461,7 +13747,9 @@ private:
       // directory behind its overflow record. Remove it so a later rmdir of
       // the overflow directory cannot uncover it.
       for (const auto& [Path, Inode] : SdInodes) {
-        if (Path.size() > SdPathLimit || SdNameUnsafe(Path) || !IsOverflowDirectory(Path)) continue;
+        if (!IsOverflowDirectory(Path) || NeedsOverflow(Path)) continue;
+        FsDirEntryType Type {};
+        if (NativeEntryType(SdCard, Path, Type) || Type != FsDirEntryType_Dir) continue;
         const auto Error = SdFileError(SdRetry(fsFsDeleteDirectory, &SdCard, Path.c_str()));
         if (Error && Error != -2) WriteLog("A native directory shadowed by an overflow directory could not be removed.");
       }
@@ -13496,6 +13784,7 @@ private:
   }
 
   void LogPerfStats() {
+    if (ProfileStart) LogRuntimeProfile();
     const auto Ms = [](uint64_t Ticks) { return armTicksToNs(Ticks) / 1'000'000ULL; };
     char Line[384];
     std::snprintf(Line, sizeof(Line), "Perf: SD calls %llu, %llu ms. Inode journal: %llu frames, %llu KiB, %llu ms; %llu checkpoints, %llu KiB, %llu ms (encode %llu ms); %zu names, %zu records.",
@@ -13534,6 +13823,49 @@ private:
       WriteRunCheckpoint(Line);
     }
     PerfCounters = {}; // Each guest session reports its own numbers.
+  }
+
+  void LogRuntimeProfile() {
+    const auto Ms = [](uint64_t Ticks) { return static_cast<unsigned long long>(armTicksToNs(Ticks) / 1'000'000ULL); };
+    const auto ReadStat = [](uint64_t& Stat) { return std::atomic_ref<uint64_t>(Stat).load(std::memory_order_relaxed); };
+    auto Jit = ProfileJitTicks;
+    auto Blocks = ProfileJitBlocks;
+    auto Publish = ProfilePublishTicks;
+    auto Read = ProfileCacheReadTicks;
+    auto Write = ProfileCacheWriteTicks;
+    auto Dispatch = ProfileDispatchNs;
+    auto Blocked = ProfileBlockedNs;
+    auto Yield = ProfileYieldNs;
+    for (auto& Slot : Threads) {
+      if (!Slot.Core || !Slot.Core->ThreadStats) continue;
+      Jit += ReadStat(Slot.JitStats.AccumulatedJITTime);
+      Blocks += ReadStat(Slot.JitStats.AccumulatedJITCount);
+      Publish += ReadStat(Slot.JitStats.AccumulatedJITPublishTime);
+      Read += ReadStat(Slot.JitStats.AccumulatedCacheReadLockTime);
+      Write += ReadStat(Slot.JitStats.AccumulatedCacheWriteLockTime);
+      Dispatch += Slot.InGuestNs;
+      Blocked += Slot.BlockedNs;
+      Yield += Slot.YieldNs;
+    }
+    const auto Free = heapGetFreeSize();
+    ProfileMinHeap = std::min(ProfileMinHeap, Free);
+    char Line[512];
+    std::snprintf(Line, sizeof(Line),
+                  "Profile runtime: %llu ms elapsed, JIT %llu ms / %llu blocks, publish %llu ms, cache read/write %llu/%llu ms, SD %llu ms, mmap %llu ms, host heap free %llu MiB (sampled low %llu MiB), preemptions %llu",
+                  Ms(armGetSystemTick() - ProfileStart), Ms(Jit), static_cast<unsigned long long>(Blocks), Ms(Publish), Ms(Read), Ms(Write),
+                  Ms(PerfCounters.SdTicks), Ms(PerfCounters.SyscallTicks[9]), static_cast<unsigned long long>(Free >> 20),
+                  static_cast<unsigned long long>(ProfileMinHeap >> 20), static_cast<unsigned long long>(Preempt.Switches));
+    WriteRunCheckpoint(Line);
+    const auto* Arena = Switch2Guest::GuestArena::Current();
+    size_t Snapshots {};
+    for (const auto& [Inode, View] : SharedFileViews) Snapshots += View.Snapshot.size();
+    std::snprintf(Line, sizeof(Line),
+                  "Profile runtime: dispatch %llu ms, blocked %llu ms, yield %llu ms, runtime lock wait %llu ms, arena committed %zu MiB, file snapshots %zu MiB, Wayland %llu ms / %llu polls",
+                  static_cast<unsigned long long>(Dispatch / 1'000'000), static_cast<unsigned long long>(Blocked / 1'000'000),
+                  static_cast<unsigned long long>(Yield / 1'000'000), Ms(ThreadPerf.RuntimeLockWaitTicks.load()),
+                  (Arena ? Arena->Committed() : 0) >> 20, Snapshots >> 20,
+                  Ms(ProfileWaylandTicks), static_cast<unsigned long long>(ProfileWaylandPolls));
+    WriteRunCheckpoint(Line);
   }
 
   // The store is saved as journal frames with only the changed names and
@@ -14542,18 +14874,23 @@ private:
       Socket->Bound = true;
       return 0;
     }
+    return BindUnixPath(Socket, Name.Name);
+  }
+
+  int64_t BindUnixPath(const std::shared_ptr<StreamSocket>& Socket, std::string_view Name, std::string* BackingPath = nullptr) {
     // unix_bind_bsd looks the path up first (an existing one is EADDRINUSE),
     // then refuses a socket that already has a name, then makes the node.
     LinuxStat Existing {};
-    if (const auto Error = PathStat(CurrentDirectory, Name.Name, Existing, nullptr, false); Error != -2) {
+    if (const auto Error = PathStat(CurrentDirectory, Name, Existing, nullptr, false); Error != -2) {
       if (!Error) return -98;
       return Error;
     }
     if (Socket->Bound) return Invalid;
     std::string Created;
-    if (const auto Error = MakeSpecialNode(CurrentDirectory, Name.Name, 0140777, &Created); Error) return Error == -17 ? -98 : Error;
+    if (const auto Error = MakeSpecialNode(CurrentDirectory, Name, 0140777, &Created); Error) return Error == -17 ? -98 : Error;
     PathSockets[SdInode(Created)] = Socket;
-    Socket->Name = Name.Name;
+    if (BackingPath) *BackingPath = std::move(Created);
+    Socket->Name = Name;
     Socket->Bound = true;
     return 0;
   }
@@ -14582,6 +14919,479 @@ private:
     if (File->Inet) return ConnectInet(*File->Inet, Address, Length);
     return ConnectUnix(*File, Address, Length);
   }
+
+#ifdef FEX_OUNCE_WAYLAND
+  int ExportDisplayFile(const std::shared_ptr<OpenFile>& File) {
+    Switch2Guest::WaylandDescriptor Descriptor {File->Memory, File->Memory || File->Pipe ? File : nullptr};
+    if (File->Pipe && !File->Fifo) {
+      Descriptor.Epoch = &IOEpoch;
+      Descriptor.Read = [](void* Data, char* Bytes, size_t Count) -> ssize_t {
+        auto& File = *static_cast<OpenFile*>(Data);
+        if ((File.StatusFlags & 3) != 0) return -EBADF;
+        auto& Socket = *File.Socket;
+        if (!Count) return 0;
+        if (Socket.Input.empty()) return Socket.EndOfStream() ? 0 : -EAGAIN;
+        Count = std::min(Count, Socket.Input.size());
+        std::copy_n(Socket.Input.begin(), Count, Bytes);
+        Socket.Consume(Count);
+        return Count;
+      };
+      Descriptor.Write = [](void* Data, const char* Bytes, size_t Count) -> ssize_t {
+        auto& File = *static_cast<OpenFile*>(Data);
+        if ((File.StatusFlags & 3) != 1) return -EBADF;
+        auto& Socket = *File.Socket;
+        if (!Count) return 0;
+        if (Socket.Peer.expired()) return -EPIPE;
+        Count = std::min(Count, Socket.WriteSpace());
+        return Count ? static_cast<ssize_t>(Socket.Send({reinterpret_cast<const uint8_t*>(Bytes), Count})) : -EAGAIN;
+      };
+      Descriptor.Events = [](void* Data, unsigned Mask) {
+        const auto Events = StreamPoll(*static_cast<OpenFile*>(Data),
+          ((Mask & WL_EVENT_READABLE) ? 1 : 0) | ((Mask & WL_EVENT_WRITABLE) ? 4 : 0));
+        return unsigned(((Events & 1) ? WL_EVENT_READABLE : 0) | ((Events & 4) ? WL_EVENT_WRITABLE : 0) |
+          ((Events & 8) ? WL_EVENT_ERROR : 0) | ((Events & 16) ? WL_EVENT_HANGUP : 0));
+      };
+    }
+    return Switch2Guest::ExportWaylandDescriptor(Descriptor);
+  }
+
+  wl_display* WaylandDisplay {};
+  FexWaylandWindow* WaylandWindow {};
+  uint64_t NextWaylandPoll {};
+  uint64_t NextWaylandMemoryReport {};
+  std::shared_ptr<StreamSocket> WaylandListener;
+  std::string WaylandSocketPath;
+  std::vector<std::unique_ptr<Switch2Guest::WaylandStream<OpenFile>>> WaylandClients;
+  std::shared_ptr<Switch2Guest::HostSession> WaylandHost;
+  ui::DesktopIconTheme DesktopIcons;
+  uint64_t DesktopAssetRevision {};
+
+#ifdef FEX_OUNCE_XWM
+  bool XwaylandAttempted {}, XwaylandReady {}, XwaylandClientConnected {};
+  uint32_t XwaylandPID {};
+  // Like a Linux compositor, restart the X server when it dies, a few times per
+  // desktop session, so a crash does not end X11 support for the session.
+  static constexpr uint32_t XwaylandMaxRestarts = 3;
+  uint32_t XwaylandRestarts {};
+  uint64_t XwaylandRetryNs {};
+  std::shared_ptr<StreamSocket> XwaylandNotify;
+  std::unique_ptr<Switch2Guest::WaylandStream<OpenFile>> XwaylandWM;
+  std::shared_ptr<Switch2Guest::HostSession> XwaylandHost;
+
+  void PrepareXwaylandDescriptors() {
+    auto Listener = SocketFile(0);
+    constexpr char Name[] = "\0/tmp/.X11-unix/X0";
+    Listener->Socket->Name.assign(Name, sizeof(Name) - 1);
+    Listener->Socket->Bound = Listener->Socket->Listening = true;
+    Listener->Socket->Backlog = 32;
+    SetPeerCredentials(*Listener->Socket);
+    AbstractSockets[{Listener->Socket->Name, SocketKind::Stream}] = Listener->Socket;
+    InstallSocket(3, std::move(Listener), 0);
+
+    const auto Attach = [&](unsigned FD) {
+      auto Guest = SocketFile(0);
+      auto Host = std::make_shared<StreamSocket>();
+      Guest->Socket->Connect(Host);
+      Host->Connect(Guest->Socket);
+      SetPeerCredentials(*Guest->Socket);
+      Host->PeerCred = SocketCred {0, 1000, 1000};
+      InstallSocket(FD, std::move(Guest), 0);
+      return Host;
+    };
+    XwaylandWM = std::make_unique<Switch2Guest::WaylandStream<OpenFile>>(
+      Attach(4), 0, 1000, 1000, this, nullptr, nullptr, &IOEpoch);
+    XwaylandNotify = Attach(5);
+  }
+
+  void PollXwayland() {
+    if (!WaylandHost->Launch.DesktopSession) return;
+    if (!XwaylandAttempted && MonotonicNs() >= XwaylandRetryNs) {
+      XwaylandAttempted = true;
+      if (!fex_wayland_prepare_xwayland(WaylandWindow)) return;
+      XwaylandHost = std::make_shared<Switch2Guest::HostSession>(UINT64_MAX);
+      auto& Launch = XwaylandHost->Launch;
+      Launch = WaylandHost->Launch;
+      Launch.Program = "/usr/bin/Xwayland";
+      Launch.Arguments = {":0", "-rootless", "-shm", "-nolisten", "tcp", "-listenfd", "3", "-wm", "4", "-displayfd", "5"};
+      Launch.WaylandProbe = Launch.DesktopSession = false;
+      Launch.XwaylandServer = true;
+      Launch.DesktopOwner = WaylandHost->Id;
+      if (const char* Error = SpawnSession(XwaylandHost)) {
+        WriteLog(("XWayland: " + std::string(Error)).c_str());
+        XwaylandHost.reset();
+      }
+    }
+    if (!XwaylandHost) return;
+    char Output[1025];
+    if (const size_t Read = XwaylandHost->Master.Read(Output, sizeof(Output) - 1)) {
+      Output[Read] = 0;
+      WriteLog(("XWayland: " + std::string(Output)).c_str());
+    }
+    if (XwaylandHost->State.load() == Switch2Guest::HostSession::Ended) {
+      fex_wayland_stop_xwm(WaylandWindow);
+      XwaylandReady = XwaylandClientConnected = false;
+      XwaylandPID = 0;
+      XwaylandHost.reset();
+      XwaylandWM.reset();
+      XwaylandNotify.reset();
+      if (XwaylandRestarts < XwaylandMaxRestarts) {
+        ++XwaylandRestarts;
+        XwaylandAttempted = false;
+        XwaylandRetryNs = MonotonicNs() + 1'000'000'000ULL;
+        WriteLog(("XWayland: guest server exited, restart " + std::to_string(XwaylandRestarts) + " of " +
+                  std::to_string(XwaylandMaxRestarts) + " in 1 s.").c_str());
+      } else {
+        WriteLog("XWayland: guest server exited, restart limit reached.");
+      }
+      return;
+    }
+    // The X server writes the display number and then "\n" in a second write, and
+    // aborts if that write fails, so the notify end stays open until the newline.
+    if (XwaylandClientConnected && XwaylandNotify &&
+        std::find(XwaylandNotify->Input.begin(), XwaylandNotify->Input.end(), uint8_t {'\n'}) != XwaylandNotify->Input.end()) {
+      XwaylandNotify.reset();
+      const int FD = fex_xcb_open_transport(XwaylandWM->Transport(), [](void* Data) {
+        auto& Runtime = *static_cast<GuestSyscalls*>(Data);
+        if (Runtime.HostStop || Runtime.Service->Stopped()) return false;
+        Runtime.ReleaseRuntime();
+        svcSleepThread(1'000'000);
+        Runtime.LockRuntime();
+        return true;
+      }, this);
+      XwaylandReady = FD >= 0 && fex_wayland_start_xwm(WaylandWindow, FD);
+      WriteRunCheckpoint(XwaylandReady ? "XWayland: XWM ready on :0." : "XWayland: XWM handshake failed.");
+    }
+  }
+#endif
+
+  int64_t StartWayland(const std::shared_ptr<Switch2Guest::HostSession>& Host) {
+    using namespace Switch2Guest;
+    namespace Mn = Switch2Guest::Mounts;
+    constexpr std::string_view RuntimeParent = "/run/user";
+    // Final Pass runs as root while its display suite runs under both identities.
+    const auto User = Task->Creds.Uid[1] ? Task->Creds.Uid[1] : 1000;
+    const auto Group = Task->Creds.Uid[1] ? Task->Creds.Gid[1] : 1000;
+    const auto RuntimeDir = std::string(RuntimeParent) + "/" + std::to_string(User);
+    // The probe has an exclusive runtime. Its session files live on the
+    // runtime's temporary mount and go through the same VFS as guest sockets.
+    const auto Credentials = Task->Creds;
+    Task->Creds = RootCredentials();
+    auto Result = CreateDirectoryPath(CurrentDirectory, RuntimeParent, 0755);
+    if (!Result || Result == -17) {
+      const auto Mount = LookupForMount(RuntimeParent);
+      Mn::FsOptions Options;
+      Options.Mode = 0755;
+      Result = Mount.Error ? Mount.Error : MountGuestFilesystem(Mount, "tmpfs", "tmpfs", Options,
+        Mn::FlagsFromMs(Mn::MsNosuid | Mn::MsNodev), Task->Ns.User);
+      if (!Result) {
+        Task->Creds.Uid[3] = User;
+        Task->Creds.Gid[3] = Group;
+        Result = CreateDirectoryPath(CurrentDirectory, RuntimeDir, 0700);
+      }
+    }
+    Task->Creds = Credentials;
+    if (Result) return Result;
+    auto Listener = std::make_shared<StreamSocket>();
+    Task->Creds.Uid[3] = User;
+    Task->Creds.Gid[3] = Group;
+    Result = BindUnixPath(Listener, RuntimeDir + "/wayland-0", &WaylandSocketPath);
+    Task->Creds = Credentials;
+    if (Result) return Result;
+    Listener->Listening = true;
+    Listener->Backlog = 16;
+    // The host compositor has no PID in the Linux guest namespace.
+    Listener->PeerCred = SocketCred {0, User, Group};
+    Listener->PeerGroups = Task->SupplementaryGroups;
+
+    auto* Display = wl_display_create();
+    if (!Display) return -12;
+    auto* Window = fex_wayland_window_create(Display, [](void* Data, const FexWaylandView* View) {
+      auto& Host = *static_cast<HostSession*>(Data);
+      ui::ClientFrame Frame;
+      Frame.Id = View->id;
+      Frame.Order = View->order;
+      Frame.Parent = View->parent;
+      if (View->title) Frame.Title = View->title;
+      if (View->app_id) Frame.AppId = View->app_id;
+      if (View->icon_name) Frame.IconName = View->icon_name;
+      if (View->icon_pixels) {
+        auto& [Sequence, Cached] = Host.ClientIcons[Frame.Id];
+        if (Sequence != View->icon_sequence) {
+          auto Image = std::make_shared<ui::ClientIcon>();
+          Image->Width = View->icon_width;
+          Image->Rgba.resize(size_t(Image->Width) * Image->Width);
+          for (size_t I = 0; I < Image->Rgba.size(); ++I) {
+            const auto Pixel = View->icon_pixels[I];
+            const unsigned A = View->icon_alpha ? Pixel >> 24 : 255;
+            const auto Straight = [A](unsigned C) { return A ? std::min(255u, (C * 255 + A / 2) / A) : 0; };
+            Image->Rgba[I] = (A << 24) | (Straight(Pixel & 255) << 16) |
+              (Straight((Pixel >> 8) & 255) << 8) | Straight((Pixel >> 16) & 255);
+          }
+          Cached = std::move(Image);
+          Sequence = View->icon_sequence;
+        }
+        Frame.Icon = Cached;
+      } else {
+        Host.ClientIcons.erase(Frame.Id);
+      }
+      Frame.Width = View->width;
+      Frame.Height = View->height;
+      Frame.MinWidth = View->min_width;
+      Frame.MinHeight = View->min_height;
+      Frame.MaxWidth = View->max_width;
+      Frame.MaxHeight = View->max_height;
+      Frame.GrabEdges = View->grab_edges;
+      Frame.Mapped = View->mapped;
+      Frame.Active = View->active;
+      Frame.Fullscreen = View->fullscreen;
+      Frame.Maximized = View->maximized;
+      Frame.Minimized = View->minimized;
+      Frame.ClientDecorated = View->client_decorated;
+      Frame.Layers.reserve(View->layer_count);
+      for (size_t I = 0; I < View->layer_count; ++I) {
+        const auto& Source = View->layers[I];
+        const auto W = Source.width, H = Source.height;
+        ui::ClientLayer Layer;
+        Layer.Id = Source.id;
+        Layer.Sequence = Source.sequence;
+        Layer.Width = Source.transform & 1 ? H : W;
+        Layer.Height = Source.transform & 1 ? W : H;
+        Layer.X = Source.x;
+        Layer.Y = Source.y;
+        Layer.LogicalWidth = Source.logical_width;
+        Layer.LogicalHeight = Source.logical_height;
+        Layer.SourceX = Source.src_x;
+        Layer.SourceY = Source.src_y;
+        Layer.SourceWidth = Source.src_width;
+        Layer.SourceHeight = Source.src_height;
+        Layer.Popup = Source.popup;
+        Layer.Pixels.resize(size_t(W) * H);
+        for (unsigned Y = 0; Y < H; ++Y) {
+          const auto* Row = Source.pixels + size_t(Y) * (Source.stride / 4);
+          for (unsigned X = 0; X < W; ++X) {
+            const uint32_t Pixel = Row[X];
+            const unsigned A = Source.alpha ? Pixel >> 24 : 255;
+            const auto Straight = [A](unsigned C) {
+              return A == 255 ? C : A ? std::min(255u, (C * 255 + A / 2) / A) : 0;
+            };
+            unsigned DX = X, DY = Y;
+            switch (Source.transform) {
+            case 1: DX = H - 1 - Y; DY = X; break;
+            case 2: DX = W - 1 - X; DY = H - 1 - Y; break;
+            case 3: DX = Y; DY = W - 1 - X; break;
+            case 4: DX = W - 1 - X; break;
+            case 5: DX = Y; DY = X; break;
+            case 6: DY = H - 1 - Y; break;
+            case 7: DX = H - 1 - Y; DY = W - 1 - X; break;
+            }
+            Layer.Pixels[size_t(DY) * Layer.Width + DX] = (A << 24) | Straight((Pixel >> 16) & 255) |
+              (Straight((Pixel >> 8) & 255) << 8) | (Straight(Pixel & 255) << 16);
+          }
+        }
+        Frame.Layers.push_back(std::move(Layer));
+      }
+      std::lock_guard Lock(Host.Mutex);
+      Host.DisplayFrames[Frame.Id] = std::move(Frame);
+    }, Host.get());
+    if (!Window) {
+      wl_display_destroy(Display);
+      return -12;
+    }
+    WaylandHost = Host;
+    WaylandDisplay = Display;
+    WaylandWindow = Window;
+    WaylandListener = std::move(Listener);
+    SetWaylandPipeFactory([](void* Data, int FDs[2]) {
+      auto& Runtime = *static_cast<GuestSyscalls*>(Data);
+      auto Reader = SocketFile(04000);
+      auto Writer = SocketFile(04000);
+      Reader->Pipe = Writer->Pipe = true;
+      Reader->Socket->Pipe = Writer->Socket->Pipe = true;
+      Reader->StatusFlags = 04000;
+      Writer->StatusFlags = 04001;
+      Reader->Socket->Connect(Writer->Socket);
+      Writer->Socket->Connect(Reader->Socket);
+      Reader->Inode = Writer->Inode = Runtime.NextAnonymousInode++;
+      FDs[0] = Runtime.ExportDisplayFile(Reader);
+      if (FDs[0] < 0) return -1;
+      FDs[1] = Runtime.ExportDisplayFile(Writer);
+      if (FDs[1] < 0) {
+        close(FDs[0]);
+        return -1;
+      }
+      return 0;
+    }, this);
+    WriteLog(("Wayland: listening on " + WaylandListener->Name).c_str());
+    return 0;
+  }
+
+  void AcceptWaylandClients() {
+    using namespace Switch2Guest;
+    while (!WaylandListener->Pending.empty()) {
+      auto Peer = std::move(WaylandListener->Pending.front());
+      WaylandListener->Pending.pop_front();
+      ++IOEpoch;
+      const auto Cred = *Peer->PeerCred;
+      auto Client = std::make_unique<WaylandStream<OpenFile>>(Peer, Cred.Pid, Cred.Uid, Cred.Gid, this,
+        [](void* Data, const std::shared_ptr<OpenFile>& File) {
+          return static_cast<GuestSyscalls*>(Data)->ExportDisplayFile(File);
+        },
+        [](void* Data, int FD) -> std::shared_ptr<OpenFile> {
+          auto Descriptor = ImportWaylandDescriptor(FD);
+          if (Descriptor.GuestFile) return std::static_pointer_cast<OpenFile>(std::move(Descriptor.GuestFile));
+          auto Memory = std::move(Descriptor.Memory);
+          if (!Memory) return {};
+          auto File = std::make_shared<OpenFile>();
+          File->Path = "memfd:wayland-keymap";
+          File->Inode = static_cast<GuestSyscalls*>(Data)->NextAnonymousInode++;
+          File->Memory = std::move(Memory);
+          return File;
+        }, &IOEpoch);
+      auto* WaylandClient = fex_wayland_create_client(WaylandDisplay, Client->Transport());
+      if (!WaylandClient) continue;
+#ifdef FEX_OUNCE_XWM
+      if (XwaylandPID && XwaylandPID == Cred.Pid && !XwaylandClientConnected) {
+        fex_wayland_set_xwayland_client(WaylandWindow, WaylandClient, XwaylandPID);
+        XwaylandClientConnected = true;
+      }
+#endif
+      Peer->Embryo = false;
+      WaylandClients.emplace_back(std::move(Client));
+      WriteLog("Wayland: guest stream accepted.");
+    }
+  }
+
+  void ReadDesktopAssets(bool ReadApps, std::optional<ui::DesktopIconRequest> Icon) {
+    if (!ReadApps && !Icon) return;
+    const auto Session = std::find_if(Sessions.begin(), Sessions.end(), [&](const auto& Record) {
+      return Record.Host == WaylandHost && !Record.HungUp;
+    });
+    if (Session == Sessions.end()) return;
+    const auto Owner = Processes.find(Session->PID);
+    if (Owner == Processes.end() || Owner->second.Exited) return;
+
+    auto* const Saved = Task;
+    Task = &Owner->second;
+    std::string_view Home, Locale;
+    for (std::string_view Entry : WaylandHost->Launch.Environment) {
+      if (Entry.starts_with("HOME=")) Home = Entry.substr(5);
+      if (Entry.starts_with("LANG=")) Locale = Entry.substr(5);
+    }
+    const ui::DesktopFiles Files {
+      .List = [this](const std::string& Name) {
+        std::vector<std::string> Names;
+        LinuxStat Stat {};
+        std::string Path;
+        if (PathStat(CurrentDirectory, Name, Stat, &Path) || (Stat.Mode & 0170000) != 0040000 ||
+            !InodeAllows(Stat.Inode, Stat.Mode, 5)) return Names;
+        std::vector<DirectoryEntry> Entries;
+        if (!HasNativeDirectory(Path) || R_SUCCEEDED(ReadDirectory(Path, Entries))) {
+          AppendGuestDirectoryEntries(Path, Entries);
+          Names.reserve(Entries.size());
+          for (auto& Entry : Entries) Names.push_back(std::move(Entry.Name));
+        }
+        std::sort(Names.begin(), Names.end());
+        return Names;
+      },
+      .Read = [this](const std::string& Name, size_t Limit) -> std::optional<std::string> {
+        LinuxStat Stat {};
+        std::string Path;
+        if (PathStat(CurrentDirectory, Name, Stat, &Path) || (Stat.Mode & 0170000) != 0100000 || !Stat.Size ||
+            Stat.Size > Limit || !InodeAllows(Stat.Inode, Stat.Mode, 4) || VirtualMount(Path)) return std::nullopt;
+        OpenFile File;
+        File.Path = std::move(Path);
+        File.Inode = Stat.Inode;
+        File.RealFile = true;
+        File.StatusFlags = NoAtimeFlag;
+        std::string Text(Stat.Size, '\0');
+        if (ReadFileAt(File, Text.data(), Text.size(), 0) != static_cast<int64_t>(Text.size())) return std::nullopt;
+        return Text;
+      },
+      .Executable = [this](const std::string& Name) {
+        LinuxStat Stat {};
+        return !PathStat(CurrentDirectory, Name, Stat) && (Stat.Mode & 0170000) == 0100000 &&
+          (!StatMount || !(StatMount->Flags & Switch2Guest::Mounts::MntNoexec)) && InodeAllows(Stat.Inode, Stat.Mode, 1);
+      }
+    };
+    std::optional<std::vector<ui::DesktopApp>> Apps;
+    std::optional<ui::DesktopIconFile> Image;
+    if (ReadApps) Apps = ui::DiscoverDesktopApps(Files, Home, Locale);
+    if (Icon) Image = DesktopIcons.Find(Files, Home, std::move(*Icon));
+    Task = Saved;
+    std::lock_guard Lock(WaylandHost->Mutex);
+    if (Apps) WaylandHost->DesktopAssets.Apps = std::move(Apps);
+    if (Image) WaylandHost->DesktopAssets.Icon = std::move(Image);
+  }
+
+  void PumpWaylandCommands() {
+    ui::ClientCommands Commands;
+    {
+      std::lock_guard Lock(WaylandHost->Mutex);
+      Commands = std::exchange(WaylandHost->DisplayCommands, {});
+    }
+    if (const auto& Size = Commands.Output)
+      fex_wayland_window_output(WaylandWindow, Size->Width, Size->Height, Size->Scale);
+    for (const auto& Size : Commands.Resize)
+      fex_wayland_window_resize(WaylandWindow, Size.Id, Size.Width, Size.Height, Size.X, Size.Y);
+    for (const auto& [Id, Action] : Commands.Actions) {
+      if (Action == ui::ClientAction::ForceClose) {
+        const auto PID = fex_wayland_window_client_pid(WaylandWindow, Id);
+        if (PID > 0) {
+          const auto Process = Processes.find(static_cast<uint32_t>(PID));
+          if (Process != Processes.end() && Process->second.InputSession == WaylandHost->Id)
+            SendSignal(Process->second, nullptr, MakeSigInfo(SigKill, SiKernel));
+        }
+      } else {
+        fex_wayland_window_action(WaylandWindow, Id, static_cast<FexWindowAction>(Action));
+      }
+    }
+    for (const auto& E : Commands.Input) {
+      using K = ui::ClientInput::Kind;
+      switch (E.Type) {
+      case K::Pointer: fex_wayland_window_pointer(WaylandWindow, E.Id, E.X, E.Y, E.TimeMs, E.Code, E.Pressed); break;
+      case K::Scroll: fex_wayland_window_scroll(WaylandWindow, E.TimeMs, E.X, E.Y); break;
+      case K::Key: fex_wayland_window_key(WaylandWindow, E.TimeMs, E.Code, E.Pressed); break;
+      case K::Touch: fex_wayland_window_touch(WaylandWindow, E.Id, E.X, E.Y, E.TimeMs, E.Code, E.Phase); break;
+      }
+    }
+    for (const auto& Text : Commands.Text) fex_wayland_window_text(WaylandWindow, Text.c_str());
+    ReadDesktopAssets(Commands.ReadDesktopApps, std::move(Commands.ReadIcon));
+  }
+
+  void StopWayland() {
+    if (!WaylandDisplay) return;
+#ifdef FEX_OUNCE_XWM
+    fex_wayland_stop_xwm(WaylandWindow);
+    XwaylandHost.reset();
+    XwaylandWM.reset();
+    XwaylandNotify.reset();
+    XwaylandAttempted = XwaylandReady = XwaylandClientConnected = false;
+    XwaylandPID = 0;
+    XwaylandRestarts = 0;
+    XwaylandRetryNs = 0;
+#endif
+    wl_display_destroy_clients(WaylandDisplay);
+    wl_display_destroy(std::exchange(WaylandDisplay, nullptr));
+    Switch2Guest::SetWaylandPipeFactory(nullptr, nullptr);
+    WaylandWindow = nullptr;
+    WaylandClients.clear();
+    const auto Node = SdInodes.find(WaylandSocketPath);
+    if (Node != SdInodes.end()) {
+      const auto Binding = PathSockets.find(Node->second);
+      if (Binding != PathSockets.end() && Binding->second.lock() == WaylandListener) {
+        PathSockets.erase(Binding);
+        if (UnlinkInodeEntry(WaylandSocketPath)) WriteLog("Wayland: socket unlink failed.");
+      }
+    }
+    WaylandSocketPath.clear();
+    WaylandListener.reset();
+    DesktopIcons.Clear();
+    DesktopAssetRevision = 0;
+    WaylandHost.reset();
+    ++IOEpoch;
+    WriteLog("Wayland: listener stopped.");
+  }
+#endif
 
   int64_t ConnectUnix(OpenFile& File, uint64_t Address, uint64_t Length) {
     auto& Socket = *File.Socket;
@@ -16906,6 +17716,12 @@ private:
           return;
         }
         // Terminate or core; ignore and continue never reach here.
+        if (Signal == SigSegv) {
+          char Line[128];
+          std::snprintf(Line, sizeof(Line), "Fatal queued guest SIGSEGV: pid=%u tid=%u code=%d",
+                        Task->PID, Thread.TID, Info->Code);
+          WriteRunCheckpoint(Line);
+        }
         TerminateForSignal(Signal);
         return;
       }
@@ -16925,17 +17741,103 @@ private:
                        std::pair {X87FLAG_C3_LOC, 14}};
   }();
 
-  void DeliverSynchronousFault(CoreFrame* Frame) {
+  // A guest SIGSEGV that goes to the program's own handler. Programs such as
+  // Xwayland print only their backtrace, so record what this runtime knows
+  // about the faulting address: the VMAs around it, the address space's view
+  // of its page and the process's recent mapping syscalls.
+  void ReportHandledFault(uint64_t RIP, uint64_t Address, int Code) {
+    char Line[256];
+    const auto* Mapping = Task->Vmas.Find(RIP);
+    std::snprintf(Line, sizeof(Line), "Handled guest SIGSEGV: pid=%u tid=%u code=%d RIP=%#llx (%s+%#llx) address=%#llx",
+                  Task->PID, Current->TID, Code, static_cast<unsigned long long>(RIP),
+                  Mapping ? Mapping->Name.c_str() : "(unmapped)",
+                  static_cast<unsigned long long>(Mapping ? RIP - Mapping->Start + Mapping->Offset : RIP),
+                  static_cast<unsigned long long>(Address));
+    WriteRunCheckpoint(Line);
+    const auto& Ranges = Task->Vmas.Ranges();
+    const auto Above = std::ranges::find_if(Ranges, [&](const auto& Range) { return Range.End > Address; });
+    const auto Describe = [&](const char* Which, const Switch2Guest::Vma& Range) {
+      std::snprintf(Line, sizeof(Line), "  %s VMA %#llx-%#llx prot=%u shared=%d offset=%#llx %s", Which,
+                    static_cast<unsigned long long>(Range.Start), static_cast<unsigned long long>(Range.End), Range.Prot,
+                    int(Range.Shared), static_cast<unsigned long long>(Range.Offset), Range.Name.c_str());
+      WriteRunCheckpoint(Line);
+    };
+    if (Above != Ranges.begin()) Describe("below", *std::prev(Above));
+    if (Above != Ranges.end()) Describe(Above->Start <= Address ? "holding" : "above", *Above);
+    const auto Page = Task->Memory.Query(Address);
+    std::snprintf(Line, sizeof(Line), "  address space: %#llx size %#zx flags %#x", static_cast<unsigned long long>(Page.Start),
+                  Page.Size, unsigned(Page.Flags));
+    WriteRunCheckpoint(Line);
+    const auto Count = std::min<uint32_t>(Task->MappingCount, Task->RecentMappings.size());
+    for (uint32_t I = Task->MappingCount - Count; I < Task->MappingCount; ++I) {
+      const auto& Record = Task->RecentMappings[I % Task->RecentMappings.size()];
+      // brk (12) has no range; other calls start at their first argument. Show
+      // calls within 16 MiB of the address, and the last four calls.
+      constexpr uint64_t Near = 16ULL << 20;
+      const auto Start = Record.Arguments[0];
+      const auto Length = Record.Number == 12 ? 0 : Record.Arguments[1];
+      const auto Result = static_cast<uint64_t>(Record.Result);
+      const bool Close = (Start <= Address + Near && Start + Length + Near >= Address) ||
+                         ((Record.Number == 9 || Record.Number == 25) && Result <= Address + Near && Result + Near >= Address);
+      if (!Close && I + 4 < Task->MappingCount) continue;
+      std::snprintf(Line, sizeof(Line), "  mapping syscall %u(%#llx, %#llx, %#llx, %#llx) = %#llx", Record.Number,
+                    static_cast<unsigned long long>(Record.Arguments[0]), static_cast<unsigned long long>(Record.Arguments[1]),
+                    static_cast<unsigned long long>(Record.Arguments[2]), static_cast<unsigned long long>(Record.Arguments[3]),
+                    static_cast<unsigned long long>(Record.Result));
+      WriteRunCheckpoint(Line);
+    }
+  }
+
+  void DeliverSynchronousFault(CoreFrame* Frame, uint64_t EntryRIP, uint64_t EntryRSP) {
     const auto Fault = std::exchange(Frame->SynchronousFaultData, {});
     if (Current->Exited) return;
     const auto Signal = Fault.Signal;
     const auto Handler = Task->SignalActions[Signal - 1][0];
     // Linux forces SIG_DFL if the faulting thread blocks or ignores a synchronous signal.
     if ((Current->SignalMask & SignalBit(Signal)) || Handler == SigIgnore || Handler == SigDefault) {
+      const auto RIP = Frame->State.rip;
+      const auto RSP = Frame->State.gregs[FEXCore::X86State::REG_RSP];
+      const auto* Mapping = Task->Vmas.Find(RIP);
+      const auto* Target = Task->Vmas.Find(Fault.FaultAddress);
+      const auto& Ranges = Task->Vmas.Ranges();
+      const auto MainStack = std::ranges::find_if(Ranges, [](const auto& Range) {
+        return Range.Special == Switch2Guest::Vma::Stack;
+      });
+      char Line[512];
+      std::snprintf(Line, sizeof(Line),
+                    "Fatal guest fault: pid=%u tid=%u signal=%u code=%d RIP=%#llx (%s+%#llx), address=%#llx (%s), RSP=%#llx, main stack=%#llx-%#llx",
+                    Task->PID, Current->TID, Signal, static_cast<int>(Fault.si_code), static_cast<unsigned long long>(RIP),
+                    Mapping ? Mapping->Name.c_str() : "(unmapped)",
+                    static_cast<unsigned long long>(Mapping ? RIP - Mapping->Start + Mapping->Offset : RIP),
+                    static_cast<unsigned long long>(Fault.FaultAddress), Target ? Target->Name.c_str() : "(unmapped)",
+                    static_cast<unsigned long long>(RSP),
+                    static_cast<unsigned long long>(MainStack == Ranges.end() ? 0 : MainStack->Start),
+                    static_cast<unsigned long long>(MainStack == Ranges.end() ? 0 : MainStack->End));
+      WriteRunCheckpoint(Line);
+      if (Signal == SigSegv && Mapping) {
+        const auto Start = std::max(Mapping->Start, RIP >= 24 ? RIP - 24 : uint64_t {0});
+        std::array<uint8_t, 40> Bytes {};
+        const auto Count = std::min<uint64_t>(Bytes.size(), Mapping->End - Start);
+        if (CopyIn(Start, Bytes.data(), Count)) {
+          std::snprintf(Line, sizeof(Line),
+                        "Guest fault context: dispatch RIP=%#llx RSP=%#llx, fault RBP=%#llx, bytes at %#llx:",
+                        static_cast<unsigned long long>(EntryRIP), static_cast<unsigned long long>(EntryRSP),
+                        static_cast<unsigned long long>(Frame->State.gregs[FEXCore::X86State::REG_RBP]),
+                        static_cast<unsigned long long>(Start));
+          auto Offset = std::strlen(Line);
+          for (size_t I = 0; I < Count; ++I)
+            Offset += std::snprintf(Line + Offset, sizeof(Line) - Offset, " %02x", unsigned(Bytes[I]));
+          WriteRunCheckpoint(Line);
+        }
+      }
       TerminateForSignal(Signal);
       return;
     }
 
+    if (Signal == SigSegv && Task->HandledFaultReports < 4) {
+      ++Task->HandledFaultReports;
+      ReportHandledFault(Frame->State.rip, Fault.FaultAddress, Fault.si_code);
+    }
     auto Info = MakeSigInfo(Signal, Fault.si_code);
     Info.Fault.Address = Signal == SigIll ? Frame->State.rip : Fault.FaultAddress;
     if (!EnterSignalHandler(Frame, Info, &Fault)) TerminateForSignal(SigSegv);
@@ -17114,7 +18016,9 @@ private:
       const auto Owner = Processes.find(Thread.PID);
       Count += Owner != Processes.end() && Owner->second.Creds.Uid[0] == Uid;
     }
-    return Count >= Task->Limits[ResourceNproc][0];
+    if (Count < Task->Limits[ResourceNproc][0]) return false;
+    WriteRunCheckpoint("Guest thread creation: RLIMIT_NPROC reached.");
+    return true;
   }
 
   // getrlimit (97), setrlimit (160) and prlimit64 (302).
@@ -18365,7 +19269,15 @@ private:
       }
       if (!Tty.OutputBlocked()) Used = Tty.WriteSlave(Buffer, Count);
       // Log output at the launcher's terminal. A guest pty relay such as sudo writes the same bytes there.
-      if (Used && Service && !Tty.Queue && Logging != LogLevel::Standard) LogGuestOutput(Buffer, Used);
+      if (Used && Service && !Tty.Queue) {
+        // Keep the diagnostic timings even at Standard log level.
+        const auto Host = Task->Host.get();
+        if (Logging != LogLevel::Standard ||
+            (Host && Host->Launch.OnCard && (Host->Launch.Program == "/fex/games/op-bench.elf" ||
+                                            Host->Launch.Program == "/fex/games/op-bench-direct.elf"))) {
+          LogGuestOutput(Buffer, Used);
+        }
+      }
     }
     if (Used) {
       ++IOEpoch;
@@ -19432,7 +20344,9 @@ private:
         return OpenFifo(std::move(File), FD, Flags & CloseOnExec);
       }
       FsDirEntryType Type {};
-      auto Lookup = EntryType(SdCard, Path, Type);
+      bool Collision = false;
+      std::string Backing;
+      auto Lookup = EntryType(SdCard, Path, Type, Flags & Create ? &Collision : nullptr, &Backing);
       bool Created = false;
       if (Flags & Create) {
         if (Lookup == -2) {
@@ -19444,8 +20358,9 @@ private:
             fsFsClose(&SdCard);
             return -13;
           }
-          const auto Error = NeedsOverflow(Path) ? CreateOverflowFile(SdCard, Path, CreationMode) :
-                                                   CreateNativeEntry(SdCard, Path, CreationMode, false);
+          const bool Overflow = Collision || NeedsOverflow(Path);
+          const auto Error = Overflow ? CreateOverflowFile(SdCard, Path, CreationMode) :
+                                        CreateNativeEntry(SdCard, Path, CreationMode, false);
           if (Error) {
             fsFsClose(&SdCard);
             return Error;
@@ -19453,6 +20368,7 @@ private:
           Lookup = 0;
           Type = FsDirEntryType_File;
           Created = true;
+          if (Overflow) Backing = FileBackingPath(Path);
         } else if (!Lookup && (Flags & Exclusive)) {
           fsFsClose(&SdCard);
           return -17;
@@ -19463,7 +20379,6 @@ private:
         fsFsClose(&SdCard);
         return Lookup;
       }
-      const auto Backing = FileBackingPath(Path);
       Result Status = 0;
       if (Type == FsDirEntryType_Dir && ((Flags & (Create | Truncate)) || (Flags & 3))) {
         fsFsClose(&SdCard);
@@ -20070,6 +20985,20 @@ private:
     return Result;
   }
 
+  int64_t FlushGuestFileRange(uint64_t Start, uint64_t Length) {
+    if (SharedFileViews.empty()) return 0;
+    if (!Task->CheckedMemory) return FlushSharedFileViews(0, Start, Length);
+    for (const auto& [Base, Size] : Task->Memory.MappedRuns(Start, Length)) {
+      for (uint64_t At = Base; At < Base + Size;) {
+        const auto [Host, Bytes] = Task->Memory.BackingSpan(At, Base + Size - At);
+        if (!Bytes) break;
+        if (const auto Error = FlushSharedFileViews(0, Host, Bytes)) return Error;
+        At += Bytes;
+      }
+    }
+    return 0;
+  }
+
   // Writes back every writable view the process maps (exit and exec).
   void FlushViewsMappedBy(const GuestAddressSpace& Memory) {
     if (SharedFileViews.empty()) return;
@@ -20105,7 +21034,7 @@ private:
     case 11: return UnmapGuest(Frame, A, B);
     case 12: return SetHeapEnd(A);
     case 25: return RemapGuest(Frame, A, B, C, D, E);
-    case 28: return AdviseGuest(A, B, C);
+    case 28: return AdviseGuest(Frame, A, B, C);
     case 30: return ShmAttachGuest(A, B, C);
     case 67: return ShmDetachGuest(Frame, A);
     case 149: return LockMemory(A, B, false);
@@ -20122,7 +21051,7 @@ private:
   // ---- mmap, mprotect, munmap, brk ------------------------------------------
 
   int64_t MapGuest(FEXCore::Core::CpuStateFrame* Frame, uint64_t Address, uint64_t Size, uint64_t Protection, uint64_t Flags,
-                   uint64_t FD, uint64_t Offset) {
+                   uint64_t FD, uint64_t Offset, std::shared_ptr<OpenFile> DeferredFile = {}) {
     constexpr uint64_t Shared = 1, Private = 2, TypeMask = 3, SharedValidate = 3, Fixed = 0x10, Anonymous = 0x20, Bits32 = 0x40,
                        GrowsDown = 0x100, DenyWrite = 0x800, Executable = 0x1000, LockedMap = 0x2000, NoReserve = 0x4000,
                        Populate = 0x8000, NonBlock = 0x10000, Stack = 0x20000, HugeTlb = 0x40000, SyncMap = 0x80000,
@@ -20146,7 +21075,7 @@ private:
     const auto Access = PageFlags(Protection);
     const auto* Arena = Task->Memory.GetArena();
     if (!Arena || Rounded > Arena->VirtualSize() || (Access && Rounded > Task->Memory.MaxMapping())) return -12;
-    auto* File = IsAnonymous ? nullptr : GetFile(FD);
+    auto* File = IsAnonymous ? nullptr : DeferredFile ? DeferredFile.get() : GetFile(FD);
     if (!IsAnonymous && (!File || File->PathOnly())) return BadFile;
     // do_mmap: a file on a noexec mount cannot be mapped executable.
     if (File && (Protection & 4) && File->Mount && (File->Mount->Flags & Switch2Guest::Mounts::MntNoexec)) return -1;
@@ -20207,8 +21136,28 @@ private:
       if (!File->RealFile) return -19;
       const auto Mode = File->StatusFlags & 3;
       if (Mode == 1 || ((Protection & 2) && Mode != 2)) return -13;
-      if (IsFixed || (Protection & 4)) return Invalid;
+      if ((IsFixed && !Task->CheckedMemory) || ((Protection & 4) && !DeferredFile)) return Invalid;
       const bool MayWrite = Mode == 2;
+      auto FileRef = DeferredFile ? std::move(DeferredFile) : Descriptors().Files[FD];
+      if (Task->CheckedMemory && !Protection && !IsFixed) {
+        const auto Base = Task->Memory.Allocate(Rounded, 0, true);
+        if (!Base) return -12;
+        Task->Memory.MarkDeferredSharedFile(Base, MayWrite);
+        DeferredSharedFiles.emplace(Task->Memory.StorageAt(Base), DeferredSharedFile {std::move(FileRef), Offset});
+        Lock(Base);
+        Track(Base, MayWrite);
+        RecordMapping(Base, Rounded, Offset, File->Path);
+        return Base;
+      }
+      const auto Register = [&](const std::shared_ptr<void>& Storage, uint64_t Host) {
+        if (!IsFixed) return Task->Memory.RegisterSharedFile(Host, Rounded, Access, Storage, MayWrite);
+        SuspendPipePages(*Task, Address, Rounded, true);
+        InvalidateExecutableRange(Frame, Address, Rounded, Access);
+        return Task->Memory.ReplaceWithSharedFile(Address, Rounded, Access, Storage, MayWrite, Host);
+      };
+      if (IsFixed) {
+        if (const auto Error = FlushGuestFileRange(Address, Rounded)) return Error;
+      }
       if (Task->CheckedMemory || MayWrite || HasWritableView(File->Inode)) {
         const auto [First, Last] = SharedFileViews.equal_range(File->Inode);
         for (auto It = First; It != Last; ++It) {
@@ -20216,19 +21165,31 @@ private:
           const auto Storage = View.Storage.lock();
           if (!Storage || Offset + Rounded <= View.Offset || View.Offset + View.Size <= Offset) continue;
           if (Task->CheckedMemory) {
-            if (Offset < View.Offset || Offset + Rounded > View.Offset + View.Size) return -12;
+            if (Offset < View.Offset || Offset + Rounded > View.Offset + View.Size) {
+              if (!IsFixed) return -12;
+              const auto First = std::max(Offset, View.Offset);
+              const auto End = std::min(Offset + Rounded, View.Offset + View.Size);
+              const auto Host = reinterpret_cast<uint64_t>(Storage.get()) + First - View.Offset;
+              for (const auto& [PID, Process] : Processes) {
+                const bool Replacing = PID == Task->PID;
+                if (Process.Memory.HasSharedFileAlias(Storage, Host, End - First, Replacing ? Address : 0,
+                                                      Replacing ? Rounded : 0)) return -12;
+              }
+              continue;
+            }
             const auto Base = reinterpret_cast<uint64_t>(Storage.get()) + Offset - View.Offset;
-            if (!Task->Memory.RegisterSharedFile(Base, Rounded, Access, Storage, MayWrite)) return -12;
+            if (!Register(Storage, Base)) return -12;
             if (MayWrite && !View.MayWrite) {
-              View.File = Descriptors().Files[FD];
+              View.File = FileRef;
               View.MayWrite = true;
               const auto* Bytes = static_cast<const uint8_t*>(Storage.get());
               View.Snapshot.assign(Bytes, Bytes + View.Size);
             }
-            Lock(Base);
-            Track(Base, MayWrite);
-            RecordMapping(Base, Rounded, Offset, File->Path);
-            return Base;
+            const auto GuestBase = IsFixed ? Address : Base;
+            Lock(GuestBase);
+            Track(GuestBase, MayWrite);
+            RecordMapping(GuestBase, Rounded, Offset, File->Path);
+            return GuestBase;
           }
           if ((MayWrite || View.MayWrite) && Task->Memory.Maps(Storage)) return -12;
         }
@@ -20239,13 +21200,14 @@ private:
       const auto Base = reinterpret_cast<uint64_t>(Storage.get());
       std::vector<uint8_t> Snapshot;
       if (MayWrite) Snapshot.assign(static_cast<uint8_t*>(Storage.get()), static_cast<uint8_t*>(Storage.get()) + Rounded);
-      if (!Task->Memory.RegisterSharedFile(Base, Rounded, Access, Storage, MayWrite)) return -12;
+      if (!Register(Storage, Base)) return -12;
       PruneSharedFileViews();
-      SharedFileViews.emplace(File->Inode, SharedFileView {Storage, Descriptors().Files[FD], Offset, Rounded, MayWrite, std::move(Snapshot)});
-      Lock(Base);
-      Track(Base, MayWrite);
-      RecordMapping(Base, Rounded, Offset, File->Path);
-      return Base;
+      SharedFileViews.emplace(File->Inode, SharedFileView {Storage, std::move(FileRef), Offset, Rounded, MayWrite, std::move(Snapshot)});
+      const auto GuestBase = IsFixed ? Address : Base;
+      Lock(GuestBase);
+      Track(GuestBase, MayWrite);
+      RecordMapping(GuestBase, Rounded, Offset, File->Path);
+      return GuestBase;
     }
     if (!IsAnonymous && IsShared) {
       auto& Memory = *File->Memory;
@@ -20359,6 +21321,20 @@ private:
     if (Task->Memory.AnyHave(Address, Rounded, GuestAddressSpace::Sealed)) return -1;
     const auto Access = PageFlags(Protection);
     if ((Access & PF_W) && !Task->Memory.AllowsFileMappingWrite(Address, Rounded)) return -13;
+    if (Access && !DeferredSharedFiles.empty()) {
+      for (auto At = Address; At < Address + Rounded;) {
+        const auto [Host, Bytes] = Task->Memory.BackingSpan(At, Address + Rounded - At);
+        if (!Bytes) return -12;
+        const auto Storage = Task->Memory.StorageAt(At);
+        const auto Pending = DeferredSharedFiles.find(Storage);
+        if (Pending != DeferredSharedFiles.end()) {
+          const auto Offset = Pending->second.Offset + Host - reinterpret_cast<uint64_t>(Storage.get());
+          const auto Result = MapGuest(Frame, At, Bytes, Protection, 0x11, 0, Offset, Pending->second.File);
+          if (Result < 0) return Result;
+        }
+        At += Bytes;
+      }
+    }
     InvalidateExecutableRange(Frame, Address, Rounded, Access);
     switch (Task->Memory.SetPages(Address, Rounded, Access)) {
     case GuestAddressSpace::SetStatus::Ok:
@@ -20385,13 +21361,13 @@ private:
     if (Rounded >= (1u << 20)) Task->RssPeak = std::max<uint64_t>(Task->RssPeak, Task->Memory.ResidentBytes());
     SuspendPipePages(*Task, Address, Rounded, true);
     InvalidateExecutableRange(Frame, Address, Rounded, 0);
-    FlushSharedFileViews(0, Address, Rounded);
+    FlushGuestFileRange(Address, Rounded);
     for (const auto& [Start, Length] : Runs) {
       if (!Task->Memory.Set(Start, Length, Task->Memory.Unmapped, true)) return Invalid;
     }
     Task->Vmas.Unmap(Address, Rounded);
     RecordMapping(Address, Rounded, 0, {});
-    if (!SharedFileViews.empty()) PruneSharedFileViews();
+    PruneSharedFileViews();
     return 0;
   }
 
@@ -20484,7 +21460,7 @@ private:
     const auto Rounded = Task->Memory.RoundUp(Size);
     if (!Task->Memory.IsMapped(Address, Rounded)) return -12;
     if ((Flags & Invalidate) && Task->Memory.AnyHave(Address, Rounded, GuestAddressSpace::Locked)) return -16;
-    return FlushSharedFileViews(0, Address, Rounded);
+    return FlushGuestFileRange(Address, Rounded);
   }
 
   int64_t MincoreMemory(uint64_t Address, uint64_t Size, uint64_t Vector) {
@@ -20524,7 +21500,7 @@ private:
     return 0;
   }
 
-  int64_t AdviseGuest(uint64_t Address, uint64_t Size, uint64_t Advice) {
+  int64_t AdviseGuest(CoreFrame* Frame, uint64_t Address, uint64_t Size, uint64_t Advice) {
     constexpr uint64_t DontNeed = 4, Free = 8, Remove = 9, DontFork = 10, DoFork = 11, WipeOnFork = 18, KeepOnFork = 19,
                        PopulateRead = 22, PopulateWrite = 23;
     switch (Advice) {
@@ -20547,6 +21523,7 @@ private:
       if (Advice == Free && !Private) return Invalid;
       if (!Private) return 0; // shared and file mappings keep their contents
       if (Task->Memory.AnyHave(Address, Rounded, GuestAddressSpace::Sealed)) return -1;
+      InvalidateExecutableRange(Frame, Address, Rounded, 0);
       // Accessible pages cannot fault back in, so they are zeroed in place.
       // Inaccessible pages give their memory back to the arena.
       for (auto Run = Address; Run < Address + Rounded;) {
@@ -20993,6 +21970,16 @@ private:
     std::vector<uint8_t> Snapshot; // MayWrite views: the bytes as last read from or written to the file
   };
   std::multimap<uint64_t, SharedFileView> SharedFileViews;
+  uint64_t ProfileStart {}, NextProfileReport {}, ProfileMinHeap {UINT64_MAX};
+  uint64_t ProfileJitTicks {}, ProfileJitBlocks {}, ProfilePublishTicks {}, ProfileCacheReadTicks {}, ProfileCacheWriteTicks {};
+  uint64_t ProfileDispatchNs {}, ProfileBlockedNs {}, ProfileYieldNs {};
+  uint64_t ProfileWaylandTicks {}, ProfileWaylandPolls {};
+  uint32_t ProfileRootPID {};
+  struct DeferredSharedFile {
+    std::shared_ptr<OpenFile> File;
+    uint64_t Offset;
+  };
+  std::map<std::weak_ptr<void>, DeferredSharedFile, std::owner_less<>> DeferredSharedFiles;
   uint32_t ViewSyncDepth {}; // nonzero while views are flushed or refreshed
   // memfd storage by mapped address, for MADV_REMOVE.
   std::map<const void*, std::weak_ptr<GuestMemoryFile>> MappedMemoryFiles;

@@ -137,7 +137,13 @@ private:
 
   void DecodeREXIfValid(int8_t ExpectedOffset = -1);
 
+#ifdef __SWITCH2__
+  // Switch 2 commits the entire decode buffer. This still covers the
+  // launcher block limit and the larger profiling configurations.
+  static constexpr size_t DefaultDecodedBufferSize = 8192;
+#else
   static constexpr size_t DefaultDecodedBufferSize = 0x10000;
+#endif
   FEXCore::X86Tables::DecodedInst* DecodedBuffer {};
   Utils::PoolBufferWithTimedRetirement<FEXCore::X86Tables::DecodedInst*, 5000, 500> PoolObject;
   size_t DecodedSize {};

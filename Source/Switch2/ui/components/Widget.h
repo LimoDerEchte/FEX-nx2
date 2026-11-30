@@ -83,12 +83,15 @@ public:
     return false;
   }
   virtual bool WantsDrag() const { return false; }
+  virtual bool UseMinimumHitSize() const { return true; }
+  virtual void OnDragStart(float X, float Y, uint64_t Now) { OnDragTo(X, Y, Now); }
   // Pointer pressed or dragged while pressed: X in du (screen). Only for WantsDrag widgets.
   virtual void OnDragTo(float X, float Y, uint64_t Now) {
     (void)X;
     (void)Y;
     (void)Now;
   }
+  virtual void OnDragEnd(float, float, uint64_t) {}
   virtual void Tick(uint64_t Now) { (void)Now; }
   virtual void Children(std::vector<Widget*>& Out) { (void)Out; }
   virtual void Draw(const Frame& F) = 0;

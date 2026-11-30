@@ -155,7 +155,7 @@ uint64_t ContextImpl::GetGuestBlockEntry(FEXCore::Core::InternalThreadState* Thr
   return InlineTail ? InlineTail->RIP : 0;
 }
 
-uint64_t ContextImpl::RestoreRIPFromHostPC(FEXCore::Core::InternalThreadState* Thread, uint64_t HostPC) {
+uint64_t ContextImpl::RestoreRIPFromHostPC(FEXCore::Core::InternalThreadState* Thread, uint64_t HostPC, bool ResumeTarget) {
   const auto Frame = Thread->CurrentFrame;
   const uint64_t BlockBegin = Frame->State.InlineJITBlockHeader;
   auto [InlineHeader, InlineTail] = GetFrameBlockInfo(Thread->CurrentFrame);
@@ -180,6 +180,13 @@ uint64_t ContextImpl::RestoreRIPFromHostPC(FEXCore::Core::InternalThreadState* T
           // We are beyond this entry, keep going forward.
           StartingHostPC += Offset.IntegerARMPC;
           StartingGuestRIP += Offset.IntegerX86RIP;
+          // Guest instructions that emit no host code of their own (a register move
+          // folded into the next operation) share a host address with the next
+          // instruction. A resume target is the start of the first of them; going on
+          // to a later one would skip the folded instruction's effect.
+          if (ResumeTarget && HostPC == StartingHostPC) {
+            break;
+          }
         } else {
           // Passed where the Host PC is at. Break now.
           break;
@@ -658,7 +665,10 @@ ContextImpl::GenerateIR(FEXCore::Core::InternalThreadState* Thread, uint64_t Gue
           Thread->OpDispatcher->_GuestOpcode(InstAddress - GuestRIP);
         }
 
-        if (GuestMemory ? TableInfo != nullptr : (Config.SMCChecks == FEXCore::Config::CONFIG_SMC_FULL || Block.ForceFullSMCDetection)) {
+        const bool ValidateCode = GuestMemory
+          ? TableInfo && GuestMemory->RequiresCodeValidation(InstAddress, DecodedInfo->InstSize)
+          : Config.SMCChecks == FEXCore::Config::CONFIG_SMC_FULL || Block.ForceFullSMCDetection;
+        if (ValidateCode) {
           auto ExistingCodePtr = reinterpret_cast<uint8_t*>(Block.Entry + BlockInstructionsLength);
           auto InstAddressReg = Thread->OpDispatcher->_EntrypointOffset(GPRSize, InstAddress - GuestRIP);
 

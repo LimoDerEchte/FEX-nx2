@@ -6,6 +6,7 @@
 #include "GuestRuntime.h"
 
 #include <switch.h>
+#include <switch2/memory/heap.h>
 
 #include <algorithm>
 #include <cstdio>
@@ -67,12 +68,14 @@ size_t HostArenaCommitLimit() {
 }
 
 std::string HostHeapReport() {
-  char Message[192];
-  std::snprintf(Message, sizeof(Message), "Heap: loader override=%d shrink rc=%#x, %llu MiB -> %llu MiB; total %llu MiB, used %llu MiB",
+  char Message[256];
+  std::snprintf(Message, sizeof(Message), "Heap: loader override=%d shrink rc=%#x, %llu MiB -> %llu MiB; total %llu MiB, used %llu MiB, allocator %llu MiB free of %llu MiB",
                 HeapState.Override, HeapState.Status, static_cast<unsigned long long>(HeapState.Original >> 20),
                 static_cast<unsigned long long>(HeapState.Kept >> 20),
                 static_cast<unsigned long long>(Info(InfoType_TotalMemorySize) >> 20),
-                static_cast<unsigned long long>(Info(InfoType_UsedMemorySize) >> 20));
+                static_cast<unsigned long long>(Info(InfoType_UsedMemorySize) >> 20),
+                static_cast<unsigned long long>(heapGetFreeSize() >> 20),
+                static_cast<unsigned long long>(heapGetTotalSize() >> 20));
   return Message;
 }
 
@@ -116,6 +119,10 @@ extern char* fake_heap_end;
 // returns the rest to the kernel so the guest arena can commit it.
 void __libnx_initheap() {
   using namespace Switch2Guest;
+  const auto Total = Info(InfoType_TotalMemorySize);
+  // Experiment: give high-memory launches more room for host allocations
+  // during package setup while retaining the old limit on smaller launches.
+  const auto Keep = Total >= (8ULL << 30) ? 3ULL << 30 : HeapKeep;
   const uint64_t HeapBase = Info(InfoType_HeapRegionAddress);
   uint64_t Addr {}, Size {};
   if (envHasHeapOverride()) {
@@ -126,11 +133,11 @@ void __libnx_initheap() {
     // end frees nothing the loader still uses.
     MemoryInfo Above {};
     u32 Page {};
-    const bool AtTop = Addr >= HeapBase && Size > HeapKeep &&
+    const bool AtTop = Addr >= HeapBase && Size > Keep &&
                        R_SUCCEEDED(svcQueryMemory(&Above, &Page, Addr + Size)) && (Above.type & 0xff) != MemType_Heap;
     if (AtTop) {
       const uint64_t Offset = Addr - HeapBase;
-      const uint64_t Target = (Offset + HeapKeep + HeapGranule - 1) & ~(HeapGranule - 1);
+      const uint64_t Target = (Offset + Keep + HeapGranule - 1) & ~(HeapGranule - 1);
       void* Out {};
       HeapState.Status = svcSetHeapSize(&Out, Target);
       if (R_SUCCEEDED(HeapState.Status)) {
@@ -139,9 +146,9 @@ void __libnx_initheap() {
       }
     }
   } else {
-    const uint64_t Total = Info(InfoType_TotalMemorySize), Used = Info(InfoType_UsedMemorySize);
+    const auto Used = Info(InfoType_UsedMemorySize);
     Size = Total > Used + HeapGranule ? (Total - Used - HeapGranule) & ~(HeapGranule - 1) : 0;
-    Size = std::min<uint64_t>(Size ? Size : 0x20000000, HeapKeep);
+    Size = std::min<uint64_t>(Size ? Size : 0x20000000, Keep);
     void* Out {};
     HeapState.Status = svcSetHeapSize(&Out, Size);
     if (R_FAILED(HeapState.Status)) diagAbortWithResult(MAKERESULT(Module_Libnx, LibnxError_HeapAllocFailed));

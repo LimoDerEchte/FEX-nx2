@@ -283,7 +283,6 @@ private:
   // Top Cache Management
   Ref GetTopWithCache_Slow();
   Ref GetOffsetTopWithCache_Slow(uint8_t Offset, bool Reverse = false);
-  Ref GetOffsetTopAddressWithCache_Slow(uint8_t Offset);
   void SetTopWithCache_Slow(Ref Value);
   Ref GetX87ValidTag_Slow(uint8_t Offset);
   // Resets fields to initial values
@@ -344,7 +343,6 @@ private:
 
   Ref FTWCached {};
   std::array<Ref, 8> TopOffsetCache {};
-  std::array<Ref, 8> TopOffsetAddressCache {};
   std::array<Ref, 8> TopValueCache {};
   std::array<StackSlot, 8> TopValidCache {};
 
@@ -371,7 +369,6 @@ inline void X87StackOptimization::InvalidateCachedRegs() {
   FlushCachedRegs();
   FTWCached = {};
   TopOffsetCache.fill(nullptr);
-  TopOffsetAddressCache.fill(nullptr);
   TopValueCache.fill(nullptr);
   TopValidCache.fill(StackSlot::UNUSED);
 }
@@ -430,17 +427,6 @@ inline Ref X87StackOptimization::GetOffsetTopWithCache_Slow(uint8_t Offset, bool
   return OffsetTop;
 }
 
-inline Ref X87StackOptimization::GetOffsetTopAddressWithCache_Slow(uint8_t Offset) {
-  if (TopOffsetAddressCache[Offset]) {
-    return TopOffsetAddressCache[Offset];
-  }
-
-  Ref OffsetRef = GetOffsetTopWithCache_Slow(Offset);
-  TopOffsetAddressCache[Offset] = IREmit->_FormContextAddress(OpSize::i64Bit, OffsetRef, 16);
-
-  return TopOffsetAddressCache[Offset];
-}
-
 inline void X87StackOptimization::SetTopWithCache_Slow(Ref Value) {
   InvalidateCachedRegs();
   TopOffsetCache[0] = Value;
@@ -469,10 +455,10 @@ inline Ref X87StackOptimization::GetX87ValidTag_Slow(uint8_t Offset) {
 }
 
 inline Ref X87StackOptimization::LoadStackValueAtOffset_Slow(uint8_t Offset) {
-  OrderedNode* TopOffsetAddress = GetOffsetTopAddressWithCache_Slow(Offset);
   auto Size = ReducedPrecisionMode ? OpSize::i64Bit : OpSize::i128Bit;
   if (!TopValueCache[Offset]) {
-    TopValueCache[Offset] = IREmit->_LoadMemFPR(Size, TopOffsetAddress, IREmit->_InlineConstant(MMBaseOffset()), Size, MemOffsetType::SXTX, 1);
+    // The physical x87 stack belongs to CPUState, outside guest virtual memory.
+    TopValueCache[Offset] = IREmit->_LoadContextFPRIndexed(GetOffsetTopWithCache_Slow(Offset), Size, MMBaseOffset(), 16);
   }
   return TopValueCache[Offset];
 }
@@ -586,7 +572,6 @@ inline void X87StackOptimization::UpdateTopForPop_Slow(bool InvalidateTag) {
   // Pop the top of the x87 stack
   GetOffsetTopWithCache_Slow(1);
   PopContainer(TopOffsetCache);
-  PopContainer(TopOffsetAddressCache);
   PopContainer(TopValueCache);
   PopContainer(FlushValuesPending);
   PopContainer(TopValidCache);
@@ -602,7 +587,6 @@ inline void X87StackOptimization::UpdateTopForPush_Slow() {
   // Push the top of the x87 stack
   GetOffsetTopWithCache_Slow(1, true);
   PushContainer(TopOffsetCache);
-  PushContainer(TopOffsetAddressCache);
   PushContainer(TopValueCache);
   PushContainer(FlushValuesPending);
   PushContainer(TopValidCache);
@@ -618,8 +602,7 @@ void X87StackOptimization::FlushCachedRegs() {
   auto Size = ReducedPrecisionMode ? OpSize::i64Bit : OpSize::i128Bit;
   for (size_t i = 0; i < FlushValuesPending.size(); i++) {
     if (FlushValuesPending[i]) {
-      OrderedNode* TopOffsetAddress = GetOffsetTopAddressWithCache_Slow(i);
-      IREmit->_StoreMemFPR(Size, TopValueCache[i], TopOffsetAddress, IREmit->_InlineConstant(MMBaseOffset()), Size, MemOffsetType::SXTX, 1);
+      IREmit->_StoreContextFPRIndexed(TopValueCache[i], GetOffsetTopWithCache_Slow(i), Size, MMBaseOffset(), 16);
       // store
       FlushValuesPending[i] = false;
     }

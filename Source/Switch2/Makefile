@@ -99,7 +99,7 @@ UI_COMMON := platform/common/Log platform/common/Names render/vulkan/Target rend
   input/InputModes input/Focus input/Interaction components/Basic components/Chrome components/Controls components/Modals components/Progress screens/gallery \
   components/Rows components/LicenseModal Storage PathUtil Json RootfsIndex SettingsSchema LicenseStore FileBrowser screens/home screens/settings screens/filepicker \
   components/Tiles components/Terminal TerminalGrid TerminalKeys FtpModel InstallModel RootfsSelection screens/ftp screens/rootfs_setup screens/install screens/shell \
-  App RootfsState
+  desktop/DesktopScreen desktop/DesktopApps desktop/DesktopIcon App RootfsState
 UI_SW2_SRCS := $(UI_COMMON) platform/switch2/Switch2Platform platform/switch2/Switch2AppInit
 UI_HOST_SRCS := $(UI_COMMON) platform/host/HostPlatform platform/host/PngWriter backend/FakeBackend
 UI_SW2_OBJS := $(addprefix $(UI_SW2)/,$(addsuffix .o,$(UI_SW2_SRCS))) $(UI_SW2)/UiProbe.o $(UI_SW2)/UiProbeSwitch2Main.o
@@ -112,7 +112,7 @@ $(UI_GEN)/ui_%.h: $(UI_DIR)/render/shaders/ui.%
 	glslangValidator -V --quiet --vn ui_$* -o $@ $<
 
 # Console objects.
-UI_SW2_INC := $(UI_INC) -Iruntime/process -I$(PORTLIBS)/include/freetype2 -I$(PORTLIBS)/include/harfbuzz $(UI_DEFS)
+UI_SW2_INC := $(UI_INC) -Iruntime/process -I$(PORTLIBS)/include/freetype2 -I$(PORTLIBS)/include/harfbuzz -I$(PORTLIBS)/include/libpng16 $(UI_DEFS)
 $(UI_SW2)/%.o: $(UI_DIR)/%.cpp Makefile $(UI_SHADERS)
 	@mkdir -p $(@D)
 	$(CXX) $(CPPFLAGS) $(CXXFLAGS) $(UI_SW2_INC) -MMD -MP -c $< -o $@
@@ -132,8 +132,8 @@ ui-probe: $(UIPROBE).nro
 
 # Host objects (system Vulkan loader, FreeType and zlib).
 HOST_CXX ?= c++
-UI_HOST_FLAGS := -std=gnu++20 -O2 -g -Wall -Wextra -fno-exceptions $(UI_INC) $(UI_DEFS) $(shell pkg-config --cflags freetype2 harfbuzz)
-UI_HOST_LIBS = $$(pkg-config --libs freetype2 harfbuzz vulkan zlib)
+UI_HOST_FLAGS := -std=gnu++20 -O2 -g -Wall -Wextra -fno-exceptions $(UI_INC) $(UI_DEFS) $(shell pkg-config --cflags freetype2 harfbuzz libpng)
+UI_HOST_LIBS = $$(pkg-config --libs freetype2 harfbuzz vulkan libpng zlib)
 $(UI_HOST)/%.o: $(UI_DIR)/%.cpp Makefile $(UI_SHADERS)
 	@mkdir -p $(@D)
 	$(HOST_CXX) $(UI_HOST_FLAGS) -MMD -MP -c $< -o $@
@@ -593,13 +593,13 @@ $(BUILD)/guest-memory-file-test: tests/unit/GuestMemoryFileTest.cpp GuestMemoryF
 	$(HOST_CXX) -std=c++20 -Wall -Wextra -Werror $(INC) $< -o $@
 
 $(BUILD)/guest-address-space-test: tests/unit/AddressSpaceTest.cpp CheckedGuestMemory.h GuestAddressSpace.h GuestArena.h GuestElf.h GuestFutex.h $(ROOT)/FEXCore/include/FEXCore/Core/GuestMemory.h | $(BUILD)
-	$(HOST_CXX) -std=c++20 -Wall -Wextra -Werror $(INC) -I$(ROOT)/FEXCore/include $< -o $@
+	$(HOST_CXX) -std=c++20 -Wall -Wextra -Werror $(INC) -isystem $(ROOT)/FEXCore/include $< -o $@
 
 check-guest-elf: $(BUILD)/guest-image-test $(BUILD)/fex-hello.elf $(DYNAMIC_DIR)/games/dynamic-demo.elf $(DYNAMIC_DIR)/rootfs/lib/ld-fex-demo-x86-64.so.2
 	$^
 
 $(BUILD)/guest-image-test: tests/unit/GuestImageTest.cpp runtime/GuestElf.cpp runtime/memory/GuestMemoryView.cpp GuestMemoryView.h GuestElf.h GuestArena.h GuestFutex.h CheckedGuestMemory.h GuestAddressSpace.h $(ROOT)/FEXCore/include/FEXCore/Core/GuestMemory.h | $(BUILD)
-	$(HOST_CXX) -std=c++20 -Wall -Wextra -Werror $(INC) -I$(ROOT)/FEXCore/include $(filter %.cpp,$^) -o $@
+	$(HOST_CXX) -std=c++20 -Wall -Wextra -Werror $(INC) -isystem $(ROOT)/FEXCore/include $(filter %.cpp,$^) -o $@
 
 # Populate with `make debian-sysroot` (Debian 12 amd64 packages).
 DEBIAN_ROOT ?= $(abspath $(BUILD)/debian-sysroot)
@@ -630,9 +630,9 @@ FILESYSTEM_TEST_DIR ?= $(BUILD)/guest/sd
 # Stages only test programs, sidecars and helper scripts into
 # $(FILESYSTEM_TEST_DIR)/fex/games: nothing that would overwrite the installed
 # Ubuntu RootFS. The folder is removed first so stale files disappear.
-filesystem-runtime: $(BUILD)/op-bench-debian.elf $(BUILD)/final-pass-suite-debian.elf $(BUILD)/thread-ipc-debian.elf $(BUILD)/glibc-probe-debian.elf $(BUILD)/process-probe-debian.elf $(BUILD)/filesystem-probe-debian.elf $(BUILD)/fs-suite-debian.elf $(BUILD)/name-limit-debian.elf $(BUILD)/proc-suite-debian.elf $(BUILD)/process-acceptance-debian.elf $(BUILD)/comm-suite-debian.elf $(BUILD)/comm-acceptance-debian.elf $(BUILD)/container-suite-debian.elf $(BUILD)/container-acceptance-debian.elf $(BUILD)/pty-suite-debian.elf $(BUILD)/thread-suite-debian.elf $(BUILD)/kernel-files-suite-debian.elf $(BUILD)/non-pie-suite.elf $(BUILD)/non-pie-suite-static.elf
+filesystem-runtime: $(BUILD)/op-bench-debian.elf $(BUILD)/final-pass-suite-debian.elf $(BUILD)/thread-ipc-debian.elf $(BUILD)/glibc-probe-debian.elf $(BUILD)/process-probe-debian.elf $(BUILD)/filesystem-probe-debian.elf $(BUILD)/fs-suite-debian.elf $(BUILD)/name-limit-debian.elf $(BUILD)/proc-suite-debian.elf $(BUILD)/process-acceptance-debian.elf $(BUILD)/comm-suite-debian.elf $(BUILD)/comm-acceptance-debian.elf $(BUILD)/container-suite-debian.elf $(BUILD)/container-acceptance-debian.elf $(BUILD)/pty-suite-debian.elf $(BUILD)/thread-suite-debian.elf $(BUILD)/kernel-files-suite-debian.elf $(BUILD)/non-pie-suite.elf $(BUILD)/non-pie-suite-static.elf $(BUILD)/wayland-color-probe-guest.elf
 	rm -rf "$(FILESYSTEM_TEST_DIR)/fex"
-	python3 tools/StageDebian.py --games "$(DEBIAN_ROOT)" "$(FILESYSTEM_TEST_DIR)" $(wordlist 3,5,$^) --filesystem-probe $(word 6,$^) --fs-suite $(word 7,$^) --name-limit-probe $(word 8,$^) --proc-suite $(word 9,$^) --process-acceptance $(word 10,$^) --comm-suite $(word 11,$^) --comm-acceptance $(word 12,$^) --container-suite $(word 13,$^) --container-acceptance $(word 14,$^) --pty-suite $(word 15,$^) --thread-suite $(word 16,$^) --op-bench $(word 1,$^) --final-pass-suite $(word 2,$^) --kernel-files-suite $(word 17,$^) --non-pie-suite $(word 18,$^) --non-pie-suite-static $(word 19,$^)
+	python3 tools/StageDebian.py --games "$(DEBIAN_ROOT)" "$(FILESYSTEM_TEST_DIR)" $(wordlist 3,5,$^) --filesystem-probe $(word 6,$^) --fs-suite $(word 7,$^) --name-limit-probe $(word 8,$^) --proc-suite $(word 9,$^) --process-acceptance $(word 10,$^) --comm-suite $(word 11,$^) --comm-acceptance $(word 12,$^) --container-suite $(word 13,$^) --container-acceptance $(word 14,$^) --pty-suite $(word 15,$^) --thread-suite $(word 16,$^) --op-bench $(word 1,$^) --final-pass-suite $(word 2,$^) --kernel-files-suite $(word 17,$^) --non-pie-suite $(word 18,$^) --non-pie-suite-static $(word 19,$^) --display-suite $(word 20,$^)
 
 # Filesystem compatibility suite: the Debian guest ELF and a native reference
 # run on the host kernel, as the current user and, where user namespaces
@@ -1116,3 +1116,144 @@ check-rootfs-install: $(BUILD)/guest-rootfs-install-test tools/CheckRootfsInstal
 .PHONY: check-nro-assets
 check-nro-assets:
 	python3 -I tools/CheckNroAssets.py $(BUILD)/guest/fex-switch2-guest.nro $(UI_DIR)/assets
+
+# The first desktop run uses the shelved native libwayland transport and SHM compositor.
+.PHONY: display-deps
+display-deps:
+	python3 -I ThirdParty/display/Build.py "$(abspath $(BUILD))/deps" "$(DEVKITPRO)"
+
+XDG_SHELL_XML ?= $(BUILD)/deps/src/wayland-protocols-1.48/stable/xdg-shell/xdg-shell.xml
+WAYLAND_CLIENT_LIB ?= $(shell pkg-config --variable=libdir wayland-client)/libwayland-client.so.0
+WAYLAND_GEN := $(BUILD)/wayland-probe
+
+$(WAYLAND_GEN)/xdg-shell-client-protocol.h: $(XDG_SHELL_XML)
+	mkdir -p $(@D)
+	wayland-scanner client-header "$(XDG_SHELL_XML)" $@
+
+$(WAYLAND_GEN)/xdg-shell-protocol.c: $(XDG_SHELL_XML)
+	mkdir -p $(@D)
+	wayland-scanner private-code "$(XDG_SHELL_XML)" $@
+
+WAYLAND_TEXT_XML := $(BUILD)/deps/src/wayland-protocols-1.48/unstable/text-input/text-input-unstable-v3.xml
+$(WAYLAND_GEN)/text-input-client-protocol.h: $(WAYLAND_TEXT_XML)
+	mkdir -p $(@D)
+	wayland-scanner client-header "$<" $@
+
+$(WAYLAND_GEN)/text-input.o: $(WAYLAND_TEXT_XML)
+	mkdir -p $(@D)
+	wayland-scanner private-code "$<" $(WAYLAND_GEN)/text-input-protocol.c
+	$(HOST_X86_CC) -m64 -march=x86-64 -fPIE -c $(WAYLAND_GEN)/text-input-protocol.c -o $@
+
+$(WAYLAND_GEN)/color.o: tests/guest/WaylandColorProbe.c $(WAYLAND_GEN)/xdg-shell-client-protocol.h $(WAYLAND_GEN)/text-input-client-protocol.h
+	$(HOST_X86_CC) -m64 -march=x86-64 -std=gnu11 -O2 -fPIE -Wall -Wextra -Werror -I$(WAYLAND_GEN) -c $< -o $@
+
+$(WAYLAND_GEN)/xdg.o: $(WAYLAND_GEN)/xdg-shell-protocol.c
+	$(HOST_X86_CC) -m64 -march=x86-64 -fPIE -c $< -o $@
+
+$(BUILD)/wayland-color-probe-guest.elf: $(WAYLAND_GEN)/color.o $(WAYLAND_GEN)/xdg.o $(WAYLAND_GEN)/text-input.o $(DEBIAN_CRT)/Scrt1.o $(DEBIAN_CRT)/crti.o $(DEBIAN_CRT)/crtn.o
+	$(HOST_X86_LD) -m elf_x86_64 -pie --dynamic-linker /lib64/ld-linux-x86-64.so.2 --allow-shlib-undefined \
+		"$(DEBIAN_CRT)/Scrt1.o" "$(DEBIAN_CRT)/crti.o" $(filter $(WAYLAND_GEN)/%.o,$^) "$(WAYLAND_CLIENT_LIB)" "$(DEBIAN_LIBS)/libc.so.6" "$(DEBIAN_CRT)/crtn.o" -o $@
+
+WAYLAND_SOURCE := $(BUILD)/deps/src/wayland-1.26.0/src
+WAYLAND_SERVER_GEN := $(BUILD)/guest/wayland
+WLR_SOURCE := $(BUILD)/deps/src/wlroots-0.20.2
+WLR_TEST_SOURCES := $(shell cat ThirdParty/display/WlrootsSources.txt)
+WLR_TEST_PROTOCOLS := xdg-shell xdg-activation-v1 xdg-toplevel-icon-v1 text-input-unstable-v3 viewporter fractional-scale-v1 xdg-decoration-unstable-v1
+WAYLAND_TEST_C := $(addprefix $(WAYLAND_SOURCE)/,wayland-server.c connection.c wayland-util.c) \
+	$(WAYLAND_SERVER_GEN)/wayland-protocol.c $(addprefix $(WAYLAND_SERVER_GEN)/wlr-,$(addsuffix -protocol.c,$(WLR_TEST_PROTOCOLS))) \
+	$(addprefix $(WLR_SOURCE)/,$(WLR_TEST_SOURCES)) \
+	desktop/wayland/OunceWaylandLoop.c desktop/wayland/OunceWaylandOS.c desktop/wayland/WaylandWindow.c
+WAYLAND_TEST_OBJS := $(addprefix $(WAYLAND_GEN)/host-,$(notdir $(WAYLAND_TEST_C:.c=.o)))
+$(foreach source,$(WAYLAND_TEST_C),$(eval $(WAYLAND_GEN)/host-$(notdir $(source:.c=.o)): $(source)))
+
+$(WAYLAND_TEST_OBJS): $(WAYLAND_SERVER_GEN)/wayland-server-protocol.h
+	mkdir -p $(@D)
+	$(HOST_X86_CC) -std=gnu11 -O2 -ffunction-sections -fdata-sections -D__SWITCH2__ \
+		-DWLR_USE_UNSTABLE -DWLR_PRIVATE= -I$(WLR_SOURCE)/include -I$(BUILD)/deps/ounce/include \
+		$$(pkg-config --cflags pixman-1 xkbcommon libdrm) \
+		-I$(WAYLAND_SOURCE) -I$(WAYLAND_SERVER_GEN) -Idesktop/wayland -Iruntime/display -c $(filter %.c,$^) -o $@
+
+$(WAYLAND_GEN)/host-WaylandWindow.o: $(BUILD)/deps/ounce/include/fex-keymap.inc desktop/wayland/WaylandWindow.h
+
+$(WAYLAND_GEN)/first-client: desktop/tests/WaylandFirstClientTest.cpp $(WAYLAND_TEST_OBJS)
+	$(HOST_CXX) -std=gnu++20 -O2 -ffunction-sections -fdata-sections $(INC) \
+		-I$(WAYLAND_SOURCE) -I$(WAYLAND_SERVER_GEN) -Idesktop/wayland -Iruntime/display \
+		$^ -Wl,--gc-sections $$(pkg-config --libs libffi pixman-1 xkbcommon) -o $@
+
+.PHONY: check-display-suite-native check-wayland-first-client
+check-display-suite-native: $(WAYLAND_GEN)/first-client $(BUILD)/wayland-color-probe-guest.elf
+	$(WAYLAND_GEN)/first-client "$(abspath $(BUILD)/wayland-color-probe-guest.elf)" --suite
+
+XCB_TEST_CORE := $(addprefix $(BUILD)/deps/src/libxcb-1.17.0/src/,xcb_conn.c xcb_in.c xcb_out.c xcb_ext.c xcb_xid.c xcb_list.c)
+XCB_TEST_PROTOCOLS := $(addprefix $(BUILD)/deps/xcb/xcb/,xproto.c bigreq.c xc_misc.c)
+.PHONY: check-xcb-transport
+check-xcb-transport:
+	$(HOST_X86_CC) -std=gnu11 -O2 -pthread -DHAVE_SENDMSG=0 -DUSE_POLL=1 -DXCB_QUEUE_BUFFER_SIZE=16384 -DIOV_MAX=1024 \
+		-include ThirdParty/display/xcb-compat/XcbIo.h -Idesktop/wayland -I$(BUILD)/deps/xcb -I$(BUILD)/deps/xcb/xcb \
+		desktop/tests/XcbTransportTest.c desktop/wayland/XcbTransport.c $(XCB_TEST_CORE) $(XCB_TEST_PROTOCOLS) -o $(BUILD)/xcb-transport-test
+	$(BUILD)/xcb-transport-test
+
+check-wayland-first-client: $(WAYLAND_GEN)/first-client $(BUILD)/wayland-color-probe-guest.elf
+	$< "$(abspath $(BUILD)/wayland-color-probe-guest.elf)"
+	$< "$(abspath $(BUILD)/wayland-color-probe-guest.elf)" --desktop
+	$< "$(abspath $(BUILD)/wayland-color-probe-guest.elf)" --desktop-keyboard
+	$< "$(abspath $(BUILD)/wayland-color-probe-guest.elf)" --workspace
+
+GTK_BUILDER_TOOL ?= /usr/bin/gtk-builder-tool
+GTK_GUEST_ROOT ?= $(BUILD)/rootfs-real/sd2/fex/rootfs
+.PHONY: stage-runtime-profile stage-runtime-profile-5000 stage-runtime-profile-middle stage-runtime-profile-final
+stage-runtime-profile: $(GTK_GUEST_ROOT)/usr/bin/bash
+	mkdir -p $(FILESYSTEM_TEST_DIR)/fex/games
+	cp $< $(FILESYSTEM_TEST_DIR)/fex/games/profile-localedef.elf
+	cp tests/guest/LocaledefProfile.args $(FILESYSTEM_TEST_DIR)/fex/games/profile-localedef.elf.args
+	truncate -s 0 $(FILESYSTEM_TEST_DIR)/fex/games/profile-localedef.elf.profile
+
+stage-runtime-profile-5000: stage-runtime-profile
+	printf '%s\n' 5000 > $(FILESYSTEM_TEST_DIR)/fex/games/profile-localedef.elf.profile
+
+$(BUILD)/memcmp-profile.o: tests/guest/MemcmpProfile.c | $(BUILD)
+	$(HOST_X86_CC) -m64 -march=x86-64 -O2 -fPIE -fno-builtin-memcmp -Wall -Wextra -Werror -c $< -o $@
+
+$(BUILD)/memcmp-profile-debian.elf: $(BUILD)/memcmp-profile.o $(DEBIAN_CRT)/Scrt1.o $(DEBIAN_CRT)/crti.o $(DEBIAN_CRT)/crtn.o $(DEBIAN_LIBS)/libc.so.6
+	$(HOST_X86_LD) -m elf_x86_64 -pie --dynamic-linker /lib64/ld-linux-x86-64.so.2 -rpath-link "$(DEBIAN_LIBS)" \
+		"$(DEBIAN_CRT)/Scrt1.o" "$(DEBIAN_CRT)/crti.o" $< "$(DEBIAN_LIBS)/libc.so.6" "$(DEBIAN_CRT)/crtn.o" -o $@
+
+stage-runtime-profile-middle: stage-runtime-profile-final
+	printf '%s\n' 256 > $(FILESYSTEM_TEST_DIR)/fex/games/profile-localedef.elf.profile
+
+stage-runtime-profile-final: stage-runtime-profile $(BUILD)/memcmp-profile-debian.elf
+	cp $(BUILD)/memcmp-profile-debian.elf $(FILESYSTEM_TEST_DIR)/fex/games/profile-memcmp.elf
+	printf '%s\n' 64 > $(FILESYSTEM_TEST_DIR)/fex/games/profile-memcmp.elf.profile
+
+.PHONY: check-wayland-gtk stage-wayland-gtk stage-wayland-gtk-profile
+check-wayland-gtk: $(WAYLAND_GEN)/first-client
+	$< "$(GTK_BUILDER_TOOL)" --gtk "$(abspath tests/guest/display/WaylandGtk.ui)"
+
+stage-wayland-gtk: $(GTK_GUEST_ROOT)/usr/bin/gtk-builder-tool
+	mkdir -p $(FILESYSTEM_TEST_DIR)/fex/games
+	cp $< $(FILESYSTEM_TEST_DIR)/fex/games/gtk-builder-tool.elf
+	cp tests/guest/display/WaylandGtk.args $(FILESYSTEM_TEST_DIR)/fex/games/gtk-builder-tool.elf.args
+	cp tests/guest/display/WaylandGtk.ui $(FILESYSTEM_TEST_DIR)/fex/games/wayland-gtk.ui
+
+stage-wayland-gtk-profile: stage-wayland-gtk
+	printf '%s\n' 64 > $(FILESYSTEM_TEST_DIR)/fex/games/gtk-builder-tool.elf.profile
+
+# Native desktop entry and PNG/SVG icon checks, using the same pinned renderer as the NRO.
+DESKTOP_SVG_SOURCE := $(BUILD)/deps/src/lunasvg-3.5.0
+DESKTOP_SVG_HOST := $(BUILD)/desktop-icons-native
+$(DESKTOP_SVG_HOST)/liblunasvg.a: $(DESKTOP_SVG_SOURCE)/.fex-patched Makefile
+	cmake -S $(DESKTOP_SVG_SOURCE) -B $(DESKTOP_SVG_HOST) -G Ninja -DCMAKE_BUILD_TYPE=Release \
+		-DCMAKE_C_COMPILER="$(HOST_X86_CC)" -DCMAKE_CXX_COMPILER="$(HOST_CXX)" \
+		-DLUNASVG_BUILD_EXAMPLES=OFF -DLUNASVG_DISABLE_LOAD_SYSTEM_FONTS=ON -DPLUTOVG_DISABLE_FONT_FACE_CACHE_LOAD=ON
+	cmake --build $(DESKTOP_SVG_HOST) --target lunasvg --parallel 6
+	touch $@
+
+$(BUILD)/desktop-icons-test: desktop/tests/IconsTest.cpp $(UI_DIR)/desktop/DesktopApps.cpp \
+	$(UI_DIR)/desktop/DesktopIcon.cpp $(UI_DIR)/desktop/DesktopApps.h $(UI_DIR)/desktop/DesktopIcon.h $(DESKTOP_SVG_HOST)/liblunasvg.a
+	$(HOST_CXX) $(UI_HOST_FLAGS) -DFEX_DESKTOP_SVG -DLUNASVG_BUILD_STATIC -I$(DESKTOP_SVG_SOURCE)/include \
+		$(filter %.cpp,$^) $(DESKTOP_SVG_HOST)/liblunasvg.a $(DESKTOP_SVG_HOST)/plutovg/libplutovg.a \
+		$$(pkg-config --libs libpng) -o $@
+
+.PHONY: check-desktop-icons
+check-desktop-icons: $(BUILD)/desktop-icons-test
+	$<

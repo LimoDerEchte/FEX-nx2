@@ -1,0 +1,188 @@
+--- a/src/connection.c
++++ b/src/connection.c
+@@ -26,7 +26,7 @@
+ 
+ #define _GNU_SOURCE
+ 
+-#include "../config.h"
++#include "config.h"
+ 
+ #include <math.h>
+ #include <stdlib.h>
+@@ -34,7 +34,9 @@
+ #include <string.h>
+ #include <stdio.h>
+ #include <errno.h>
++#ifndef __SWITCH2__
+ #include <sys/uio.h>
++#endif
+ #include <fcntl.h>
+ #include <unistd.h>
+ #include <sys/types.h>
+--- a/src/wayland-server.c
++++ b/src/wayland-server.c
+@@ -35,12 +35,17 @@
+ #include <string.h>
+ #include <unistd.h>
+ #include <sys/socket.h>
++#ifndef __SWITCH2__
+ #include <sys/un.h>
+-#include <dlfcn.h>
++#endif
+ #include <sys/time.h>
+ #include <fcntl.h>
++#ifndef __SWITCH2__
+ #include <sys/eventfd.h>
++#endif
++#ifndef __SWITCH2__
+ #include <sys/file.h>
++#endif
+ #include <sys/stat.h>
+ 
+ #include "wayland-util.h"
+@@ -49,6 +54,7 @@
+ #include "wayland-server.h"
+ #include "wayland-os.h"
+ 
++#ifndef __SWITCH2__
+ /* This is the size of the char array in struct sock_addr_un.
+  * No Wayland socket can be created with a path longer than this,
+  * including the null terminator.
+@@ -70,6 +76,8 @@
+ 	char *display_name;
+ };
+ 
++#endif
++
+ struct wl_client {
+ 	struct wl_connection *connection;
+ 	struct wl_event_source *source;
+@@ -1252,6 +1260,7 @@
+ 	return 0;
+ }
+ 
++#ifndef __SWITCH2__
+ static int
+ handle_display_terminate(int fd, uint32_t mask, void *data) {
+ 	uint64_t term_event;
+@@ -1262,6 +1271,8 @@
+ 	return 0;
+ }
+ 
++#endif
++
+ /** Create Wayland display object.
+  *
+  * \return The Wayland display object. Null if failed to create
+@@ -1303,6 +1314,7 @@
+ 		return NULL;
+ 	}
+ 
++#ifndef __SWITCH2__
+ 	display->terminate_efd = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
+ 	if (display->terminate_efd < 0)
+ 		goto err_eventfd;
+@@ -1316,6 +1328,8 @@
+ 	if (display->term_source == NULL)
+ 		goto err_term_source;
+ 
++#endif
++
+ 	wl_list_init(&display->global_list);
+ 	wl_list_init(&display->socket_list);
+ 	wl_list_init(&display->client_list);
+@@ -1336,14 +1350,19 @@
+ 
+ 	return display;
+ 
++#ifndef __SWITCH2__
+ err_term_source:
+ 	close(display->terminate_efd);
+ err_eventfd:
+ 	wl_event_loop_destroy(display->loop);
+ 	free(display);
+ 	return NULL;
++#endif
++
++
+ }
+ 
++#ifndef __SWITCH2__
+ static void
+ wl_socket_destroy(struct wl_socket *s)
+ {
+@@ -1378,6 +1397,8 @@
+ 	return s;
+ }
+ 
++#endif
++
+ /** Destroy Wayland display object.
+  *
+  * \param display The Wayland display object which should be destroyed.
+@@ -1394,11 +1415,15 @@
+ WL_EXPORT void
+ wl_display_destroy(struct wl_display *display)
+ {
++#ifndef __SWITCH2__
+ 	struct wl_socket *s, *next;
++#endif
++
+ 	struct wl_global *global, *gnext;
+ 
+ 	wl_priv_signal_final_emit(&display->destroy_signal, display);
+ 
++#ifndef __SWITCH2__
+ 	wl_list_for_each_safe(s, next, &display->socket_list, link) {
+ 		wl_socket_destroy(s);
+ 	}
+@@ -1406,6 +1431,8 @@
+ 	close(display->terminate_efd);
+ 	wl_event_source_remove(display->term_source);
+ 
++#endif
++
+ 	wl_event_loop_destroy(display->loop);
+ 
+ 	wl_list_for_each_safe(global, gnext, &display->global_list, link)
+@@ -1721,14 +1748,13 @@
+ WL_EXPORT void
+ wl_display_terminate(struct wl_display *display)
+ {
+-	int ret;
+-	uint64_t terminate = 1;
+-
+ 	display->run = false;
+-
+-	ret = write(display->terminate_efd, &terminate, sizeof(terminate));
++#ifndef __SWITCH2__
++	uint64_t terminate = 1;
++	int ret = write(display->terminate_efd, &terminate, sizeof(terminate));
+ 	if (ret < 0 && errno != EAGAIN)
+ 		wl_abort("Write failed at shutdown\n");
++#endif
+ }
+ 
+ WL_EXPORT void
+@@ -1831,6 +1857,7 @@
+ 	display->max_buffer_size = max_buffer_size;
+ }
+ 
++#ifndef __SWITCH2__
+ static int
+ socket_data(int fd, uint32_t mask, void *data)
+ {
+@@ -2169,6 +2196,13 @@
+ 	return 0;
+ }
+ 
++#else
++WL_EXPORT const char *wl_display_add_socket_auto(struct wl_display *display) { (void)display; errno = ENOTSUP; return NULL; }
++WL_EXPORT int wl_display_add_socket(struct wl_display *display, const char *name) { (void)display; (void)name; errno = ENOTSUP; return -1; }
++WL_EXPORT int wl_display_add_socket_fd(struct wl_display *display, int fd) { (void)display; (void)fd; errno = ENOTSUP; return -1; }
++WL_EXPORT int wl_display_remove_socket_fd(struct wl_display *display, int fd) { (void)display; (void)fd; errno = ENOTSUP; return -1; }
++#endif
++
+ WL_EXPORT void
+ wl_display_add_destroy_listener(struct wl_display *display,
+ 				struct wl_listener *listener)

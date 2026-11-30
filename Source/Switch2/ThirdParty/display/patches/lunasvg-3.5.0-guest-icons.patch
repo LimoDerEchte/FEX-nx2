@@ -1,0 +1,25 @@
+--- a/source/svgelement.cpp
++++ b/source/svgelement.cpp
+@@ -897,18 +897,10 @@
+     newState.endGroup(blendInfo);
+ }
+ 
+-static Bitmap loadImageResource(const std::string& href)
+-{
+-    if(href.compare(0, 5, "data:") == 0) {
+-        std::string_view input(href);
+-        auto index = input.find(',', 5);
+-        if(index == std::string_view::npos)
+-            return Bitmap();
+-        input.remove_prefix(index + 1);
+-        return plutovg_surface_load_from_image_base64(input.data(), input.length());
+-    }
+-
+-    return plutovg_surface_load_from_image_file(href.data());
++static Bitmap loadImageResource(const std::string&)
++{
++    // Guest icon documents must not load host files or decode embedded raster data.
++    return Bitmap();
+ }
+ 
+ void SVGImageElement::parseAttribute(PropertyID id, const std::string& value)

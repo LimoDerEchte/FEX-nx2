@@ -204,7 +204,7 @@ void ConfirmDialog::Draw(const Frame& Fr) {
       Lines.push_back(Cur);
   }
   const float TitleH = F.Dc.F.LineHeightPx(cstyles::ModalTitle, S) / S, BodyH = F.Dc.F.LineHeightPx(styles::Body, S) / S;
-  const float SumLineH = F.Dc.F.LineHeightPx(styles::MonoLog, S) / S;
+  const float SumLineH = std::max(DrawSummaryIcon ? 24.0f : 0.0f, F.Dc.F.LineHeightPx(styles::MonoLog, S) / S);
   const float SumH = Summary.empty() ? 0 : float(Summary.size()) * SumLineH + 28 + 16;
   const float H = 28 + TitleH + 12 + float(Lines.size()) * (BodyH + 4) + SumH + 20 + 48 + 28;
   Dialog = Rect {(ScreenW - W) / 2, std::round((ScreenH - H) / 2), W, H};
@@ -233,8 +233,13 @@ void ConfirmDialog::Draw(const Frame& Fr) {
     const Rect Box = F.Box(Dialog.X + 28, Y, TextW, float(Summary.size()) * SumLineH + 28);
     F.Dc.R.FillRoundRect(Box, 12 * S, Opacity(F.T().LogBg, K));
     F.Dc.R.StrokeRoundRect(Box, 12 * S, float(HairlinePx(S)), Opacity(F.T().Divider, K));
-    for (size_t I = 0; I < Summary.size(); ++I)
-      F.Text(styles::MonoLog, F.Dc.F.Fit(styles::MonoLog, Summary[I], S, (TextW - 32) * S, Ellipsis::End), Dialog.X + 28 + 16, Y + 14 + float(I) * SumLineH, SumLineH, Opacity(F.T().TextField, K));
+    for (size_t I = 0; I < Summary.size(); ++I) {
+      const float Top = Y + 14 + float(I) * SumLineH;
+      const float Inset = DrawSummaryIcon ? 28 : 0;
+      if (DrawSummaryIcon) DrawSummaryIcon(F, {Dialog.X + 44, Top + (SumLineH - 20) / 2, 20, 20}, I);
+      F.Text(styles::MonoLog, F.Dc.F.Fit(styles::MonoLog, Summary[I], S, (TextW - 32 - Inset) * S, Ellipsis::End),
+             Dialog.X + 44 + Inset, Top, SumLineH, Opacity(F.T().TextField, K));
+    }
   }
   Cancel.Draw(F);
   Confirm.Draw(F);

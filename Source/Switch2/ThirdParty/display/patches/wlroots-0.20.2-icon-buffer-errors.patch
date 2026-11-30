@@ -1,0 +1,21 @@
+--- a/types/wlr_xdg_toplevel_icon_v1.c
++++ b/types/wlr_xdg_toplevel_icon_v1.c
+@@ -69,7 +69,7 @@
+ 	const char *bad_buffer_msg = NULL;
+ 
+ 	struct wlr_shm_attributes shm_attribs;
+-	if (!wlr_buffer_get_shm(buffer, &shm_attribs)) {
++	if (!buffer || !wlr_buffer_get_shm(buffer, &shm_attribs)) {
+ 		bad_buffer_msg = "not backed by wl_shm";
+ 	} else if (buffer->width != buffer->height) {
+ 		bad_buffer_msg = "not square";
+@@ -93,7 +93,9 @@
+ 
+ 	icon_buffer = calloc(1, sizeof(*icon_buffer));
+ 	if (icon_buffer == NULL) {
++		wlr_buffer_unlock(buffer);
+ 		wl_resource_post_no_memory(resource);
++		return;
+ 	}
+ 
+ 	icon_buffer->buffer = buffer;

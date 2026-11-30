@@ -7,7 +7,10 @@
 #include <FEXCore/Utils/LogManager.h>
 #include <FEXCore/Utils/MathUtils.h>
 
-#if !defined(_WIN32) && !defined(__SWITCH2__)
+#if defined(__SWITCH2__)
+#include <FEXCore/Utils/Switch2/GuestTrace.h>
+#include <atomic>
+#elif !defined(_WIN32)
 #include <FEXCore/Utils/PrctlUtils.h>
 #endif
 
@@ -20,20 +23,40 @@ namespace FEXCore::CPU {
 #ifdef __SWITCH2__
 // The JIT staging and executable views use separate physical memory.
 static constexpr size_t INITIAL_CODE_SIZE = 1024 * 1024;
+static std::atomic<size_t> LiveCodeBufferBytes {};
+static std::atomic<size_t> CodeBuffersCreated {};
+static std::atomic<size_t> CodeBuffersClosed {};
+// Limit rollover allocations while multiple desktop processes are compiling.
+static constexpr size_t MAX_CODE_SIZE = 32 * 1024 * 1024;
+
 #else
 static constexpr size_t INITIAL_CODE_SIZE = 1024 * 1024 * 16;
-#endif
 // We don't want to move above 128MB atm because that means we will have to encode longer jumps
 static constexpr size_t MAX_CODE_SIZE = 1024 * 1024 * 128;
+#endif
 
 CodeBuffer::CodeBuffer(size_t Size, bool ShouldBeNamed)
   : AllocatedSize(Size) {
 #ifdef __SWITCH2__
-  const Result Status = ExecutableMemory.Create(Size);
+  constexpr Result OutOfMemory = MAKERESULT(Module_Libnx, LibnxError_OutOfMemory);
+  Result Status = ExecutableMemory.Create(AllocatedSize);
+  // The current code buffer must stay mapped during rollover. If the
+  // allocator cannot fit the new buffer, keep a smaller translation cache.
+  while (Status == OutOfMemory && AllocatedSize > INITIAL_CODE_SIZE) {
+    AllocatedSize /= 2;
+    Status = ExecutableMemory.Create(AllocatedSize);
+  }
   if (R_FAILED(Status)) {
-    LogMan::Msg::EFmt("Failed to allocate Switch 2 code cache: {:#x}", Status);
+    LogMan::Msg::EFmt("Failed to allocate Switch 2 code cache: {:#x}, requested {} bytes, last attempt {} bytes, live {} bytes, created {}, closed {}",
+                      Status, Size, AllocatedSize, LiveCodeBufferBytes.load(), CodeBuffersCreated.load(), CodeBuffersClosed.load());
     std::abort();
   }
+  if (AllocatedSize != Size) {
+    LogMan::Msg::EFmt("Switch 2 code cache recovered from allocation pressure: requested {} bytes, allocated {} bytes, live before allocation {} bytes",
+                      Size, AllocatedSize, LiveCodeBufferBytes.load());
+  }
+  LiveCodeBufferBytes += AllocatedSize;
+  ++CodeBuffersCreated;
   Ptr = ExecutableMemory.Executable();
 #else
   Ptr = static_cast<uint8_t*>(FEXCore::Allocator::VirtualAlloc(Size, true));
@@ -65,17 +88,36 @@ CodeBuffer::~CodeBuffer() {
   const auto Status = ExecutableMemory.Close();
   if (R_FAILED(Status)) {
     LogMan::Msg::EFmt("Failed to close Switch 2 code cache: {:#x}", Status);
+  } else {
+    LiveCodeBufferBytes -= AllocatedSize;
+    ++CodeBuffersClosed;
   }
 #else
   FEXCore::Allocator::VirtualFree(Ptr, AllocatedSize);
 #endif
 }
 
-void CodeBuffer::StoreCode(uint8_t* Destination, const void* Source, size_t Size, size_t InstructionSize) {
+void CodeBuffer::StoreCode(uint8_t* Destination, const void* Source, size_t Size, size_t InstructionSize
+#ifdef __SWITCH2__
+                          , std::span<const size_t> LinkSlotOffsets
+#endif
+) {
 #ifdef __SWITCH2__
   const size_t Offset = Destination - Ptr;
   std::lock_guard Lock {PublicationMutex};
-  std::memcpy(ExecutableMemory.Writable() + Offset, Source, Size);
+  auto* Writable = ExecutableMemory.Writable() + Offset;
+  std::memcpy(Writable, Source, Size);
+  // An exit slot is reachable for exactly as long as its published block.
+  constexpr size_t SlotsPerChunk = 1024;
+  for (const auto SlotOffset : LinkSlotOffsets) {
+    LOGMAN_THROW_A_FMT(SlotOffset <= Size && Size - SlotOffset >= sizeof(uint64_t), "Link slot lies outside generated code");
+    if (!LinkSlotsLeft) {
+      LinkSlotChunks.emplace_back(std::make_unique<uint64_t[]>(SlotsPerChunk));
+      LinkSlotsLeft = SlotsPerChunk;
+    }
+    const auto Slot = reinterpret_cast<uint64_t>(&LinkSlotChunks.back()[--LinkSlotsLeft]);
+    std::memcpy(Writable + SlotOffset, &Slot, sizeof(Slot));
+  }
   const Result Status = ExecutableMemory.PublishRange(Offset, Size);
   if (R_FAILED(Status)) {
     LogMan::Msg::EFmt("Failed to publish Switch 2 code cache range: {:#x}", Status);
@@ -152,3 +194,9 @@ fextl::shared_ptr<CodeBuffer> SharedCodeBufferManager::StartMaximalCodeBuffer() 
   return AllocateNew(MAX_CODE_SIZE);
 }
 } // namespace FEXCore::CPU
+
+#ifdef __SWITCH2__
+size_t FEXCore::Switch2::LiveCodeBufferBytes() {
+  return CPU::LiveCodeBufferBytes.load();
+}
+#endif

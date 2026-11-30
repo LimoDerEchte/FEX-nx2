@@ -6,6 +6,7 @@
 #include "Interface/Core/Frontend.h"
 #include "Interface/Core/OpcodeDispatcher.h"
 #include "Tools/CommonTools/DummyHandlers.h"
+#include "Utils/variable_length_integer.h"
 
 #include <FEXCore/Config/Config.h>
 #include <FEXCore/Core/GuestMemory.h>
@@ -58,8 +59,11 @@ public:
   size_t Reads {};
   size_t ExecutableSize {Bytes.size()};
   Fault FetchFault {Fault::Unmapped};
+  bool MutableCode {true};
 
   bool ReturnSynchronousFaults() const override { return true; }
+  bool CacheDataPages() const override { return true; }
+  bool RequiresCodeValidation(uint64_t, size_t) const override { return MutableCode; }
 
   CodeResult ReadCode(uint64_t Address, std::span<uint8_t> Dest) override {
     if (Address < GuestBase || Address - GuestBase >= ExecutableSize) {
@@ -124,8 +128,40 @@ void CompileCorpus(const FEXCore::HostFeatures& Features, std::shared_ptr<CodeBa
   }
 
   if (Backing) {
+    const auto RIP = Base + CodeOffset;
+    const auto WithValidation = Inspect(RIP, Offsets[1]);
+    Context.ClearCodeCache(Thread);
+    Backing->MutableCode = false;
+    Require(Inspect(RIP, Offsets[1]) < WithValidation, "Immutable code still emits validation");
+    // A dense block of checked stores emits a full slow path per operation.
+    constexpr uint8_t Store[] {0xf3, 0x0f, 0x7f, 0x00}; // movdqu [rax], xmm0
+    constexpr size_t StoreOffset = 1024;
+    constexpr size_t StoreCount = 64;
+    for (size_t I = 0; I < StoreCount; ++I) {
+      std::memcpy(Backing->Bytes.data() + StoreOffset + I * sizeof(Store), Store, sizeof(Store));
+    }
+    const auto StoreRIP = Base + StoreOffset;
+    Require(Context.CompileBlock(Thread->CurrentFrame, StoreRIP, StoreCount) != 0, "Missing dense checked store block");
+    Backing->MutableCode = true;
+
     using namespace FEXCore;
     using namespace FEXCore::IR;
+    constexpr size_t X87Offset = 512;
+    Backing->Bytes[X87Offset] = 0xd9;
+    Backing->Bytes[X87Offset + 1] = 0xc0; // fld st(0)
+    const auto X87RIP = Base + X87Offset;
+    Thread->FrontendDecoder->SetupDecodeInstructionsAtEntry(Thread, X87RIP, 1);
+    const auto X87 = Context.GenerateIR(Thread, X87RIP, true, 1);
+    Require(X87.IRView.has_value(), "Missing x87 IR");
+    bool IndexedLoad = false, IndexedStore = false;
+    for (const auto [Node, Header] : X87.IRView->GetAllCode()) {
+      if (Header->Op == OP_LOADCONTEXTINDEXED) IndexedLoad = true;
+      if (Header->Op == OP_STORECONTEXTINDEXED) IndexedStore = true;
+      Require(Header->Op != OP_LOADMEM && Header->Op != OP_STOREMEM, "Register-only x87 used guest memory");
+    }
+    Require(IndexedLoad && IndexedStore, "Missing indexed x87 CPU-state access");
+    Thread->OpDispatcher->DelayedDisownBuffer();
+    Require(Context.CompileBlock(Thread->CurrentFrame, X87RIP, 1) != 0, "Missing emitted x87 block");
     auto CheckFetchFault = [&](uint64_t RIP, uint8_t FaultOffset, uint8_t Code, uint16_t Error) {
       Thread->FrontendDecoder->SetupDecodeInstructionsAtEntry(Thread, RIP, 1);
       const auto Result = Context.GenerateIR(Thread, RIP, true, 1);
@@ -170,6 +206,47 @@ void CompileCorpus(const FEXCore::HostFeatures& Features, std::shared_ptr<CodeBa
     Backing->ExecutableSize = Backing->Bytes.size();
     std::puts("translated fetch faults preserve RIP, first inaccessible byte, si_code and x86 error code");
 
+    // A preemption poll resumes at a branch target's host address. A guest
+    // instruction that emits no code (mov folded into the shr) shares that
+    // address with the next one; resuming there must not skip the mov.
+    constexpr uint8_t Loop[] {
+      0x31, 0xc0, // xor eax, eax: the loop head is a branch target inside the block
+      0x89, 0xd6, // mov esi, edx
+      0xc1, 0xee, 0x07, // shr esi, 7
+      0x83, 0xea, 0x01, // sub edx, 1
+      0x72, 0xf6, // jb back to the mov
+      0xc3, // ret
+    };
+    constexpr size_t LoopOffset = 1536;
+    std::copy_n(Loop, sizeof(Loop), Backing->Bytes.begin() + LoopOffset);
+    const auto LoopRIP = Base + LoopOffset + 2;
+    Context.SetPollPendingInterrupt(true);
+    Backing->MutableCode = false; // validated code keeps every instruction separate, as no library does
+    Context.ClearCodeCache(Thread);
+    const auto LoopEntry = Context.CompileBlock(Thread->CurrentFrame, LoopRIP - 2, 0);
+    Require(LoopEntry != 0, "Missing polled loop block");
+    {
+      const auto* Header = reinterpret_cast<const Backend::JITCodeHeader*>(LoopEntry - sizeof(Backend::JITCodeHeader));
+      const auto* Tail = reinterpret_cast<const Backend::JITCodeTail*>(reinterpret_cast<const uint8_t*>(Header) + Header->OffsetToBlockTail);
+      const auto* Entries = reinterpret_cast<const uint8_t*>(Tail) + Tail->OffsetToRIPEntries;
+      uint64_t Host = reinterpret_cast<uint64_t>(Header), Guest = Tail->RIP, MovHost = 0, ShrHost = 1;
+      for (uint32_t I = 0; I < Tail->NumberOfRIPEntries; ++I) {
+        const auto Entry = FEXCore::Utils::vl64pair::Decode(Entries);
+        Entries += Entry.Size;
+        Host += Entry.IntegerARMPC;
+        Guest += Entry.IntegerX86RIP;
+        if (Guest == LoopRIP) MovHost = Host;
+        if (Guest == LoopRIP + 2) ShrHost = Host;
+      }
+      Require(MovHost == ShrHost, "Expected the folded mov to share the shr's host address");
+      Thread->CurrentFrame->State.InlineJITBlockHeader = reinterpret_cast<uint64_t>(Header);
+      Require(Context.RestoreRIPFromHostPC(Thread, MovHost, true) == LoopRIP, "Preemption resume skipped a folded instruction");
+      Thread->CurrentFrame->State.InlineJITBlockHeader = 0;
+    }
+    Context.SetPollPendingInterrupt(false);
+    Backing->MutableCode = true;
+    std::puts("preemption resume keeps instructions folded into the next one");
+
     const auto Before = Backing->Reads;
     Backing->Bytes[CodeOffset] = 0x90; // Replace the first instruction with a one-byte NOP.
     Context.ClearCodeCache(Thread);
@@ -187,6 +264,7 @@ int main() {
   FEXCore::Config::Initialize();
   FEXCore::Config::Load();
   FEXCore::Config::Set(FEXCore::Config::CONFIG_IS64BIT_MODE, "1");
+  FEXCore::Config::Set(FEXCore::Config::CONFIG_MULTIBLOCK, "1"); // as the Switch 2 runtime
 
   FEXCore::HostFeatures Features {};
   Features.ProcessFeatures.Is64BitMode = true;

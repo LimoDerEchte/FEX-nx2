@@ -4,10 +4,12 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <cstdlib>
 #include <random>
 
 #include "LicenseStore.h"
 #include "RootfsState.h"
+#include "desktop/DesktopScreen.h"
 #include "platform/Log.h"
 #include "screens/filepicker.h"
 #include "screens/ftp.h"
@@ -28,6 +30,8 @@ const char* ScreenKindName(ScreenKind K) {
   case ScreenKind::Install: return "install";
   case ScreenKind::Shell: return "shell";
   case ScreenKind::Picker: return "filepicker";
+  case ScreenKind::WaylandProbe: return "wayland-probe";
+  case ScreenKind::Desktop: return "desktop";
   }
   return "?";
 }
@@ -140,9 +144,18 @@ void App::Handle(const Request& Rq, uint64_t Now) {
   case K::OpenSettings: Push(std::make_unique<SettingsScreen>(Be, Model, Paths), ScreenKind::Settings, Now); break;
   case K::OpenAbout: break;  // About is a pane of Settings
   case K::OpenFtp: Push(std::make_unique<FtpScreen>(Be, Paths, Rand), ScreenKind::Ftp, Now); break;
+#ifdef FEX_OUNCE_WAYLAND
+  case K::LaunchDesktop:
+    if (Be.Desktop().Available)
+      Push(std::make_unique<WaylandScreen>(P.GetSystem(), R, Be,
+        SessionSpec {SessionSpec::Kind::Program, "desktop_session", {}},
+        std::atoi(Model.Get("desktop_resolution").c_str())), ScreenKind::Desktop, Now);
+    break;
+#else
+  case K::LaunchDesktop:
+#endif
   case K::LaunchShell:
   case K::LaunchSteam:
-  case K::LaunchDesktop:
     if (Rq.K == K::LaunchShell) {
       auto Sh = std::make_unique<ShellScreen>(Be, false);
       if (Sh->TabCount() == 0) {
@@ -161,6 +174,13 @@ void App::Handle(const Request& Rq, uint64_t Now) {
   case K::StartFirstRun: StartFirstRun(Now); break;
   case K::StartInstall: Push(std::make_unique<InstallScreen>(Be, Rq.Install), ScreenKind::Install, Now); break;
   case K::DevAction: {
+#ifdef FEX_OUNCE_WAYLAND
+    if (Rq.Action == "wayland_elf") {
+      Push(std::make_unique<WaylandScreen>(P.GetSystem(), R, Be,
+        SessionSpec {SessionSpec::Kind::Program, Rq.Action, Rq.Path}), ScreenKind::WaylandProbe, Now);
+      break;
+    }
+#endif
     const auto Existing = std::find_if(Stack.begin(), Stack.end(), [](const Entry& E) { return E.K == ScreenKind::Shell; });
     if (Existing != Stack.end()) {
       auto& Shell = static_cast<ShellScreen&>(*Existing->S);

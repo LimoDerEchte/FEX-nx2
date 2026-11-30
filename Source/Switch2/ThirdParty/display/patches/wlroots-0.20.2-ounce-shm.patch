@@ -1,0 +1,110 @@
+--- a/types/wlr_shm.c
++++ b/types/wlr_shm.c
+@@ -7,0 +8,2 @@
++#include <sys/stat.h>
++#ifndef __SWITCH2__
+@@ -8,0 +11,2 @@
++#endif
++#include "OunceShm.h"
+@@ -46,0 +51,2 @@
++	struct FexWaylandMapping guest;
++	size_t guest_accesses;
+@@ -48,0 +55 @@
++#ifndef __SWITCH2__
+@@ -54,0 +62,2 @@
++#endif
++
+@@ -65,0 +75,2 @@
++	struct wlr_shm_mapping *guest_access;
++#ifndef __SWITCH2__
+@@ -66,0 +78 @@
++#endif
+@@ -68,0 +81 @@
++#ifndef __SWITCH2__
+@@ -71,0 +85,2 @@
++#endif
++
+@@ -102,6 +116,0 @@
+-	void *data = mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+-	if (data == MAP_FAILED) {
+-		wlr_log_errno(WLR_DEBUG, "mmap failed");
+-		return NULL;
+-	}
+-
+@@ -110 +118,0 @@
+-		munmap(data, size);
+@@ -112,0 +121,20 @@
++	const int imported = fex_wayland_map_guest_fd(fd, size, &mapping->guest);
++	if (imported == 1) {
++		mapping->data = mapping->guest.data;
++	} else {
++#ifdef __SWITCH2__
++		free(mapping);
++		return NULL;
++#else
++		if (imported < 0) {
++			free(mapping);
++			return NULL;
++		}
++		mapping->data = mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
++		if (mapping->data == MAP_FAILED) {
++			wlr_log_errno(WLR_DEBUG, "mmap failed");
++			free(mapping);
++			return NULL;
++		}
++#endif
++	}
+@@ -114 +141,0 @@
+-	mapping->data = data;
+@@ -120 +147 @@
+-	if (!mapping->dropped) {
++	if (!mapping->dropped || mapping->guest_accesses) {
+@@ -123,0 +151,6 @@
++	if (mapping->guest.owner) {
++		fex_wayland_unmap_guest_fd(&mapping->guest);
++		free(mapping);
++		return;
++	}
++#ifndef __SWITCH2__
+@@ -130,0 +164 @@
++#endif
+@@ -181,0 +216 @@
++#ifndef __SWITCH2__
+@@ -219,0 +255,2 @@
++#endif
++
+@@ -223 +260,17 @@
+-
++	struct wlr_shm_mapping *mapping = buffer->pool->mapping;
++	if (mapping->guest.owner) {
++		struct stat st;
++		if (fstat(buffer->pool->fd, &st) < 0 || st.st_size < 0 ||
++				(uintmax_t)st.st_size < mapping->size) {
++			return false;
++		}
++		buffer->guest_access = mapping;
++		++mapping->guest_accesses;
++		*data = (char *)mapping->data + buffer->offset;
++		*format = buffer->drm_format;
++		*stride = buffer->stride;
++		return true;
++	}
++#ifdef __SWITCH2__
++	return false;
++#else
+@@ -245,2 +297,0 @@
+-	struct wlr_shm_mapping *mapping = buffer->pool->mapping;
+-
+@@ -257,0 +309 @@
++#endif
+@@ -262,0 +315,8 @@
++	if (buffer->guest_access) {
++		struct wlr_shm_mapping *mapping = buffer->guest_access;
++		buffer->guest_access = NULL;
++		--mapping->guest_accesses;
++		mapping_consider_destroy(mapping);
++		return;
++	}
++#ifndef __SWITCH2__
+@@ -280,0 +341 @@
++#endif

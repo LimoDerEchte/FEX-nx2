@@ -13,6 +13,7 @@
 #include <sys/stat.h>
 
 #include <array>
+#include <charconv>
 #include <cstdio>
 #include <cstring>
 #include <map>
@@ -127,10 +128,30 @@ std::string ReadSidecars(SessionLaunch& P, bool& Recovery, std::string& Notice) 
     P.NoTso = true;
     Notice += "Experiment: x86 memory ordering (TSO) is off; threaded programs may misbehave.\r\n";
   }
+  if (P.OnCard && P.Program == "/fex/games/op-bench-direct.elf") {
+    if (auto* File = std::fopen((Base + ".direct-memory").c_str(), "r")) {
+      std::fclose(File);
+      if (!P.Arguments.empty()) return "Direct-memory benchmark requires a single thread.";
+      P.DirectMemoryBench = true;
+      Notice += "Experiment: op-bench uses direct guest memory.\r\n";
+    }
+  }
   if (auto* File = std::fopen((Base + ".profile").c_str(), "r")) {
+    std::array<char, 32> Buffer {};
+    const auto Bytes = std::fread(Buffer.data(), 1, Buffer.size(), File);
+    const bool ValidRead = Bytes < Buffer.size() && !std::ferror(File);
     std::fclose(File);
+    if (!ValidRead) return "Invalid profile sidecar.";
+    const std::string_view Text {Buffer.data(), Bytes};
+    const auto Start = Text.find_first_not_of(" \t\r\n");
+    if (Start != Text.npos) {
+      const auto End = Text.find_last_not_of(" \t\r\n") + 1;
+      const auto [Tail, Error] = std::from_chars(Text.data() + Start, Text.data() + End, P.MaxInst);
+      if (Error != std::errc{} || Tail != Text.data() + End || P.MaxInst < 1 || P.MaxInst > 5000)
+        return "Invalid profile instruction cap. Use a number from 1 to 5000.";
+    }
     P.Profile = true;
-    Notice += "Experiment: guest code is sampled every 10 ms; the profile goes to the log.\r\n";
+    Notice += "Runtime profiling is on. JIT instruction cap: " + std::to_string(P.MaxInst) + ".\r\n";
   }
   if (auto* File = std::fopen((Base + ".recovery-test").c_str(), "r")) {
     std::fclose(File);
@@ -176,7 +197,14 @@ public:
     return Info;
   }
   ui::Capability Steam() override { return {false, "Needs graphics support \xC2\xB7 not available yet"}; }
-  ui::Capability Desktop() override { return {false, "Needs graphics support \xC2\xB7 not available yet"}; }
+  ui::Capability Desktop() override {
+#ifdef FEX_OUNCE_WAYLAND
+    if (Service && !Service->Finished()) return {false, "Close the guest tabs first"};
+    return Shell();
+#else
+    return {false, "Wayland unavailable"};
+#endif
+  }
   ui::Capability Shell() override {
     if (!Rootfs().Installed) return {false, "No RootFS installed"};
     return {};
@@ -361,6 +389,10 @@ public:
 
   // ---- developer actions
   ui::Capability DevAction(const std::string& Id) override {
+#ifdef FEX_OUNCE_WAYLAND
+    if (Id == "wayland_elf" && Service && !Service->Finished())
+      return {false, "Close the guest tabs first."};
+#endif
     if (Service && (Exclusive || Id == "run_elf_single")) return {false, "This action needs its own guest runtime. Close the guest tabs first."};
     return {};
   }
@@ -376,7 +408,20 @@ public:
     const bool Shell = Spec.K == K::Shell || Spec.K == K::RootShell;
     const bool Single = Spec.Id == "run_elf_single";
     const bool FinalPass = Spec.Id == "final_pass";
-    if (!Shell && !Single && !FinalPass && Spec.Id != "run_elf") {
+#ifdef FEX_OUNCE_WAYLAND
+    const bool Desktop = Spec.Id == "desktop_session";
+    const bool DesktopEntry = Spec.Id == "desktop_entry";
+    const bool DesktopProgram = DesktopEntry || Spec.Id == "desktop_program";
+    const bool Wayland = Desktop || Spec.Id == "wayland_elf" ||
+                         (FinalPass && access("sdmc:/fex/games/display-suite.elf", F_OK) == 0);
+#else
+    const bool Desktop = false, DesktopEntry = false, DesktopProgram = false, Wayland = false;
+#endif
+    if (DesktopProgram && (!DesktopSessionId || !Service || Service->Finished())) {
+      Error = "The desktop session has ended.";
+      return 0;
+    }
+    if (!Shell && !Single && !FinalPass && !Wayland && !DesktopProgram && Spec.Id != "run_elf") {
       Error = "Unknown action " + Spec.Id;
       return 0;
     }
@@ -396,12 +441,27 @@ public:
       Launch.Program = "/bin/bash";
       Launch.Arguments = {"-l"};
       if (Spec.K == K::RootShell) Launch.Credentials.emplace(0, 0);
+    } else if (Desktop) {
+      Launch.Program = "/bin/bash";
+      Launch.Arguments = {"--noprofile", "--norc", "-c",
+        "if command -v dbus-daemon >/dev/null; then exec dbus-daemon --session --nofork "
+        "--address=unix:path=/run/user/1000/bus; fi; while IFS= read -r line; do :; done"};
+      Title = "Desktop session";
     } else {
       const std::string Path = FinalPass ? "sdmc:/fex/games/final-pass-suite.elf" : Spec.Path;
       Launch.OnCard = Path.starts_with("sdmc:");
       Launch.Program = Launch.OnCard ? Path.substr(5) : Path;
       Title = ui::BaseName(Path);
-      Error = ReadSidecars(Launch, Recovery, Notice);
+      if (DesktopEntry) {
+        // Let Linux execve handle interpreter scripts. The entry is already
+        // tokenized and passed as argv, so the shell never interprets it.
+        Launch.Program = "/bin/bash";
+        Launch.OnCard = false;
+        Launch.Arguments = {"--noprofile", "--norc", "-c", R"(exec "$@")", "fex-desktop", Path};
+        Launch.Arguments.insert(Launch.Arguments.end(), Spec.Arguments.begin(), Spec.Arguments.end());
+      } else {
+        Error = ReadSidecars(Launch, Recovery, Notice);
+      }
       if (!Error.empty()) {
         Host->Failure = Error;
         Host->State.store(HostSession::Ended);
@@ -422,14 +482,33 @@ public:
       Launch.Environment.insert(Launch.Environment.end(), {
         AsRoot ? "USER=root" : "USER=fex", AsRoot ? "LOGNAME=root" : "LOGNAME=fex", "SHELL=/bin/bash"});
     }
+    if (Wayland || DesktopProgram) {
+      Launch.WaylandProbe = Wayland;
+      Launch.DesktopSession = Desktop;
+      if (DesktopProgram) Launch.DesktopOwner = DesktopSessionId;
+      if (!Launch.Credentials) Launch.Credentials.emplace(1000, 1000);
+      Launch.Environment.insert(Launch.Environment.end(), {
+        "XDG_RUNTIME_DIR=/run/user/1000", "WAYLAND_DISPLAY=wayland-0", "XDG_SESSION_TYPE=wayland",
+        "GDK_BACKEND=wayland", "GSK_RENDERER=cairo", "QT_QPA_PLATFORM=wayland"});
+      if (Desktop || DesktopProgram) {
+        Launch.Environment.insert(Launch.Environment.end(), {
+          "DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/1000/bus", "XDG_CURRENT_DESKTOP=FEX", "USER=fex", "LOGNAME=fex", "SHELL=/bin/bash"});
+      }
+    }
     Host->Master.Output(Notice.data(), Notice.size());
     if (Service && Service->Finished()) FinishService();
-    const bool Isolated = Single || Recovery;
-    if (Service && (Exclusive || Isolated)) {
+    const bool Isolated = Single || Recovery || Wayland;
+    if (Service && (Exclusive || Isolated) && !DesktopProgram) {
       Error = "This launch needs its own guest runtime. Close the guest tabs first.";
       return 0;
     }
-    if (Service && !Service->Add(Host)) FinishService();
+    if (Service && !Service->Add(Host)) {
+      if (DesktopProgram) {
+        Error = "The desktop session has ended.";
+        return 0;
+      }
+      FinishService();
+    }
     if (!Service) {
       if (Server) ResumeFtp = Running;
       FtpStop();
@@ -445,6 +524,7 @@ public:
       }
     }
     Sessions.emplace(Id, SessionData {Host, Title});
+    if (Desktop) DesktopSessionId = Id;
     return Id;
   }
   size_t SessionRead(int Id, char* Out, size_t Max) override {
@@ -465,9 +545,16 @@ public:
   void SessionForeground(int Id, bool Value) override {
     if (Service && Sessions.contains(Id)) Service->SetForeground(Id, Value);
   }
+  void StopDesktopSession(int Id) override {
+    if (Id && Id == DesktopSessionId && Service) Service->Stop();
+  }
   void SessionClose(int Id) override {
     auto It = Sessions.find(Id);
     if (It == Sessions.end()) return;
+    if (Id == DesktopSessionId) {
+      StopDesktopSession(Id);
+      DesktopSessionId = 0;
+    }
     SessionForeground(Id, false);
     It->second.Host->CloseRequested.store(true);
     Sessions.erase(It);
@@ -478,7 +565,8 @@ public:
     if (It == Sessions.end()) return Info;
     auto& Host = *It->second.Host;
     Info.Title = It->second.Title;
-    Info.Running = Host.State.load() != HostSession::Ended || Host.Master.PendingOutput() != 0;
+    Info.Running = Host.State.load() != HostSession::Ended || Host.Master.PendingOutput() != 0 ||
+      (Id == DesktopSessionId && Service && Service->Stopped() && !Service->Finished());
     Info.ChildRunning = Host.State.load() == HostSession::Running && (!Info.Title.empty() || Host.Busy.load());
     if (!Info.Running) {
       std::lock_guard<std::mutex> Lock(Host.Mutex);
@@ -489,6 +577,53 @@ public:
       }
     }
     return Info;
+  }
+  ui::DesktopResources TakeDesktopResources(int Id) override {
+    const auto Entry = Sessions.find(Id);
+    if (Entry == Sessions.end() || Id != DesktopSessionId) return {};
+    auto& Host = *Entry->second.Host;
+    std::lock_guard Lock(Host.Mutex);
+    return {Host.DesktopAssets.Revision, std::exchange(Host.DesktopAssets.Apps, {}),
+            std::exchange(Host.DesktopAssets.Icon, {})};
+  }
+  std::vector<ui::ClientFrame> TakeClientFrames(int Id) override {
+    const auto Entry = Sessions.find(Id);
+    if (Entry == Sessions.end()) return {};
+    auto& Host = *Entry->second.Host;
+    std::lock_guard Lock(Host.Mutex);
+    std::vector<ui::ClientFrame> Frames;
+    auto Pending = std::exchange(Host.DisplayFrames, {});
+    Frames.reserve(Pending.size());
+    for (auto& [Window, Frame] : Pending) Frames.push_back(std::move(Frame));
+    return Frames;
+  }
+  void SendClientCommands(int Id, ui::ClientCommands Commands) override {
+    const auto Entry = Sessions.find(Id);
+    if (Entry == Sessions.end()) return;
+    auto& Host = *Entry->second.Host;
+    std::lock_guard Lock(Host.Mutex);
+    auto& Pending = Host.DisplayCommands;
+    if (Commands.Output) Pending.Output = Commands.Output;
+    if (Id == DesktopSessionId) {
+      Pending.ReadDesktopApps |= Commands.ReadDesktopApps;
+      if (Commands.ReadIcon) Pending.ReadIcon = std::move(Commands.ReadIcon);
+    }
+    for (const auto& Size : Commands.Resize) {
+      const auto Previous = std::find_if(Pending.Resize.begin(), Pending.Resize.end(),
+                                        [&](const auto& Entry) { return Entry.Id == Size.Id; });
+      if (Previous == Pending.Resize.end()) Pending.Resize.push_back(Size);
+      else *Previous = Size;
+    }
+    for (auto& Text : Commands.Text) {
+      if (Host.DisplayCommands.Text.size() == 8) break;
+      Host.DisplayCommands.Text.push_back(std::move(Text));
+    }
+    for (const auto& Event : Commands.Input) {
+      const auto IsMotion = [](const ui::ClientInput& E) { return E.Type == ui::ClientInput::Kind::Pointer && !E.Code; };
+      if (IsMotion(Event) && !Pending.Input.empty() && IsMotion(Pending.Input.back())) Pending.Input.back() = Event;
+      else Pending.Input.push_back(Event);
+    }
+    Pending.Actions.insert(Pending.Actions.end(), Commands.Actions.begin(), Commands.Actions.end());
   }
 
 private:
@@ -547,6 +682,7 @@ private:
   std::optional<ui::FtpConfig> ResumeFtp;
   bool Exclusive {};
   int NextId {1};
+  int DesktopSessionId {};
 };
 
 } // namespace

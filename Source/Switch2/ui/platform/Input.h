@@ -37,6 +37,7 @@ struct Event {
     MouseButton, // Mouse, Pressed
     MouseWheel,  // DX and DY: wheel delta as the SDK reports it (positive Y = up; Joy-Con: the stick)
     KeyDown,    // KeyboardKey, Modifiers, Codepoint (for Key::Text)
+    KeyState,   // LinuxKeyCode, Pressed (physical keyboard edges)
     SizeChanged, // W and H: the new output size in pixels
     MouseCancel, // Mouse: clear a held button without completing a click
     PadCancel,   // Clear held sticks and controller navigation repeats.
@@ -55,6 +56,7 @@ struct Event {
   Key KeyboardKey = Key::Text;
   uint8_t Modifiers = 0;
   char32_t Codepoint = 0;
+  uint16_t LinuxKeyCode = 0;
 };
 
 class Input {

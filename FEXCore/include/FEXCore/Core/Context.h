@@ -92,7 +92,10 @@ public:
 
   ///< State reconstruction helpers
   ///< Reconstructs the guest RIP from the passed in thread context and related Host PC.
-  FEX_DEFAULT_VISIBILITY virtual uint64_t RestoreRIPFromHostPC(FEXCore::Core::InternalThreadState* Thread, uint64_t HostPC) = 0;
+  // ResumeTarget: HostPC is a preemption poll's resume address (see InterruptPollTargetOffset), so the
+  // first guest instruction recorded at exactly that address is returned.
+  FEX_DEFAULT_VISIBILITY virtual uint64_t RestoreRIPFromHostPC(FEXCore::Core::InternalThreadState* Thread, uint64_t HostPC,
+                                                               bool ResumeTarget = false) = 0;
   /**
    * @brief Reconstructs a compacted EFLAGS from FEX's internal EFLAG representation.
    *

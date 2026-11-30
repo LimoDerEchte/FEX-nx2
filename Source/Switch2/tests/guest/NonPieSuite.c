@@ -43,6 +43,23 @@ static int WaitFor(pid_t Child, int Code) {
   return Child > 0 && waitpid(Child, &Status, 0) == Child && WIFEXITED(Status) && WEXITSTATUS(Status) == Code;
 }
 
+static int CheckSplitStackAccess(size_t Page) {
+  char *Stack = mmap(NULL, 4 * Page, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+  if (Stack == MAP_FAILED) return 0;
+  // The temporary stack pointer puts the return address across a page boundary.
+  unsigned long Result;
+  asm volatile("mov %%rsp, %%r11\n\t"
+               "mov %[stack], %%rsp\n\t"
+               "call 1f\n\t"
+               "jmp 2f\n"
+               "1: mov $42, %%eax\n\t"
+               "ret\n"
+               "2: mov %%r11, %%rsp"
+               : "=a"(Result) : [stack] "r"(Stack + 2 * Page + 4) : "r11", "memory");
+  const int Unmapped = munmap(Stack, 4 * Page);
+  return Result == 42 && Unmapped == 0;
+}
+
 static int CheckRewrittenCode(size_t Page) {
   unsigned char *Code = mmap(NULL, Page, PROT_READ | PROT_WRITE | PROT_EXEC,
                              MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
@@ -53,8 +70,14 @@ static int CheckRewrittenCode(size_t Page) {
   const int First = Run();
   ((volatile unsigned char *)Code)[1] = 43;
   const int Second = Run();
+  if (mprotect(Code, Page, PROT_READ | PROT_EXEC)) return 0;
+  const int ReadOnly = Run();
+  if (mprotect(Code, Page, PROT_READ | PROT_WRITE)) return 0;
+  ((volatile unsigned char *)Code)[1] = 44;
+  if (mprotect(Code, Page, PROT_READ | PROT_EXEC)) return 0;
+  const int Reprotected = Run();
   const int Unmapped = munmap(Code, Page);
-  return First == 42 && Second == 43 && Unmapped == 0;
+  return First == 42 && Second == 43 && ReadOnly == 43 && Reprotected == 44 && Unmapped == 0;
 }
 
 struct SharedFork {
@@ -183,22 +206,34 @@ int main(int Argc, char **Argv) {
   errno = 0;
   execl("/dev/null", "null", (char *)NULL);
   Check("failed_exec_preserves_image", errno != 0 && Absolute == Message);
-  const pid_t FaultChild = fork();
-  if (FaultChild == 0) {
-    struct sigaction Action = {.sa_sigaction = OnSegv, .sa_flags = SA_SIGINFO};
-    sigemptyset(&Action.sa_mask);
-    FaultPage = mmap(NULL, Page, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-    if (FaultPage == MAP_FAILED || sigaction(SIGSEGV, &Action, NULL)) _exit(1);
-    (void)*FaultPage;
-    _exit(1);
+  int Protected = 1;
+  for (int Write = 0; Write < 2; ++Write) {
+    const pid_t FaultChild = fork();
+    if (FaultChild == 0) {
+      struct sigaction Action = {.sa_sigaction = OnSegv, .sa_flags = SA_SIGINFO};
+      sigemptyset(&Action.sa_mask);
+      FaultPage = mmap(NULL, Page, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+      if (FaultPage == MAP_FAILED || sigaction(SIGSEGV, &Action, NULL)) _exit(1);
+      *FaultPage = 42;
+      if (*FaultPage != 42 || mprotect((void *)FaultPage, Page, Write ? PROT_READ : PROT_NONE)) _exit(1);
+      if (Write) {
+        if (*FaultPage != 42) _exit(1);
+        *FaultPage = 1;
+      } else {
+        (void)*FaultPage;
+      }
+      _exit(1);
+    }
+    Protected &= WaitFor(FaultChild, 42);
   }
-  Check("protected_page_signal", WaitFor(FaultChild, 42));
+  Check("protected_page_signal", Protected);
   const pid_t RewriteChild = fork();
   if (RewriteChild == 0) {
     alarm(5);
     _exit(CheckRewrittenCode(Page) ? 42 : 1);
   }
   Check("rewritten_code", WaitFor(RewriteChild, 42));
+  Check("split_stack_call", CheckSplitStackAccess(Page));
   CheckSharedAlias(Page);
   if (Argc == 2 && !strcmp(Argv[1], "--python")) {
     const pid_t Child = fork();

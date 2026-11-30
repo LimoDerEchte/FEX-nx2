@@ -29,6 +29,19 @@ public:
   // Return to ExecuteThread's caller after spilling the faulting guest state.
   virtual bool ReturnSynchronousFaults() const { return false; }
 
+  // Opt-in: the runtime must clear the thread cache before resuming execution
+  // after any change to this view or its backing.
+  virtual bool CacheDataPages() const { return false; }
+  struct DataPage {
+    const uint8_t* Host {};
+    bool Readable {};
+    bool Writable {};
+  };
+  virtual DataPage LookupDataPage(uint64_t) { return {}; }
+
+  // Return false only for code that cannot change without invalidating its translation.
+  virtual bool RequiresCodeValidation(uint64_t, size_t) const { return true; }
+
   // Read an executable prefix and report why the first unread byte was inaccessible.
   virtual CodeResult ReadCode(uint64_t Address, std::span<uint8_t> Bytes) = 0;
   // A contiguous executable span that stays readable until its translations

@@ -153,6 +153,8 @@ def stage_games(source, output, programs):
     elf("kernel_files_suite", "kernel-files-suite-root.elf", ["-d", ROOT_SCRATCH], "0 0")
     elf("non_pie_suite", "non-pie-suite.elf", ["--python"], "1000 1000")
     elf("non_pie_suite_static", "non-pie-suite-static.elf", user="1000 1000")
+    elf("display_suite", "display-suite.elf", ["--suite"], "1000 1000")
+    elf("display_suite", "display-suite-root.elf", ["--suite"], "0 0")
 
     # The multithreading suite, and the same program under the .single-thread sidecar (one guest thread of the
     # process in guest code at a time) to compare.
@@ -176,7 +178,7 @@ def stage_games(source, output, programs):
     # starts each suite as the user of the suite's own .user file). Add a milestone's new suites here.
     if programs.get("final_pass_suite"):
         FINAL_PASS_SUITES = [name for base in ("proc-suite", "comm-suite", "fs-suite", "pty-suite",
-                                             "container-suite", "kernel-files-suite")
+                                             "container-suite", "kernel-files-suite", "display-suite")
                              for name in (base + ".elf", base + "-root.elf")] + [
                                  "thread-suite.elf", "non-pie-suite-static.elf", "non-pie-suite.elf"]
         elf("final_pass_suite", "final-pass-suite.elf",
@@ -210,6 +212,7 @@ if __name__ == "__main__":
     parser.add_argument("--kernel-files-suite", type=Path, help="Include the kernel files compatibility suite (--games only)")
     parser.add_argument("--non-pie-suite", type=Path, help="Include the dynamic non-PIE suite (--games only)")
     parser.add_argument("--non-pie-suite-static", type=Path, help="Include the static non-PIE suite (--games only)")
+    parser.add_argument("--display-suite", type=Path, help="Include the Wayland display suite (--games only)")
     parser.add_argument("--process-acceptance", type=Path, help="Include the process acceptance wrapper and tools (--games only)")
     parser.add_argument("--comm-suite", type=Path, help="Include the memory and communication compatibility suite (--games only)")
     parser.add_argument("--comm-acceptance", type=Path, help="Include the communication acceptance wrapper and tools (--games only)")
@@ -229,6 +232,7 @@ if __name__ == "__main__":
         programs["kernel_files_suite"] = args.kernel_files_suite
         programs["non_pie_suite"] = args.non_pie_suite
         programs["non_pie_suite_static"] = args.non_pie_suite_static
+        programs["display_suite"] = args.display_suite
         programs["process_acceptance"] = args.process_acceptance
         programs["comm_suite"] = args.comm_suite
         programs["comm_acceptance"] = args.comm_acceptance

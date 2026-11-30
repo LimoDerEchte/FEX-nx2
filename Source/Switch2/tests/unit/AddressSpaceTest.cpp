@@ -499,4 +499,26 @@ int main() {
     assert(Runs[1].first == Heap + 3 * PageSize && Runs[1].second == 2 * PageSize);
     assert(Memory.MappedRuns(Heap + PageSize, 2 * PageSize).empty());
   }
+
+  {
+    GuestAddressSpace Memory {Arena};
+    const auto Before = Arena.Committed();
+    const auto Reservation = Memory.Allocate(3 * G, 0, true);
+    assert(Reservation && Arena.Committed() == Before);
+    Memory.MarkDeferredSharedFile(Reservation, true);
+    const auto Target = Reservation + G;
+    GuestAddressSpace Backing {Arena};
+    const auto Host = Backing.Allocate(2 * PageSize, PF_R | PF_W);
+    const auto Storage = Backing.StorageAt(Host);
+    assert(Storage && Host != Target);
+    assert(Memory.ReplaceWithSharedFile(Target, PageSize, PF_R | PF_W, Storage, true, Host));
+    assert(Memory.Borrow(Target, PageSize, PF_W) == reinterpret_cast<uint8_t*>(Host));
+    assert(Memory.ReplaceWithSharedFile(Target, 2 * PageSize, PF_R | PF_W, Storage, true, Host));
+    *Memory.Borrow(Target + PageSize, 1, PF_W) = 42;
+    assert(*Backing.Borrow(Host + PageSize, 1, PF_R) == 42);
+    assert(Memory.IsMapped(Reservation, 3 * G) && !Memory.PageCommitted(Reservation));
+    assert(!Memory.PageCommitted(Target + 2 * PageSize));
+    assert(Memory.Set(Reservation, 3 * G, GuestAddressSpace::Unmapped, true));
+    assert(!Memory.AnyMapped(Reservation, 3 * G));
+  }
 }

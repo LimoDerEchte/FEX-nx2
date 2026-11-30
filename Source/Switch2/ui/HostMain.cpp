@@ -19,6 +19,7 @@
 #include "platform/host/HostPlatform.h"
 #include "platform/host/PngWriter.h"
 #include "backend/FakeBackend.h"
+#include "desktop/DesktopScreen.h"
 #include "screens/filepicker.h"
 #include "screens/gallery.h"
 #include "screens/ftp.h"
@@ -102,9 +103,10 @@ int main(int Argc, char** Argv) {
       return 2;
     }
   }
-  static const char* const Known[] = {"swatch", "gallery", "home", "settings", "about", "filepicker", "ftp", "rootfs", "install", "shell"};
+  static const char* const Known[] = {"swatch", "gallery", "home", "settings", "about", "filepicker", "ftp", "rootfs", "install", "shell", "desktop"};
   if (std::find_if(std::begin(Known), std::end(Known), [&](const char* K) { return Screen == K; }) == std::end(Known)) {
-    std::fprintf(stderr, "unknown --screen %s (known: swatch, gallery, home, settings, about, filepicker, ftp, rootfs, install, shell)\n", Screen.c_str());
+    std::fprintf(stderr, "unknown --screen %s (known: swatch, gallery, home, settings, about, filepicker, ftp, rootfs, install, shell, desktop)\n",
+                 Screen.c_str());
     return 2;
   }
 
@@ -151,6 +153,8 @@ int main(int Argc, char** Argv) {
       } else if (Screen == "home") {
         auto H = std::make_unique<ui::HomeScreen>(Backend);
         Scr = std::move(H);
+      } else if (Screen == "desktop") {
+        Scr = std::make_unique<ui::DesktopPreview>(P->GetSystem());
       } else if (Screen == "settings" || Screen == "about") {
         auto St = std::make_unique<ui::SettingsScreen>(Backend, Model);
         Settings = St.get();

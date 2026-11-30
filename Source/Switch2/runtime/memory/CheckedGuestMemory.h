@@ -3,6 +3,7 @@
 
 #include "GuestAddressSpace.h"
 
+#include <FEXCore/Core/CoreState.h>
 #include <FEXCore/Core/GuestMemory.h>
 
 #include <bit>
@@ -17,6 +18,31 @@ public:
     : Memory {std::move(Memory)} {}
 
   bool ReturnSynchronousFaults() const override { return true; }
+  bool CacheDataPages() const override { return true; }
+
+  DataPage LookupDataPage(uint64_t Address) override {
+    static_assert(PageSize == (1U << FEXCore::Core::CpuStateFrame::GuestPageShift));
+    if (Address < PageSize || Address >= UserLimit) return {};
+    const auto Top = Memory->TopIndex(Address);
+    if (Top == GuestAddressSpace::NoRegion) return {};
+    const auto& Region = Memory->Regions[Top];
+    const auto Flags = Region.Pages[(Address - Region.Base) / PageSize];
+    if ((Flags & GuestAddressSpace::Unmapped) || !GuestAddressSpace::Resident_(Region, Flags)) return {};
+    return {reinterpret_cast<const uint8_t*>(Region.Host(Address)), bool(Flags & PF_R), bool(Flags & PF_W)};
+  }
+
+  bool RequiresCodeValidation(uint64_t Address, size_t Size) const override {
+    const auto End = Address + Size;
+    for (auto Here = Address; Here < End; Here = (Here | (PageSize - 1)) + 1) {
+      const auto Top = Memory->TopIndex(Here);
+      if (Top == GuestAddressSpace::NoRegion) return true;
+      const auto& Region = Memory->Regions[Top];
+      const auto Flags = Region.Pages[(Here - Region.Base) / PageSize];
+      if (!(Flags & PF_X) || Flags & (PF_W | GuestAddressSpace::Unmapped | GuestAddressSpace::SharedPage) ||
+          !GuestAddressSpace::Resident_(Region, Flags)) return true;
+    }
+    return false;
+  }
 
   const uint8_t* DirectCode(uint64_t Address, size_t Size) override {
     if (Size > PageSize - Address % PageSize || CheckPage(Address, PF_X) != Fault::None ||

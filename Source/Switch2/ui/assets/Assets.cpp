@@ -64,6 +64,17 @@ UI_EMBED(lic_13, "licenses/bzip2-LICENSE.txt")
 UI_EMBED(lic_14, "licenses/Zstandard-BSD.txt")
 UI_EMBED(lic_15, "licenses/xxHash-BSD2.txt")
 UI_EMBED(lic_16, "licenses/XZ-Embedded-0BSD.txt")
+UI_EMBED(lic_17, "licenses/Wayland-MIT.txt")
+UI_EMBED(lic_18, "licenses/libffi-MIT.txt")
+UI_EMBED(lic_19, "licenses/wlroots-MIT.txt")
+UI_EMBED(lic_20, "licenses/Pixman-MIT.txt")
+UI_EMBED(lic_21, "licenses/libxkbcommon-LICENSE.txt")
+UI_EMBED(lic_22, "licenses/Wayland-Protocols-MIT.txt")
+UI_EMBED(lic_23, "licenses/xkeyboard-config-LICENSE.txt")
+UI_EMBED(lic_24, "licenses/LunaSVG-MIT.txt")
+UI_EMBED(lic_25, "licenses/PlutoVG-MIT.txt")
+UI_EMBED(lic_26, "licenses/libxcb-LICENSE.txt")
+UI_EMBED(lic_27, "licenses/xcb-util-wm-LICENSE.txt")
 
 namespace ui {
 namespace {
@@ -127,6 +138,17 @@ const Entry LicenseFiles[] = {
     {ui_asset_lic_14_start, ui_asset_lic_14_end, "Zstandard-BSD.txt"},
     {ui_asset_lic_15_start, ui_asset_lic_15_end, "xxHash-BSD2.txt"},
     {ui_asset_lic_16_start, ui_asset_lic_16_end, "XZ-Embedded-0BSD.txt"},
+    {ui_asset_lic_17_start, ui_asset_lic_17_end, "Wayland-MIT.txt"},
+    {ui_asset_lic_18_start, ui_asset_lic_18_end, "libffi-MIT.txt"},
+    {ui_asset_lic_19_start, ui_asset_lic_19_end, "wlroots-MIT.txt"},
+    {ui_asset_lic_20_start, ui_asset_lic_20_end, "Pixman-MIT.txt"},
+    {ui_asset_lic_21_start, ui_asset_lic_21_end, "libxkbcommon-LICENSE.txt"},
+    {ui_asset_lic_22_start, ui_asset_lic_22_end, "Wayland-Protocols-MIT.txt"},
+    {ui_asset_lic_23_start, ui_asset_lic_23_end, "xkeyboard-config-LICENSE.txt"},
+    {ui_asset_lic_24_start, ui_asset_lic_24_end, "LunaSVG-MIT.txt"},
+    {ui_asset_lic_25_start, ui_asset_lic_25_end, "PlutoVG-MIT.txt"},
+    {ui_asset_lic_26_start, ui_asset_lic_26_end, "libxcb-LICENSE.txt"},
+    {ui_asset_lic_27_start, ui_asset_lic_27_end, "xcb-util-wm-LICENSE.txt"},
 };
 static_assert(sizeof(Fonts) / sizeof(Fonts[0]) == size_t(FontId::Count), "font table out of sync with FontId");
 static_assert(sizeof(Icons) / sizeof(Icons[0]) == size_t(IconId::Count), "icon table out of sync with IconId");

@@ -15,6 +15,7 @@
 #include <FEXCore/Utils/LogManager.h>
 
 #include <arpa/inet.h>
+#include <switch2/memory/heap.h>
 
 #include <algorithm>
 #include <atomic>
@@ -22,6 +23,7 @@
 #include <cerrno>
 #include <cstdio>
 #include <cstring>
+#include <cxxabi.h>
 #include <elf.h>
 #include <functional>
 #include <memory>
@@ -30,7 +32,7 @@
 
 namespace {
 // The launcher's version: the banner, the Home screen's version block and the NACP (CMakeLists.txt) all show it.
-constexpr char LauncherVersion[] = "0.19.11";
+constexpr char LauncherVersion[] = "0.20.43";
 } // namespace
 
 namespace Switch2Guest {
@@ -384,10 +386,12 @@ void __libnx_exception_handler(ThreadExceptionDump* Dump) {
 // then abort. Linked with --wrap=abort.
 [[noreturn]] void __real_abort();
 [[noreturn]] void __wrap_abort() {
-  char Line[160];
-  std::snprintf(Line, sizeof(Line), "Host abort lr=%#llx nro_base=%#llx\n",
+  char Line[256];
+  const auto* Exception = __cxxabiv1::__cxa_current_exception_type();
+  std::snprintf(Line, sizeof(Line), "Host abort lr=%#llx nro_base=%#llx exception=%s allocator free=%llu bytes of %llu\n",
                 static_cast<unsigned long long>(reinterpret_cast<uint64_t>(__builtin_return_address(0))),
-                static_cast<unsigned long long>(reinterpret_cast<uint64_t>(_start)));
+                static_cast<unsigned long long>(reinterpret_cast<uint64_t>(_start)), Exception ? Exception->name() : "none",
+                static_cast<unsigned long long>(heapGetFreeSize()), static_cast<unsigned long long>(heapGetTotalSize()));
   Switch2Guest::WriteFatalLog(Line);
   __real_abort();
 }

@@ -66,6 +66,7 @@ class ConfirmDialog final : public ModalBase {
 public:
   ConfirmDialog();
   std::string Title, Message, ConfirmText = "Confirm";
+  std::function<void(const Frame&, Rect, size_t)> DrawSummaryIcon;
   std::vector<std::string> Summary;  // optional lines in a `log_bg` box under the message (mono_log)
   bool Destructive = false;  // error fill instead of accent
   std::function<void()> OnConfirm;
