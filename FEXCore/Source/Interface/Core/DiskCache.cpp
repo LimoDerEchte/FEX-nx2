@@ -6,6 +6,14 @@
 #include "Interface/Context/Context.h"
 
 #include <FEXCore/Config/Config.h>
+#ifdef __SWITCH2__
+#include <FEXCore/Utils/Switch2/GuestTrace.h>
+#define DISKCACHE_TRACE(Stage, RIP, Detail) FEXCore::Switch2::TraceGuest(Stage, RIP, Detail)
+#else
+#define DISKCACHE_TRACE(Stage, RIP, Detail) \
+  do {                                     \
+  } while (0)
+#endif
 #include <FEXCore/Core/DiskCache.h>
 #include <FEXCore/Core/DiskCacheFileMapper.h>
 #include <FEXCore/fextl/memory.h>
@@ -411,9 +419,12 @@ namespace DiskCache {
 
     uint8_t ProcessFeaturesHash {};
     memcpy(&ProcessFeaturesHash, &HostFeatureHash.ProcessFeaturesHash, sizeof(ProcessFeaturesHash));
+#ifndef __SWITCH2__
+    // Switch 2 creates a context for every fork and exec; these would repeat in its log each time.
     LogMan::Msg::IFmt("Disk Cache features:");
     LogMan::Msg::IFmt("HostFeatures Hash: 0x{:016x}", HostFeatureHash.HostFeaturesHash);
     LogMan::Msg::IFmt("ProcessFeaturesHash: 0x{:02x}", ProcessFeaturesHash);
+#endif
 
     fextl::vector<uint8_t> BucketBytes(sizeof(MachineBucketData) + sizeof(HostFeatureHash.ProcessFeaturesHash) + SerializedConfig.size());
     memcpy(BucketBytes.data(), &MachineBucketData, sizeof(MachineBucketData));
@@ -429,6 +440,13 @@ namespace DiskCache {
       XXH3_64bits(BucketBytes.data() + sizeof(MachineBucketData), sizeof(HostFeatureHash.ProcessFeaturesHash) + SerializedConfig.size());
     BucketHash.high64 = MachineBucketHash;
     BucketHash.low64 = ProcessBucketHash;
+
+#ifdef __SWITCH2__
+    // No files: the index lives in memory, shared by every context of the runtime (DiskCache.h), and is filled as
+    // blocks are compiled. Store publishes straight to it, so no writer thread is needed.
+    ReadingDiskCache = WritingDiskCache = MemoryLRUMaxSize > 0;
+    return;
+#endif
 
     fextl::string BasePath = BasePathOverride();
     if (BasePath.empty()) {
@@ -503,6 +521,16 @@ namespace DiskCache {
     if (MonoBackpatcher) {
       BlobKeyBytes.Flags |= 1 << 3;
     }
+#ifdef __SWITCH2__
+    // Per context, not in the serialized config: TSO emulation is switched at run time (SetHardwareTSOSupport), and
+    // guest memory is checked or direct.
+    if (CTX->IsAtomicTSOEnabled()) {
+      BlobKeyBytes.Flags |= 1 << 4;
+    }
+    if (CTX->GuestMemory) {
+      BlobKeyBytes.Flags |= 1 << 5;
+    }
+#endif
 
     return XXH3_64bits(&BlobKeyBytes, sizeof(BlobKeyBytes));
   }
@@ -550,11 +578,20 @@ namespace DiskCache {
     }
   };
 
+  bool DiskCache::ReadGuest(uint64_t Address, std::span<uint8_t> Out) const {
+    if (CTX->GuestMemory) {
+      return CTX->GuestMemory->ReadCode(Address, Out).Read == Out.size();
+    }
+    memcpy(Out.data(), reinterpret_cast<const void*>(Address), Out.size());
+    return true;
+  }
+
   std::optional<CodeHitData> DiskCache::Lookup(Core::InternalThreadState* Thread, std::optional<ExecutableFileSectionInfo> Region,
                                                uint64_t GuestRIP, std::optional<uint64_t>& GuestCodeKey) {
     if (!IsReadingDiskCache()) {
       return std::nullopt;
     }
+    DISKCACHE_TRACE("Cache lookup", GuestRIP, 0);
     if (Region && Region->FileStartVA) {
       struct __attribute__((packed)) {
         uint64_t GuestOffset;
@@ -567,9 +604,19 @@ namespace DiskCache {
       }
       Thread->FrontendDecoder->DecodeLoop(reinterpret_cast<const uint8_t*>(GuestRIP), AnonPrefixGuestBytes);
       const auto* BlockInfo = Thread->FrontendDecoder->GetDecodedBlockInfo();
+      DISKCACHE_TRACE("Cache prefix decoded", GuestRIP, BlockInfo->Blocks.size());
 
       XXH3_state_t HashState;
       XXH3_64bits_reset(&HashState);
+      fextl::vector<uint8_t> Bytes;
+      const auto HashGuest = [&](uint64_t Address, uint64_t Size) {
+        Bytes.resize(Size);
+        if (!ReadGuest(Address, Bytes)) {
+          return false;
+        }
+        XXH3_64bits_update(&HashState, Bytes.data(), Size);
+        return true;
+      };
       for (auto& SubBlock : BlockInfo->Blocks) {
         if (SubBlock.BlockStatus != Frontend::Decoder::DecodedBlockStatus::SUCCESS) {
           return std::nullopt;
@@ -577,14 +624,17 @@ namespace DiskCache {
         uint64_t HashStart = SubBlock.Entry;
         // skip over masked in-block data and data/etc gaps between blocks
         for (auto& DataMask : SubBlock.DataMasks) {
-          XXH3_64bits_update(&HashState, reinterpret_cast<const uint8_t*>(HashStart), DataMask.FieldAddress - HashStart);
+          if (!HashGuest(HashStart, DataMask.FieldAddress - HashStart)) {
+            return std::nullopt;
+          }
           HashStart = DataMask.FieldAddress + DataMask.ValueSize;
         }
-        if (HashStart != SubBlock.Entry + SubBlock.Size) {
-          XXH3_64bits_update(&HashState, reinterpret_cast<const uint8_t*>(HashStart), SubBlock.Size - (HashStart - SubBlock.Entry));
+        if (HashStart != SubBlock.Entry + SubBlock.Size && !HashGuest(HashStart, SubBlock.Size - (HashStart - SubBlock.Entry))) {
+          return std::nullopt;
         }
       }
       GuestCodeKey = XXH3_64bits_digest(&HashState);
+      DISKCACHE_TRACE("Cache key", GuestRIP, *GuestCodeKey);
       // if (TotalSize < AnonPrefixGuestBytes) {
       //   GuestCodeKey = 0;
       //   return std::nullopt;
@@ -602,6 +652,7 @@ namespace DiskCache {
       MakeLookupKey(Thread, *GuestCodeKey, RangeInfo.Writable, GuestRIP == CTX->GetMonoBackPatcherBlock().load(std::memory_order_relaxed));
 
     XXH128_hash_t LiveGuestHash;
+    fextl::vector<uint8_t> LiveGuestBytes;
     uint64_t LastFootprintHashed = 0;
     bool FirstHash = true; // 0 is probably a valid footprint hash so we need an extra bit there
     bool TriedMainEntry = false;
@@ -618,6 +669,7 @@ namespace DiskCache {
       auto It = Index.find(LookupKey);
       if (It == Index.end()) {
         // definite miss
+        DISKCACHE_TRACE("Cache miss", GuestRIP, LookupKey);
         return std::nullopt;
       }
 
@@ -701,11 +753,15 @@ namespace DiskCache {
       {
         IndexEntry& Entry = *EntryUnderReview;
         // only renew the hash if the candidate footprint is different than previous
-        if (FirstHash || LastFootprintHashed != CurrentFootprint) {
+        if (FirstHash || LastFootprintHashed != CurrentFootprint || LiveGuestBytes.size() != Entry.GuestSize) {
+          LiveGuestBytes.resize(Entry.GuestSize);
+          if (!ReadGuest(GuestRIP, LiveGuestBytes)) {
+            continue;
+          }
           XXH3_state_t HashState;
           XXH3_128bits_reset(&HashState);
           for (uint32_t i = 0; i < Entry.GuestExtents.size(); i += 2) {
-            XXH3_128bits_update(&HashState, reinterpret_cast<uint8_t*>(GuestRIP) + Entry.GuestExtents[i], Entry.GuestExtents[i + 1]);
+            XXH3_128bits_update(&HashState, LiveGuestBytes.data() + Entry.GuestExtents[i], Entry.GuestExtents[i + 1]);
           }
           LiveGuestHash = XXH3_128bits_digest(&HashState);
           LastFootprintHashed = CurrentFootprint;
@@ -719,7 +775,7 @@ namespace DiskCache {
           fextl::vector<uint8_t> GuestCode(Entry.GuestSize);
           if (Entry.Size >= Entry.GuestSize && Entry.DB && Entry.DB->ReadCacheBlob(Entry.Offset + Entry.Size - Entry.GuestSize, GuestCode)) {
             const uint8_t* CachedGuest = GuestCode.data();
-            const uint8_t* LiveGuest = reinterpret_cast<const uint8_t*>(GuestRIP);
+            const uint8_t* LiveGuest = LiveGuestBytes.data();
             uint64_t DiffCount = 0;
             uint64_t DiffOffset = 0;
             for (uint32_t i = 0; i < Entry.GuestExtents.size(); i += 2) {
@@ -759,10 +815,18 @@ namespace DiskCache {
     }
 
     if (!FoundMatchingHash || !EntryUnderReview) {
+      DISKCACHE_TRACE("Cache hash mismatch", GuestRIP, LookupKey);
       return std::nullopt;
     }
+    DISKCACHE_TRACE("Cache hash match", GuestRIP, LookupKey);
 
     IndexEntry& Entry = *EntryUnderReview;
+
+    // A block cached from private code has no ValidateCode; where this process's code needs it (shared or writable
+    // pages), translate instead.
+    if (CTX->GuestMemory && CTX->GuestMemory->RequiresCodeValidation(GuestRIP, Entry.GuestSize)) {
+      return std::nullopt;
+    }
 
     fextl::vector<uint64_t> GuestPages;
     for (uint32_t i = 0; i < Entry.GuestExtents.size(); i += 2) {
@@ -854,9 +918,19 @@ namespace DiskCache {
       EntryPointRip += GuestRIP;
     }
 
+    DISKCACHE_TRACE("Cache relocate", GuestRIP, Header.SmallRelocCount);
     if (!CTX->CodeCache.ApplyPackedCodeRelocations(GuestRIP, std::as_writable_bytes(HitData.HostCode), SmallRelocs, ThunkRelocs)) {
       return std::nullopt;
     }
+#ifdef __SWITCH2__
+    HitData.SmallRelocs = SmallRelocs;
+    for (const auto& Reloc : SmallRelocs) {
+      if (Reloc.Type == uint8_t(CPU::RelocationTypes::RELOC_SWITCH2_LINK_SLOT)) {
+        HitData.LinkSlotOffsets.push_back(Reloc.Offset);
+      }
+    }
+#endif
+    DISKCACHE_TRACE("Cache relocated", GuestRIP, Header.HostSize);
 
     return HitData;
   }
@@ -869,15 +943,29 @@ namespace DiskCache {
 
     auto KeyPrefix = (Region && Region->FileStartVA) ? "file" : "anon";
 
+#ifdef __SWITCH2__
+    // Link slot words always differ between two publications (each gets its own slots); compare without them.
+    fextl::vector<uint8_t> LiveCode(CompiledCode.BlockBegin, CompiledCode.BlockBegin + CompiledCode.Size);
+    for (const auto SlotOffset : Hit.LinkSlotOffsets) {
+      if (SlotOffset + sizeof(uint64_t) <= LiveCode.size()) {
+        memset(LiveCode.data() + SlotOffset, 0, sizeof(uint64_t));
+      }
+    }
+    CPU::CPUBackend::CompiledCode Live = CompiledCode;
+    Live.BlockBegin = LiveCode.data();
+    const auto& CompiledCodeForCompare = Live;
+#else
+    const auto& CompiledCodeForCompare = CompiledCode;
+#endif
     if (Hit.HostCode.size() != CompiledCode.Size) {
       LogMan::Msg::EFmt("DiskCache: validate host size mismatch key={}-{:x} cached={} live={}", KeyPrefix, GuestCodeKey,
                         Hit.HostCode.size(), CompiledCode.Size);
-    } else if (memcmp(Hit.HostCode.data(), CompiledCode.BlockBegin, CompiledCode.Size) != 0) {
+    } else if (memcmp(Hit.HostCode.data(), CompiledCodeForCompare.BlockBegin, CompiledCode.Size) != 0) {
       bool PreviousByteDiff = false;
       size_t FirstDiff = 0;
       size_t DiffCount = 0;
       for (size_t i = 0; i < CompiledCode.Size; i++) {
-        if (Hit.HostCode[i] != CompiledCode.BlockBegin[i]) {
+        if (Hit.HostCode[i] != CompiledCodeForCompare.BlockBegin[i]) {
           if (DiffCount == 0) {
             FirstDiff = i;
           }
@@ -896,7 +984,22 @@ namespace DiskCache {
       LogMan::Msg::EFmt("DiskCache: validate host code mismatch key={}-{:x} size={} firstoffset={} ndiff={} cached=[{:02x}] live=[{:02x}]",
                         KeyPrefix, GuestCodeKey, CompiledCode.Size, FirstDiff, DiffCount,
                         fmt::join(std::span<const uint8_t> {Hit.HostCode.data() + DiffStart, ContextBytes}, " "),
-                        fmt::join(std::span<const uint8_t> {CompiledCode.BlockBegin + DiffStart, ContextBytes}, " "));
+                        fmt::join(std::span<const uint8_t> {CompiledCodeForCompare.BlockBegin + DiffStart, ContextBytes}, " "));
+#ifdef __SWITCH2__
+      // M8 Perf 5.2 validation report: the cached entry's relocations near the first difference.
+      for (const auto& Reloc : Hit.SmallRelocs) {
+        if (Reloc.Offset + 24 < FirstDiff || Reloc.Offset > FirstDiff + 24) {
+          continue;
+        }
+        LogMan::Msg::EFmt("DiskCache: validate reloc key={}-{:x} offset={} type={} raw=[{:02x}]", KeyPrefix, GuestCodeKey, Reloc.Offset,
+                          Reloc.Type, fmt::join(std::span<const uint8_t> {reinterpret_cast<const uint8_t*>(&Reloc.Named), 9}, " "));
+      }
+      LogMan::Msg::EFmt("DiskCache: validate code key={}-{:x} cached=[{:08x}] live=[{:08x}]", KeyPrefix, GuestCodeKey,
+                        fmt::join(std::span<const uint32_t> {reinterpret_cast<const uint32_t*>(Hit.HostCode.data() + DiffStart),
+                                                             std::min<size_t>(12, (CompiledCode.Size - DiffStart) / 4)}, " "),
+                        fmt::join(std::span<const uint32_t> {reinterpret_cast<const uint32_t*>(CompiledCodeForCompare.BlockBegin + DiffStart),
+                                                             std::min<size_t>(12, (CompiledCode.Size - DiffStart) / 4)}, " "));
+#endif
     }
   }
 
@@ -987,6 +1090,15 @@ namespace DiskCache {
     if (!DecodedBlockInfo) {
       return false;
     }
+    DISKCACHE_TRACE("Cache store", GuestRIP, Relocations.size());
+    // ValidateCode embeds this context's GuestMemory and host code pointers (JIT/BranchOps.cpp), which no other
+    // context can use.
+    if (CTX->GuestMemory && CTX->GuestMemory->RequiresCodeValidation(GuestRIP, GuestCode.size())) {
+      return false;
+    }
+    if (!RWCacheDB && MemoryLRUCurrentSize >= MemoryLRUMaxSize) {
+      return false;
+    }
     // check for any reloc targets outside of our jurisdiction
     // todo what are they exactly? caching those blocks is great when it works, so need to figure this out and make finer-grained if we can
     if (RelocationFilter && Region) {
@@ -1020,6 +1132,12 @@ namespace DiskCache {
         SmallRelocCount++;
       }
     }
+#ifdef __SWITCH2__
+    // The published code holds the addresses of this code buffer's link slots at these offsets (JIT.cpp); they are
+    // stored as zeros, and a context loading the block gets slots of its own (Arm64JITCore::LoadCachedCode).
+    const auto LinkSlots = Thread->CPUBackend->LastLinkSlotOffsets();
+    SmallRelocCount += LinkSlots.size();
+#endif
 
     const uint32_t EntryPointCount = (uint32_t)CompiledCode.EntryPoints.size();
 
@@ -1063,6 +1181,18 @@ namespace DiskCache {
     auto* ThunkRelocs = reinterpret_cast<BlobThunkRelocation*>(BlobData + ThunkRelocsOffset);
     uint32_t SmallIdx = 0;
     uint32_t ThunkIdx = 0;
+#ifdef __SWITCH2__
+    for (const auto SlotOffset : LinkSlots) {
+      if (SlotOffset + sizeof(uint64_t) > CompiledCode.Size) {
+        return false;
+      }
+      memset(BlobData + HostCodeOffset + SlotOffset, 0, sizeof(uint64_t));
+      BlobSmallRelocation SmallReloc = {};
+      SmallReloc.Offset = uint32_t(SlotOffset);
+      SmallReloc.Type = uint8_t(CPU::RelocationTypes::RELOC_SWITCH2_LINK_SLOT);
+      SmallRelocs[SmallIdx++] = SmallReloc;
+    }
+#endif
     for (const auto& Reloc : Relocations) {
       switch (Reloc.Header.Type) {
       // it's important to zero-init the element completely so we don't have garbage in unused fields
@@ -1102,6 +1232,7 @@ namespace DiskCache {
         SmallReloc.Type = uint8_t(Reloc.Header.Type);
         SmallReloc.PatchableData.RegisterIndex = Reloc.GuestPatchableData.RegisterIndex;
         SmallReloc.PatchableData.ValueSize = Reloc.GuestPatchableData.ValueSize;
+        SmallReloc.PatchableData.ZeroExtend = Reloc.GuestPatchableData.ZeroExtend;
         SmallReloc.PatchableData.SiteOffset = uint32_t(Reloc.GuestPatchableData.SiteAddress - GuestRIP);
         SmallRelocs[SmallIdx++] = SmallReloc;
 
@@ -1118,6 +1249,9 @@ namespace DiskCache {
         ThunkRelocs[ThunkIdx++] = BigReloc;
         break;
       }
+#ifdef __SWITCH2__
+      case CPU::RelocationTypes::RELOC_SWITCH2_LINK_SLOT: break; // only packed above, never emitted by the JIT
+#endif
       }
     }
 
@@ -1222,6 +1356,13 @@ namespace DiskCache {
     }
 
     memcpy(BlobData + GuestCodeOffset, GuestCode.data(), GuestCode.size());
+
+    if (!RWCacheDB) {
+      // In-memory index only (Switch 2): the entry keeps its blob for the life of the runtime.
+      DISKCACHE_TRACE("Cache stored", GuestRIP, TotalSize);
+      MemoryLRUCurrentSize += TotalSize;
+      return true;
+    }
 
     MesaFOZ::foz_payload_key Key = {};
     {

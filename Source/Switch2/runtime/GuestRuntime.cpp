@@ -32,6 +32,8 @@
 #include "GuestNamespaces.h"
 #include "GuestPreempt.h"
 #include "GuestScript.h"
+#include "GuestVdsoData.h"
+#include "GuestVdsoImage.h"
 #include "GuestSeccomp.h"
 #include "GuestSignals.h"
 #include "GuestPosixAcl.h"
@@ -216,6 +218,64 @@ inline void CountSdSite(uintptr_t Caller, uint64_t Ticks) {
   }
 }
 
+// Read-only handles of guest files kept open between system calls (GuestSyscalls::WithDiskFile). M8 Perf 3: every
+// read reopened its file (fsFsOpenFile 52 us plus the close; a 4 KiB pread took 0.43 ms against 0.25 ms native).
+// Horizon refuses to delete, rename or open for writing a file that is open, so every SD call that is not known to
+// leave the namespace and file contents alone closes them first (SdRetry). A handle in use is taken out of the cache.
+struct CachedSdFile {
+  std::string Path;
+  FsFile File;
+};
+std::mutex SdFileCacheLock;
+std::vector<CachedSdFile> SdFileCache;
+constexpr size_t SdFileCacheSize = 16;
+
+bool TakeCachedSdFile(const std::string& Path, FsFile& File) {
+  std::lock_guard Lock(SdFileCacheLock);
+  for (auto It = SdFileCache.begin(); It != SdFileCache.end(); ++It) {
+    if (It->Path != Path) continue;
+    File = It->File;
+    SdFileCache.erase(It);
+    return true;
+  }
+  return false;
+}
+
+void ReturnSdFile(std::string Path, FsFile File) {
+  std::lock_guard Lock(SdFileCacheLock);
+  if (SdFileCache.size() >= SdFileCacheSize) {
+    fsFileClose(&SdFileCache.front().File);
+    SdFileCache.erase(SdFileCache.begin());
+  }
+  SdFileCache.push_back({std::move(Path), File}); // the back is the most recently used
+}
+
+void CloseCachedSdFiles() {
+  std::lock_guard Lock(SdFileCacheLock);
+  for (auto& Entry : SdFileCache) fsFileClose(&Entry.File);
+  SdFileCache.clear();
+}
+
+// Whether an SD call keeps the cached read-only handles valid: lookups, listings, reads, and work on handles that are
+// already open (a write handle is opened by a call that closed the cache first).
+template<typename... Parameters, typename... Arguments>
+bool SdCallKeepsFiles(Result (*Call)(Parameters...), Arguments... Values) {
+  const auto Address = reinterpret_cast<uintptr_t>(Call);
+  if constexpr (std::is_same_v<decltype(Call), decltype(&fsFsOpenFile)>) {
+    if (Call == fsFsOpenFile) return !(std::get<2>(std::tie(Values...)) & (FsOpenMode_Write | FsOpenMode_Append));
+  }
+  for (const auto Known : {reinterpret_cast<uintptr_t>(&fsFsGetEntryType), reinterpret_cast<uintptr_t>(&fsFileRead),
+                           reinterpret_cast<uintptr_t>(&fsFileGetSize), reinterpret_cast<uintptr_t>(&fsFileWrite),
+                           reinterpret_cast<uintptr_t>(&fsFileSetSize), reinterpret_cast<uintptr_t>(&fsFileFlush),
+                           reinterpret_cast<uintptr_t>(&fsFsOpenDirectory), reinterpret_cast<uintptr_t>(&fsDirRead),
+                           reinterpret_cast<uintptr_t>(&fsDirGetEntryCount), reinterpret_cast<uintptr_t>(&fsFsGetFileTimeStampRaw),
+                           reinterpret_cast<uintptr_t>(&fsOpenSdCardFileSystem), reinterpret_cast<uintptr_t>(&fsFsGetFreeSpace),
+                           reinterpret_cast<uintptr_t>(&fsFsGetTotalSpace)}) {
+    if (Address == Known) return true;
+  }
+  return false;
+}
+
 // Every SD call goes through here. Paths are copied into full-size buffers
 // first (host/SdPath.h: libounce lets the kernel read FS_MAX_PATH bytes from
 // the caller's pointer, which failed with 0xd401 near a page boundary).
@@ -224,6 +284,7 @@ template<typename... Parameters, typename... Arguments>
   static_assert(sizeof...(Parameters) == sizeof...(Arguments));
   constexpr Result InvalidMemoryState = MAKERESULT(Module_Kernel, KernelError_InvalidMemoryState);
   const auto Caller = reinterpret_cast<uintptr_t>(__builtin_return_address(0));
+  if (!SdCallKeepsFiles(Call, Values...)) CloseCachedSdFiles();
   const auto PerfStart = armGetSystemTick();
   const std::tuple<SdArgument<Parameters>...> Copies {SdArgument<Parameters>(Values)...};
   const Result Status = std::apply([&](const auto&... Copy) { return Call(Copy.Get()...); }, Copies);
@@ -274,16 +335,61 @@ template<typename... Parameters, typename... Arguments>
   return Status;
 }
 
-// Guest memory lives in the arena in the alias region, committed with svcMapPhysicalMemory. The fs service
-// maps an IPC buffer from the caller's memory and rejects a page state it does not take (kernel
-// InvalidMemoryState, 2001-0106), so file data of the guest goes through a host heap buffer in bounded chunks.
+// Guest memory lives in the arena in the alias region, committed with svcMapPhysicalMemory. Should the fs service
+// reject that page state for an IPC buffer (kernel InvalidMemoryState, 2001-0106), file data of the guest goes through
+// a host heap buffer in bounded chunks.
 constexpr size_t SdBounceBytes = 64 * 1024;
 std::vector<char>& SdBounce() {
   static std::vector<char> Buffer(SdBounceBytes);
   return Buffer;
 }
 
+// The fs service takes arena memory as an IPC buffer (M8 Perf 0 probe, then the 0.20.45 console run on firmware
+// 20.0.0 without a fallback), so guest data goes to the service directly; the first InvalidMemoryState turns that off
+// for the session and every transfer uses the bounce buffer. M8 Perf 3: sequential 4 MiB guest writes 52 -> 299 MB/s,
+// reads 223 -> 707 MB/s against the 64 KiB bounce buffer.
+std::atomic<bool> SdDirectGuestBuffers {true};
+
+// Runs Direct when guest buffers go to the service directly. Returns false when the service rejected the guest
+// memory (direct transfers are then off); Status is the call's result otherwise.
+template<typename Call>
+bool SdTryDirect(Call&& Direct, Result& Status) {
+  constexpr Result InvalidMemoryState = MAKERESULT(Module_Kernel, KernelError_InvalidMemoryState);
+  if (!SdDirectGuestBuffers.load(std::memory_order_relaxed)) return false;
+  Status = Direct();
+  if (Status != InvalidMemoryState) return true;
+  SdDirectGuestBuffers.store(false, std::memory_order_relaxed);
+  WriteRunCheckpoint("The fs service rejected guest memory as an IPC buffer; file data goes through the bounce buffer.");
+  return false;
+}
+
+// One SD card file system session for every guest file operation, as libnx's fsdev keeps one for all threads: the fs
+// service takes concurrent requests on a session. M8 Perf 3: each path system call opened and closed its own session,
+// 31 us for the open alone (stat of an existing file took 0.20 ms against 0.05 ms for the native lookup).
+std::mutex SharedSdLock;
+FsFileSystem SharedSd {};
+bool SharedSdOpen {};
+
+Result OpenSdSession(FsFileSystem* Out) {
+  std::lock_guard Lock(SharedSdLock);
+  if (!SharedSdOpen) {
+    if (const auto Status = SdRetry(fsOpenSdCardFileSystem, &SharedSd); R_FAILED(Status)) return Status;
+    SharedSdOpen = true;
+  }
+  *Out = SharedSd;
+  return 0;
+}
+
+// Ends the use of a session from OpenSdSession; the shared session itself stays open.
+void CloseSdSession(FsFileSystem* FileSystem) {
+  if (SharedSdOpen && FileSystem->s.session == SharedSd.s.session) return;
+  fsFsClose(FileSystem);
+}
+
 Result SdWriteGuest(FsFile* File, s64 Offset, const void* Data, u64 Count, u32 Option) {
+  if (Result Status {}; Count && SdTryDirect([&] { return SdRetry(fsFileWrite, File, Offset, Data, Count, Option); }, Status)) {
+    return R_FAILED(Status) ? Status : 0;
+  }
   auto& Bounce = SdBounce();
   for (u64 Done = 0; Done < Count;) {
     const auto Chunk = std::min<u64>(Count - Done, Bounce.size());
@@ -297,8 +403,15 @@ Result SdWriteGuest(FsFile* File, s64 Offset, const void* Data, u64 Count, u32 O
 
 // Reads up to Count bytes at Offset into Data. Received is the byte count; a short chunk ends the read.
 Result SdReadGuest(FsFile* File, s64 Offset, void* Data, u64 Count, u64* Received) {
-  auto& Bounce = SdBounce();
   *Received = 0;
+  if (Result Status {}; Count && SdTryDirect([&] { return SdRetry(fsFileRead, File, Offset, Data, Count, FsReadOption_None, Received); }, Status)) {
+    if (R_FAILED(Status)) {
+      *Received = 0;
+      return Status;
+    }
+    return 0;
+  }
+  auto& Bounce = SdBounce();
   while (*Received < Count) {
     const auto Chunk = std::min<u64>(Count - *Received, Bounce.size());
     u64 Got {};
@@ -355,7 +468,7 @@ uint32_t LockTakenCore {};
 int LockTakenSite {};
 // EXPERIMENT: where this host thread took the lock: 0 other, 1 syscall entry, 2 back from guest code, 3 woke from a wait.
 thread_local int LockSite {};
-const char* const LockSiteNames[] {"runtime", "syscall entry", "back from guest code", "woke from a wait"};
+const char* const LockSiteNames[] {"runtime", "syscall entry", "back from guest code", "woke from a wait", "split locked operation"};
 uint32_t LongHoldLogs {}, LongBlockLogs {};
 // EXPERIMENT (multithreading scaling): how often guest threads compile code and wait for the runtime's locks.
 struct ThreadPerfCounters {
@@ -478,7 +591,7 @@ void TraceGuest(const char* Stage, uint64_t RIP, uint64_t Detail) {
 uint64_t BuildInitialStack(uint64_t StackBase, std::string_view Program, std::span<const std::string> Arguments,
                            std::span<const std::string> Environment, const ElfImage* ProgramImage, uint64_t InterpreterBase,
                            std::array<uint32_t, 4> IDs, std::vector<uint64_t>& SavedAuxv,
-                           uint64_t& EnvironStart, uint64_t& EnvironEnd) {
+                           uint64_t& EnvironStart, uint64_t& EnvironEnd, uint64_t Vdso = 0) {
   char* Strings = reinterpret_cast<char*>(StackBase + MainStackSize);
   auto PushString = [&](std::string_view Text) {
     Strings -= Text.size() + 1;
@@ -505,6 +618,7 @@ uint64_t BuildInitialStack(uint64_t StackBase, std::string_view Program, std::sp
       AT_RANDOM, reinterpret_cast<uint64_t>(Strings), AT_UID, IDs[0], AT_EUID, IDs[1], AT_GID, IDs[2], AT_EGID, IDs[3],
       AT_SECURE, IDs[0] != IDs[1] || IDs[2] != IDs[3]});
   }
+  if (Vdso) InitialStack.insert(InitialStack.end(), {AT_SYSINFO_EHDR, Vdso});
   InitialStack.insert(InitialStack.end(), {AT_NULL, 0});
   // /proc/<pid>/auxv shows the vector as the loader placed it (mm->saved_auxv): the words after the environment's NUL.
   SavedAuxv.assign(InitialStack.begin() + static_cast<std::ptrdiff_t>(3 + Arguments.size() + Environment.size()),
@@ -517,7 +631,7 @@ uint64_t BuildInitialStack(uint64_t StackBase, std::string_view Program, std::sp
 
 class GuestFileService;
 
-class GuestSyscalls final : public FEXCore::HLE::SyscallHandler {
+class GuestSyscalls final : public FEXCore::HLE::SyscallHandler, public Switch2Guest::SplitAtomicLock {
   friend class GuestFileService;
 
   // The count outlives every descriptor table, including queued SCM_RIGHTS.
@@ -714,7 +828,65 @@ public:
   uint64_t InitialStack(uint64_t Stack, std::string_view Program, std::span<const std::string> Arguments,
                         std::span<const std::string> Environment, const ElfImage* Image, uint64_t InterpreterBase) {
     return BuildInitialStack(Stack, Program, Arguments, Environment, Image, InterpreterBase,
-                             Switch2Guest::AuxvIds(Task->Creds), Task->Auxv, Task->EnvironStart, Task->EnvironEnd);
+                             Switch2Guest::AuxvIds(Task->Creds), Task->Auxv, Task->EnvironStart, Task->EnvironEnd, MapVdso());
+  }
+
+  // ---- The guest vDSO (M8 Perf 4) ----------------------------------------------------------------------------------
+  // One [vvar] page per runtime and a [vdso] image (runtime/vdso/GuestVdso.c) per process, mapped read-only into each new
+  // program image like Linux does. clock_gettime, gettimeofday and time then cost no system call (each took about
+  // 1.4-1.7 us at Standard logging, 2.2 us at Detailed). The page holds what the clocks of ReadClock compute from.
+  std::shared_ptr<void> VvarBlock;
+
+  // Writes the realtime base into the [vvar] page under its sequence count (odd while it changes).
+  void PublishVdsoClock() {
+    if (!VvarBlock) return;
+    auto* Data = static_cast<VdsoData*>(VvarBlock.get());
+    std::atomic_ref Sequence(Data->Sequence);
+    Sequence.fetch_add(1, std::memory_order_acq_rel);
+    std::atomic_thread_fence(std::memory_order_release);
+    Data->RealtimeBaseNs = Realtime.BaseNs;
+    Data->MonoAtBase = Realtime.MonoAtBase;
+    Data->TaiOffsetNs = Realtime.TaiOffsetNs;
+    std::atomic_thread_fence(std::memory_order_release);
+    Sequence.fetch_add(1, std::memory_order_release);
+  }
+
+  // Maps the vDSO into the current process's fresh image; returns its address for AT_SYSINFO_EHDR (0: none).
+  uint64_t MapVdso() {
+    constexpr size_t VvarSize = GuestPageSize;
+    constexpr size_t VdsoSize = sizeof(GuestVdsoImage);
+    if (!VvarBlock) {
+      auto Vvar = AllocateArenaBlock(VvarSize);
+      if (!Vvar) return 0;
+      std::memset(Vvar.get(), 0, VvarSize);
+      auto* Data = static_cast<VdsoData*>(Vvar.get());
+      // Guest rdtsc is the counter shifted left until it runs at 1 GHz or more (FEXCore Context: SmallTSCScale, on by
+      // default, TSCScale from CNTFRQ_EL0). ns = armTicksToNs(rdtsc >> TSCScale), as a multiply and shift.
+      uint32_t TscScale = 0;
+      for (uint64_t Frequency = armGetSystemTickFreq(); Frequency && Frequency < 1'000'000'000; Frequency <<= 1) ++TscScale;
+      Data->TickShift = 32;
+      Data->TickMultiplier = (armTicksToNs(1ULL << 20) << 12) >> TscScale;
+      VvarBlock = std::move(Vvar);
+      PublishVdsoClock();
+      std::atomic_ref(static_cast<VdsoData*>(VvarBlock.get())->Version).store(VDSO_DATA_VERSION, std::memory_order_release);
+    }
+    const auto Vvar = reinterpret_cast<uint64_t>(VvarBlock.get());
+    // The code is a private copy per process, like a loaded image: the JIT validates code on shared pages on every
+    // instruction (another process could write them), which made each vDSO call slower than the system call (0.20.53:
+    // 7.4 us against 2.1 us). Fork copies it; a guest mprotect of it changes only this process.
+    const auto Vdso = Task->Memory.Allocate(VdsoSize, PF_R | PF_X);
+    if (!Vdso) return 0;
+    if (!Task->Memory.RegisterSharedFile(Vvar, VvarSize, PF_R, VvarBlock, false)) {
+      Task->Memory.Set(Vdso, VdsoSize, Task->Memory.Unmapped, true);
+      return 0;
+    }
+    std::memcpy(reinterpret_cast<void*>(Vdso), GuestVdsoImage, VdsoSize);
+    std::memcpy(reinterpret_cast<uint8_t*>(Vdso) + GuestVdsoVvarSlot, &Vvar, sizeof(Vvar));
+    using Switch2Guest::Vma;
+    Task->Vmas.Map({.Start = Vvar, .End = Vvar + VvarSize, .Prot = 1, .Special = Vma::Vvar, .MayWrite = false,
+                    .MayExecute = false});
+    Task->Vmas.Map({.Start = Vdso, .End = Vdso + VdsoSize, .Prot = 5, .Special = Vma::Vdso});
+    return Vdso;
   }
 
   // The launcher stops the run (the user left the tab, the app is closing): polled by the scheduler on the guest thread.
@@ -767,6 +939,10 @@ public:
       HostLockWaitTicks += Waited;
     }
     mutexLock(&MapLock);
+    // EXPERIMENT (multithreading scaling), diagnostic logging only: the hold is timed for the long-hold log below.
+    // Standard logging skips it: the core number and the thread's CPU time are two SVCs on every lock (M8 Perf 1).
+    LockTakenTicks = 0;
+    if (Logging == LogLevel::Standard) return;
     LockTakenTicks = armGetSystemTick();
     LockTakenLogTicks = LogWriteTicks;
     LockTakenCore = svcGetCurrentProcessorNumber();
@@ -779,10 +955,10 @@ public:
   }
   void UnlockRuntime() {
     // EXPERIMENT (multithreading scaling): a hold over 20 ms is logged once the lock is given back.
-    const auto Held = armGetSystemTick() - LockTakenTicks;
+    const auto Held = LockTakenTicks ? armGetSystemTick() - LockTakenTicks : 0;
     char Line[256];
     Line[0] = 0;
-    if (Logging != LogLevel::Standard && armTicksToNs(Held) > 20'000'000 && LongHoldLogs < 300) {
+    if (LockTakenTicks && armTicksToNs(Held) > 20'000'000 && LongHoldLogs < 300) {
       ++LongHoldLogs;
       u64 Cpu {};
       svcGetInfo(&Cpu, InfoType_ThreadTickCount, CUR_THREAD_HANDLE, TickCountInfo_Total);
@@ -912,6 +1088,8 @@ public:
     ExecImage Image;
     GuestAddressSpace Memory;
     uint64_t Stack {};
+    uint64_t RequestedTick {}; // M8 Perf 5 diagnostic, Detailed logging: when execve came in
+    uint64_t LoadedTick {};    // and when its image was loaded
   };
 
   struct FsState {
@@ -1110,6 +1288,12 @@ public:
     Child.SerialGuest = Launch.SingleThread;
     Child.IndependentFork = true;
     Child.NoTso = Launch.NoTso;
+    Child.JitCache = Launch.JitCache;
+    Child.LogOutput = Launch.LogOutput;
+    {
+      static constexpr const char* Levels[] {"standard", "detailed", "trace"};
+      WriteLog(("Session " + Launch.Program + " starts at log level " + Levels[static_cast<int>(Logging.load())]).c_str());
+    }
     if (Launch.Profile && !ProfileStart) {
       WriteRunCheckpoint(("Profile config: MaxInst=" + std::to_string(Child.MaxInst)).c_str());
       ProfileStart = armGetSystemTick();
@@ -1756,7 +1940,14 @@ public:
     // A futex that changed under the caller (EAGAIN) or timed out is how locks work, not a failure. Threads contend
     // on futexes constantly, and every log line is written to the SD card at once with the runtime lock held.
     const bool RoutineFutex = Registers[REG_RAX] == 202 && (Result == -11 || Result == -110);
-    if (Logging == LogLevel::Trace || (Logging == LogLevel::Detailed && Result < 0 && Result >= -4095 && !RoutineFutex)) {
+    // A name that does not exist is how library searches, PATH lookups and existence checks work. At Detailed each
+    // line cost about 1.5 ms (M8 Perf 5: stat of a missing name timed 1.59 ms, without any SD call of its own) and
+    // made up 4201 of the 4357 failure lines of a perf-suite run. Trace still logs them.
+    const auto Number = Registers[REG_RAX];
+    const bool RoutineLookup = (Result == -2 || Result == -20) &&
+                               (Number == 2 || Number == 4 || Number == 6 || Number == 21 || Number == 89 || Number == 257 ||
+                                Number == 262 || Number == 267 || Number == 269 || Number == 332 || Number == 437 || Number == 439);
+    if (Logging == LogLevel::Trace || (Logging == LogLevel::Detailed && Result < 0 && Result >= -4095 && !RoutineFutex && !RoutineLookup)) {
       char Message[160];
       std::snprintf(Message, sizeof(Message), "Guest syscall %llu at %#llx returned %lld",
                     static_cast<unsigned long long>(Registers[REG_RAX]), static_cast<unsigned long long>(Frame->State.rip),
@@ -1921,8 +2112,6 @@ private:
     std::shared_ptr<DescriptorState> Descriptors;
     std::shared_ptr<OpenFile> PendingFifo;
     std::optional<RecordLockWait> PendingRecordLock;
-    std::unique_ptr<void, decltype(&std::free)> ReturnStack {nullptr, &std::free};
-    uint64_t ReturnStackTop {};
     uint64_t ClearTid {};
     uint64_t SignalMask {};
     SignalQueue Pending;
@@ -2021,6 +2210,8 @@ private:
     // watchdog and the CPU clocks can tell how long this thread alone has run. StopArmed: the watchdog
     // already asked it to stop.
     uint64_t GuestSince {};
+    // GuestAddressSpace::MappingGeneration when this thread's JIT page cache was last cleared (0: never).
+    uint64_t PageCacheGeneration {};
     uint64_t EnteredNs {}; // EXPERIMENT: when the thread last went into guest code (dispatch or syscall return)
     // CPU ticks of its host thread when its CPU time was last committed (CommitCpuTime), and the monotonic time then;
     // 0 outside a dispatch.
@@ -2072,6 +2263,9 @@ private:
   void ReleaseRuntime() {
     AfterRuntimeEntry();
     Current = nullptr;
+    // The wakes go out before the unlock on purpose. Signalling them after it (0.20.57) made pipe round trips 10 %
+    // faster but futex round trips 2.4x slower: a woken thread no longer had the lock handed to it at the unlock,
+    // so the waker reached its own futex wait first and slept as well.
     UnlockRuntime();
   }
 
@@ -2254,6 +2448,31 @@ private:
     return true;
   }
 
+  // A locked operation the host cannot do in place (CheckedGuestMemory::ResolveAtomic): called from generated code on the
+  // guest thread, without the lock. The thread counts as out of guest code while it waits, so a stop another thread
+  // raises (or another split operation) does not wait for it; one split operation per process runs at a time. Returns
+  // with the lock held and every other thread of the process held out of guest code, until EndSplitAtomic.
+  void BeginSplitAtomic() override {
+    auto* const Slot = HostSlot;
+    LockSite = 4;
+    LockRuntime();
+    LockSite = 0;
+    LeftGuest(*Slot);
+    Enter(*Slot);
+    while (Task->SplitAtomicOwner) WaitForQuiesce(1'000'000);
+    Task->SplitAtomicOwner = Slot->TID;
+    StopThreads(Task->PID, Slot, 0, false);
+  }
+
+  void EndSplitAtomic() override {
+    auto* const Slot = HostSlot;
+    ReleaseStop(Task->PID, false);
+    Task->SplitAtomicOwner = 0;
+    NotifyQuiesce();
+    BeginGuest(*Slot);
+    ReleaseRuntime();
+  }
+
   void ReleaseStop(uint32_t PID, bool Pinned) {
     const auto Found = Processes.find(PID);
     if (Found == Processes.end()) return;
@@ -2319,6 +2538,24 @@ private:
 
   void DestroyCore(GuestThread& Slot) {
     if (!Slot.Core) return;
+    // M8 Perf 5 diagnostic, Detailed logging: what translation cost this core, one per thread and program image (exec and exit
+    // end it), with the program it ran.
+    if (Slot.Core->ThreadStats && Logging != LogLevel::Standard && Slot.JitStats.AccumulatedJITCount + Slot.JitStats.AccumulatedDiskCacheHitCount) {
+      const auto& Stats = Slot.JitStats;
+      const auto Owner = Processes.find(Slot.PID);
+      char Line[320];
+      std::snprintf(Line, sizeof(Line),
+                    "JIT of thread %u (process %u): %llu blocks compiled in %llu ms (publish %llu ms), cache %llu hits / %llu misses, "
+                    "%llu lookup-cache misses; program %s",
+                    Slot.TID, Slot.PID, static_cast<unsigned long long>(Stats.AccumulatedJITCount),
+                    static_cast<unsigned long long>(armTicksToNs(Stats.AccumulatedJITTime) / 1'000'000),
+                    static_cast<unsigned long long>(armTicksToNs(Stats.AccumulatedJITPublishTime) / 1'000'000),
+                    static_cast<unsigned long long>(Stats.AccumulatedDiskCacheHitCount),
+                    static_cast<unsigned long long>(Stats.AccumulatedDiskCacheMissCount),
+                    static_cast<unsigned long long>(Stats.AccumulatedCacheMissCount),
+                    Owner == Processes.end() || Owner->second.ExecutablePath.empty() ? "?" : Owner->second.ExecutablePath.c_str());
+      WriteLog(Line);
+    }
     if (Slot.Core->ThreadStats) {
       ProfileJitTicks += Slot.JitStats.AccumulatedJITTime;
       ProfileJitBlocks += Slot.JitStats.AccumulatedJITCount;
@@ -2433,7 +2670,12 @@ private:
     }
     Slot.DispatchStartTicks = CurrentThreadTicks();
     Slot.CpuMarkNs = MonotonicNs();
-    Slot.LastCpu = GuestCpuOfCore(static_cast<uint32_t>(svcGetCurrentProcessorNumber()));
+    // The core is sampled once per dispatch, not per syscall: each query is a kernel call (M8 Perf 4).
+    {
+      const auto Core = static_cast<uint32_t>(svcGetCurrentProcessorNumber());
+      Slot.LastCpu = GuestCpuOfCore(Core);
+      Slot.CoresSeen |= 1u << Core;
+    }
     if (Task->TraceFirstDispatch && Logging == LogLevel::Trace) {
       LogFirstDispatch(*Slot.Core->CurrentFrame);
       FirstDispatchCompileCheckpoints = 11;
@@ -2541,18 +2783,15 @@ private:
       }
       Slot = &*Free;
     }
-    constexpr auto Size = FEXCore::Core::InternalThreadState::CALLRET_STACK_SIZE;
-    Slot->ReturnStack.reset(std::aligned_alloc(GuestPageSize, Size));
-    if (!Slot->ReturnStack) {
-      WriteRunCheckpoint("Guest thread creation: could not allocate the JIT return stack.");
-      return false;
-    }
-    std::memset(Slot->ReturnStack.get(), 0, Size);
-    Slot->ReturnStackTop = reinterpret_cast<uint64_t>(Slot->ReturnStack.get()) + Size - 16;
-    State.callret_sp = Slot->ReturnStackTop;
+    // No JIT call-return shadow stack: the Switch 2 JIT does not use one (FEXCore JIT/BranchOps.cpp,
+    // UseCallRetStack), so the thread has no stack for it (CallRetStackBase null). Each thread used to allocate and
+    // zero 4 MiB for it, and every code invalidation zeroed it again (VirtualDontNeed is a memset on Horizon).
+    State.callret_sp = 0;
     Slot->Core = Context.CreateThread(&State);
-    if (Processes.at(PID).Profile) Slot->Core->ThreadStats = &Slot->JitStats;
-    Slot->Core->CallRetStackBase = Slot->ReturnStack.get();
+    // M8 Perf 5 diagnostic, Detailed logging: diagnostic logging also counts translation per thread (two counter reads per
+    // compiled block, one atomic add per lookup-cache miss), reported when the thread ends (GuestThreadMain).
+    if (Processes.at(PID).Profile || Logging != LogLevel::Standard) Slot->Core->ThreadStats = &Slot->JitStats;
+    Slot->Core->CallRetStackBase = nullptr;
     Slot->TID = TID;
     Slot->PID = PID;
     Slot->Descriptors = Current && Current->PID == PID ? Current->Descriptors :
@@ -2581,9 +2820,6 @@ private:
   void Dispatch(ContextType& Context) {
     auto& Slot = *Current;
     auto* Frame = Slot.Core->CurrentFrame;
-    // The syscall trampoline spills the guest registers. Its host call/return
-    // cache is dispensable and may contain entries invalidated by another guest thread.
-    Frame->State.callret_sp = Slot.ReturnStackTop;
     Frame->InSyscallInfo = 0;
     std::jmp_buf Return;
     auto* const Previous = HostReturn;
@@ -2693,14 +2929,19 @@ private:
   // the Dispatch, so a thread that makes many syscalls is still preempted a quantum after it was dispatched.
   void BeginGuest(GuestThread& Slot) {
     auto& Owner = Processes.at(Slot.PID);
-    // Mappings can change while a thread is out of the JIT, including
-    // during a syscall that returns without redispatching.
-    if (Owner.CheckedMemory) Slot.Core->CurrentFrame->ClearGuestPageCache();
+    // Mappings can change while a thread is out of the JIT, including during a syscall that returns without
+    // redispatching: its page cache goes once any address space changed since it was built.
+    if (Owner.CheckedMemory) {
+      const auto Generation = Switch2Guest::GuestAddressSpace::MappingGeneration();
+      if (Slot.PageCacheGeneration != Generation) {
+        Slot.Core->CurrentFrame->ClearGuestPageCache();
+        Slot.PageCacheGeneration = Generation;
+      }
+    }
     PollWord(Slot.Core, FEXCore::Core::InterruptPollTargetOffset).store(0, std::memory_order_relaxed);
     PollWord(Slot.Core, FEXCore::Core::InterruptPollRequestOffset).store(0, std::memory_order_relaxed);
     mutexLock(&Preempt.Lock);
     Preempt.Entries[&Slot - Threads.data()] = {Slot.Core, Slot.GuestSince, false, Owner.SerialGuest, Owner.Profile};
-    Slot.CoresSeen |= 1u << svcGetCurrentProcessorNumber();
     ++Slot.Dispatches;
     if (!Slot.FirstGuestNs) Slot.FirstGuestNs = MonotonicNs();
     Slot.EnteredNs = MonotonicNs();
@@ -2753,7 +2994,7 @@ private:
     uint32_t Resident {};
   };
   // Adds the CPU time the slot's thread used since the last commit to the thread, its process and the CPU it was
-  // counted on, and starts the next stretch on the CPU it runs on now. Runs on the slot's own host thread with the
+  // counted on, and starts the next stretch. Runs on the slot's own host thread with the
   // lock held: at every syscall and when a dispatch ends. Every CPU's count only grows.
   void CommitCpuTime(GuestThread& Slot) {
     if (!Slot.DispatchStartTicks) return;
@@ -2765,7 +3006,8 @@ private:
     CpuBusyTicks[std::min<uint32_t>(Slot.LastCpu, CpuBusyTicks.size() - 1)] += Used;
     Slot.DispatchStartTicks = Now;
     Slot.CpuMarkNs = MonotonicNs();
-    Slot.LastCpu = GuestCpuOfCore(static_cast<uint32_t>(svcGetCurrentProcessorNumber()));
+    // LastCpu stays the core the dispatch started on (GuestThreadPass): asking the kernel on every syscall cost a
+    // kernel call each (M8 Perf 4). Per-CPU busy time (/proc/stat) is attributed per dispatch stretch.
   }
 
   // CPU time a slot's thread used since its last commit. The running slot reads its own host thread. Horizon updates
@@ -2901,6 +3143,7 @@ private:
   // Realtime timers keep realtime deadlines and need no re-arming; TFD_TIMER_CANCEL_ON_SET timerfds
   // become readable and report ECANCELED once (timerfd_clock_was_set).
   void RealtimeClockSet() {
+    PublishVdsoClock();
     const auto Mono = MonotonicNs();
     for (auto& Thread : Threads) {
       if (!Thread.Core || Thread.Exited || Thread.Waiting != WaitKind::Sleep || !Thread.RealtimeTarget) continue;
@@ -4938,6 +5181,8 @@ private:
     bool IndependentFork {};
     bool ForkOverlapLogged {};
     bool NoTso {}; // EXPERIMENT: the session's .no-tso sidecar; its processes' contexts translate without TSO
+    SessionLaunch::JitCacheMode JitCache {}; // M8 Perf 5: the session's .jit-cache sidecar
+    bool LogOutput {}; // the session's .log-output sidecar: its processes' output reaches the log at every log level
     // x86 memory ordering (TSO) is emulated once another thread can watch this process's memory while it runs: from
     // its second thread, or from a mapping of memory another process can run against (memfd, tmpfs, System V shm).
     // Until then plain loads and stores are translated (about 9 % faster). Inherited by fork, reset by exec.
@@ -4954,6 +5199,8 @@ private:
     // it is done, and a reaped process can leave the table. ExecBy: the thread whose execve is pending.
     uint32_t StopRequests {};
     uint32_t Pins {};
+    // The thread that runs a split locked operation (BeginSplitAtomic) and holds the other threads out of guest code.
+    uint32_t SplitAtomicOwner {};
     bool Retiring {};
     bool Retired {};
     GuestThread* ExecBy {};
@@ -5361,14 +5608,14 @@ private:
   void FlushTmpfsDeletes() {
     if (PendingTmpfsDeletes.empty()) return;
     FsFileSystem SdCard {};
-    if (R_FAILED(SdRetry(fsOpenSdCardFileSystem, &SdCard))) return;
+    if (R_FAILED(OpenSdSession(&SdCard))) return;
     auto Queue = std::move(PendingTmpfsDeletes);
     PendingTmpfsDeletes.clear();
     for (const auto& Folder : Queue) {
       TmpfsFolders.erase(Folder);
       DeleteTmpfsTree(SdCard, Folder);
     }
-    fsFsClose(&SdCard);
+    CloseSdSession(&SdCard);
   }
 
   // The runtime ends with the main process, so every folder of this run goes, whoever still holds the file system.
@@ -5380,17 +5627,17 @@ private:
   // A crashed run leaves its folders behind; nothing of an earlier run is alive now.
   void CleanStaleTmpfs() {
     FsFileSystem SdCard {};
-    if (R_FAILED(SdRetry(fsOpenSdCardFileSystem, &SdCard))) return;
+    if (R_FAILED(OpenSdSession(&SdCard))) return;
     DeleteTmpfsTree(SdCard, std::string(TmpfsArea));
     for (const auto Old : OldTmpfsAreas) DeleteTmpfsTree(SdCard, std::string(Old));
-    fsFsClose(&SdCard);
+    CloseSdSession(&SdCard);
   }
 
   // The SD card mount covers /mnt/sd: the directory is created once in a RootFS that has /mnt (a mount point must
   // exist for ls /mnt and stat to show it). A missing RootFS is left alone.
   void EnsureCardMountPoint() {
     FsFileSystem SdCard {};
-    if (R_FAILED(SdRetry(fsOpenSdCardFileSystem, &SdCard))) return;
+    if (R_FAILED(OpenSdSession(&SdCard))) return;
     FsDirEntryType Type {};
     const auto Point = RootPath + std::string(CardMountPoint);
     if (!EntryType(SdCard, RootPath + "/mnt", Type) && Type == FsDirEntryType_Dir && EntryType(SdCard, Point, Type) == -2) {
@@ -5404,17 +5651,17 @@ private:
         SaveInodeStore();
       }
     }
-    fsFsClose(&SdCard);
+    CloseSdSession(&SdCard);
   }
 
   // The folder that holds a new memory file system: created empty with the superblock's mode and owner.
   int64_t CreateTmpfsFolder(Switch2Guest::Mounts::Superblock& Sb) {
     FsFileSystem SdCard {};
-    if (const auto Status = SdRetry(fsOpenSdCardFileSystem, &SdCard); R_FAILED(Status)) return SdFileError(Status);
+    if (const auto Status = OpenSdSession(&SdCard); R_FAILED(Status)) return SdFileError(Status);
     auto Error = SdFileError(SdRetry(fsFsCreateDirectory, &SdCard, TmpfsArea.data()));
     if (Error == -17) Error = 0;
     if (!Error) Error = CreateNativeEntry(SdCard, Sb.FsRoot, Sb.Mode, true);
-    fsFsClose(&SdCard);
+    CloseSdSession(&SdCard);
     if (Error) return Error;
     const auto Inode = SdInode(Sb.FsRoot);
     auto& Record = Inodes[Inode];
@@ -5434,7 +5681,7 @@ private:
   MountLookup LookupForMount(std::string_view Name, bool Follow = true) {
     MountLookup Out;
     FsFileSystem SdCard {};
-    if (const auto Status = SdRetry(fsOpenSdCardFileSystem, &SdCard); R_FAILED(Status)) {
+    if (const auto Status = OpenSdSession(&SdCard); R_FAILED(Status)) {
       Out.Error = SdFileError(Status);
       return Out;
     }
@@ -5456,7 +5703,7 @@ private:
         Out.Directory = !Out.Error && Type == FsDirEntryType_Dir;
       }
     }
-    fsFsClose(&SdCard);
+    CloseSdSession(&SdCard);
     Out.At = {LastMount, std::move(Path)};
     Out.Name = std::string {Name};
     return Out;
@@ -5776,26 +6023,56 @@ private:
     Code->L = 1;
   }
 
-  bool InitializeProcessContext(GuestProcess& Process, bool CheckedMemory = false) {
+  // The one description of the console CPU every FEX context gets (exec, fork, spawn). The ID registers are not readable
+  // from EL0, so only what the Perf 0 probe executed with correct results on all six cores is on
+  // (docs/perf/2026-11-30-baseline/findings.md, PerfProbe cpu.base_features and feature.*):
+  // LSE, RCPC, LRCPC2 (TSOImm9; mtprobe 3 too), CRC32, AES, PMULL 128-bit, SHA1/SHA256, FlagM, DotProd.
+  // Off: FCMA, JSCVT and AFP (absent: they ended the probe or did not stick); DC CIVAC/CVAC (only DC CVAU was run);
+  // FlagM2, FRINTTS, SVE, MOPS, CSSC, RNG, I8MM, BF16, ECV, WFxT (never executed). With RCPC, FEX's x86 memory-ordering
+  // (TSO) loads and stores cost about 9 % instead of 8x.
+  static FEXCore::HostFeatures ConsoleHostFeatures() {
     FEXCore::HostFeatures Features {};
     Features.ProcessFeatures.Is64BitMode = true;
+    // CTR_EL0.DminLine (log2 of 4-byte words): 64-byte lines on the console (PerfProbe cpu.ctr_el0 = 0x9444c004).
     Features.DCacheLineLog2 = 4;
-    // The console's Cortex-A78C runs LSE atomics, RCPC (LDAPR) and LRCPC2 (LDAPUR/STLUR); mtprobe 3 executed all three
-    // (docs/MultithreadingSdk.md). With RCPC, FEX's x86 memory-ordering (TSO) loads and stores cost about 9 % instead of 8x.
     Features.SupportsAtomics = true;
     Features.SupportsRCPC = true;
     Features.SupportsTSOImm9 = true;
+    Features.SupportsCRC = true;
+    Features.SupportsAES = true;
+    Features.SupportsPMULL_128Bit = true;
+    Features.SupportsSHA = true;
+    Features.SupportsFlagM = true;
+    Features.SupportsDotProd = true;
     // One MIDR per core the guest sees. FEX sizes its per-CPU table from this list; empty, the brand-string leaves
     // (0x80000002-4, read for /proc/cpuinfo) index past an empty table and crash. MIDR_EL1 is not readable from EL0
     // on the console, so the value is the A78C's implementer (0x41, Arm) and part (0xd4b) with variant and revision
     // 0: FEX matches only implementer and part.
     Features.CPUMIDRs.assign(HostCpuCount(), 0x410f'd4b0u);
+    return Features;
+  }
+  // Host memory the shared translation cache may hold (blobs are never evicted; a full cache stops storing).
+  static constexpr uint64_t JitCacheBytes = 96ull << 20;
+  // FEAT_LSE2: LSE atomics on any address inside one 16-byte block (PerfProbe feature.lse2_unaligned_atomic).
+  static constexpr bool ConsoleUnalignedAtomics = true;
+
+  bool InitializeProcessContext(GuestProcess& Process, bool CheckedMemory = false) {
+    auto Features = ConsoleHostFeatures();
     // FEX reads its configuration when it creates the context.
     FEXCore::Config::Set(FEXCore::Config::CONFIG_TSOENABLED, Process.NoTso ? "0" : "1");
     FEXCore::Config::Set(FEXCore::Config::CONFIG_MAXINST, std::to_string(Process.MaxInst));
+    // M8 Perf 5: one translation cache for every process of the runtime, in memory (FEXCore
+    // DiskCache.h, Switch 2). Blocks are keyed by a hash of their guest bytes and stored relocatable, so a fork child,
+    // an exec'd program or a library loaded at another address reuses what any process already translated. A hit
+    // needs the guest bytes to match, so diverged code is never shared.
+    const bool Cache = Process.JitCache != SessionLaunch::JitCacheMode::Off;
+    FEXCore::Config::Set(FEXCore::Config::CONFIG_DISKCACHE, Cache ? "1" : "0");
+    FEXCore::Config::Set(FEXCore::Config::CONFIG_DISKCACHEMEMORYSIZE, Cache ? std::to_string(JitCacheBytes) : "0");
+    FEXCore::Config::Set(FEXCore::Config::CONFIG_DISKCACHEVALIDATION,
+                         Process.JitCache == SessionLaunch::JitCacheMode::Validate ? "1" : "0");
     Process.CheckedMemory = CheckedMemory;
     Process.Context = CheckedMemory
-      ? ContextType::CreateNewContext(Features, std::make_shared<Switch2Guest::CheckedGuestMemory>(Process.Mm))
+      ? ContextType::CreateNewContext(Features, std::make_shared<Switch2Guest::CheckedGuestMemory>(Process.Mm, ConsoleUnalignedAtomics, this))
       : ContextType::CreateNewContext(Features);
     Process.Context->SetSignalDelegator(&Process.Signals);
     Process.Context->SetSyscallHandler(this);
@@ -6157,6 +6434,8 @@ private:
     const auto Flags = Request.Flags, ChildTid = Request.ChildTid;
     constexpr uint64_t ChildSetTid = CloneChildSettid, ChildClearTid = CloneChildCleartid;
     std::optional<GuestAddressSpace> Independent;
+    // M8 Perf 5 diagnostic, Detailed logging: where a fork's time goes (0.20.59: fork + _exit + wait 16 ms).
+    const auto ForkStart = armGetSystemTick();
     if (Task->IndependentFork) {
       Independent = Task->Memory.ForkIndependent();
       if (!Independent) return -12;
@@ -6226,6 +6505,8 @@ private:
     Child.IndependentFork = Task->IndependentFork;
     Child.SerialGuest = Task->SerialGuest;
     Child.NoTso = Task->NoTso;
+    Child.JitCache = Task->JitCache;
+    Child.LogOutput = Task->LogOutput;
     Child.Tso = Task->Tso; // its shared mappings stay; one thread alone may be enough, but this stays safe
     Child.Profile = Task->Profile;
     Child.MaxInst = Task->MaxInst;
@@ -6254,8 +6535,10 @@ private:
     if (Request.Stack) State.gregs[FEXCore::X86State::REG_RSP] = Request.Stack;
     if (Flags & CloneSettls) State.fs_cached = Request.TLS;
     ProcessCheckpoint("Fork request, creating child FEX context");
-    if (!InitializeProcessContext(Child, Task->CheckedMemory) ||
-        !AddThread(*Child.Context, State, PID, Flags & ChildClearTid ? ChildTid : 0, PID)) {
+    const auto ForkContextStart = armGetSystemTick();
+    const bool ContextReady = InitializeProcessContext(Child, Task->CheckedMemory);
+    const auto ForkThreadStart = armGetSystemTick();
+    if (!ContextReady || !AddThread(*Child.Context, State, PID, Flags & ChildClearTid ? ChildTid : 0, PID)) {
       ChildNs.Pid->Release(PID);
       Processes.erase(PID);
       return -11;
@@ -6280,6 +6563,17 @@ private:
     Child.TraceFirstDispatch = true;
     Child.StartupSyscallCheckpoints = Logging == LogLevel::Trace ? 6 : 0;
     ProcessCheckpoint("Fork request, child ready");
+    if (Logging != LogLevel::Standard) {
+      const auto Us = [](uint64_t Ticks) { return static_cast<unsigned long long>(armTicksToNs(Ticks) / 1000); };
+      const auto End = armGetSystemTick();
+      char Line[256];
+      std::snprintf(Line, sizeof(Line),
+                    "Fork of process %u into %u: %llu us (memory %llu us for %llu KiB resident, %s; context %llu us; thread %llu us)",
+                    Task->PID, PID, Us(End - ForkStart), Us(ForkContextStart - ForkStart),
+                    static_cast<unsigned long long>(Child.Memory.ResidentBytes() / 1024), Task->IndependentFork ? "copied" : "saved",
+                    Us(ForkThreadStart - ForkContextStart), Us(End - ForkThreadStart));
+      WriteLog(Line);
+    }
     return PID;
   }
 
@@ -6827,6 +7121,7 @@ private:
 
   // execve and execveat (AT_EMPTY_PATH 0x1000, AT_SYMLINK_NOFOLLOW 0x100).
   int64_t ExecGuest(uint64_t Directory, uint64_t PathAddress, uint64_t Argv, uint64_t Envp, uint64_t Flags) {
+    const auto ExecRequested = armGetSystemTick();
     if (Flags & ~uint64_t {0x1100}) return Invalid;
     const auto Text = GuestString(PathAddress);
     if (!Text) return Text.Error;
@@ -6926,7 +7221,7 @@ private:
     if (!InstallExecMappings(Memory, Request)) return -12;
     const auto Stack = Memory.Allocate(MainStackSize, PF_R | PF_W);
     if (!Stack) return -12;
-    Task->PendingExec = PendingExecutable {std::move(Request), std::move(Memory), Stack};
+    Task->PendingExec = PendingExecutable {std::move(Request), std::move(Memory), Stack, ExecRequested, armGetSystemTick()};
     Task->ExecBy = Current;
     return 0;
   }
@@ -7057,7 +7352,17 @@ private:
     Task->HasDispatched = false;
     Task->TraceFirstDispatch = true;
     Task->StartupSyscallCheckpoints = Logging == LogLevel::Trace ? 12 : 0;
-    WriteLog(("Guest exec " + Image.Path).c_str());
+    if (Logging != LogLevel::Standard) {
+      // M8 Perf 5 diagnostic, Detailed logging: load (path walk, ELF and interpreter mapped) and switch (other threads gone,
+      // old image dropped, new context state).
+      const auto Us = [](uint64_t Ticks) { return static_cast<unsigned long long>(armTicksToNs(Ticks) / 1000); };
+      char Line[160];
+      std::snprintf(Line, sizeof(Line), " (load %llu us, switch %llu us)", Us(Candidate.LoadedTick - Candidate.RequestedTick),
+                    Us(armGetSystemTick() - Candidate.LoadedTick));
+      WriteLog(("Guest exec " + Image.Path + Line).c_str());
+    } else {
+      WriteLog(("Guest exec " + Image.Path).c_str());
+    }
     return true;
   }
 
@@ -7768,9 +8073,15 @@ private:
   int64_t ReadEventFd(OpenFile& File, char* Buffer, uint64_t Count) {
     if (Count < sizeof(uint64_t)) return Invalid;
     uint64_t Value {};
-    if (File.Event->Read(Value) < 0) return File.Nonblocking() ? -11 : WaitForIO();
+    auto& Event = *File.Event;
+    const bool WasWritable = Event.Writable();
+    if (Event.Read(Value) < 0) return File.Nonblocking() ? -11 : WaitForIO();
     std::memcpy(Buffer, &Value, sizeof(Value));
-    ++IOEpoch; // a writer may have room now
+    // A writer may have room now. Only a blocked writer or a poller can be waiting for that (see ReadSocket).
+    if (!WasWritable || Event.WriterBlocked || Event.Polled) {
+      Event.WriterBlocked = false;
+      ++IOEpoch;
+    }
     return sizeof(Value);
   }
 
@@ -7779,7 +8090,11 @@ private:
     uint64_t Add {};
     std::memcpy(&Add, Buffer, sizeof(Add));
     const auto Result = File.Event->Write(Add);
-    if (Result == -11) return File.Nonblocking() ? -11 : WaitForIO();
+    if (Result == -11) {
+      if (File.Nonblocking()) return -11;
+      File.Event->WriterBlocked = true;
+      return WaitForIO();
+    }
     if (Result < 0) return Result;
     if (Add) ++IOEpoch;
     return sizeof(Add);
@@ -7864,7 +8179,10 @@ private:
   // Poll mask of an anonymous descriptor.
   uint16_t AnonymousEvents(const OpenFile& File) const {
     if (File.TimerFd) return File.TimerFd->Ticks ? 1 : 0;
-    if (File.Event) return (File.Event->Readable() ? 1 : 0) | (File.Event->Writable() ? 4 : 0);
+    if (File.Event) {
+      File.Event->Polled = true; // its reads now wake pollers (ReadEventFd)
+      return (File.Event->Readable() ? 1 : 0) | (File.Event->Writable() ? 4 : 0);
+    }
     if (File.Inotify) return File.Inotify->Instance.Readable() ? 1 : 0;
     if (File.Epoll) {
       const auto Ready = File.Epoll->Set.AnyReady(
@@ -8218,9 +8536,9 @@ private:
     }
     Result.Path.clear();
     FsFileSystem SdCard {};
-    if (R_SUCCEEDED(SdRetry(fsOpenSdCardFileSystem, &SdCard))) {
+    if (R_SUCCEEDED(OpenSdSession(&SdCard))) {
       if (ResolveSdPath(FD, Pathname, SdCard, Result.Path, false)) Result.Path.clear();
-      fsFsClose(&SdCard);
+      CloseSdSession(&SdCard);
     }
     return Result;
   }
@@ -8920,14 +9238,19 @@ private:
   int64_t WithDiskFile(const OpenFile& File, uint32_t Mode, Operation Use) {
     const auto Node = Inodes.find(File.Inode);
     const auto Path = Node != Inodes.end() && Node->second.ManagedFile ? ObjectPath(Node->second.BackingObject.value_or(File.Inode)) : File.Path;
-    FsFileSystem SdCard {};
-    if (const auto Status = SdRetry(fsOpenSdCardFileSystem, &SdCard); R_FAILED(Status)) return SdFileError(Status);
     FsFile Native {};
-    const auto Status = SdRetry(fsFsOpenFile, &SdCard, Path.c_str(), Mode, &Native);
-    fsFsClose(&SdCard);
-    if (R_FAILED(Status)) return SdFileError(Status);
+    const bool Reading = Mode == FsOpenMode_Read;
+    if (!Reading || !TakeCachedSdFile(Path, Native)) {
+      FsFileSystem SdCard {};
+      if (const auto Status = OpenSdSession(&SdCard); R_FAILED(Status)) return SdFileError(Status);
+      const auto Status = SdRetry(fsFsOpenFile, &SdCard, Path.c_str(), Mode, &Native);
+      CloseSdSession(&SdCard);
+      if (R_FAILED(Status)) return SdFileError(Status);
+    }
     const auto Result = Use(Native);
-    fsFileClose(&Native);
+    // A handle that just failed is not kept for the next call.
+    if (Reading && Result >= 0) ReturnSdFile(Path, Native);
+    else fsFileClose(&Native);
     return Result;
   }
 
@@ -9006,7 +9329,7 @@ private:
     RetiredBackingObjects.insert(Candidate);
     InodeStoreDirty = true;
     FsFileSystem SdCard {};
-    if (const auto Status = SdRetry(fsOpenSdCardFileSystem, &SdCard); R_FAILED(Status)) return SdFileError(Status);
+    if (const auto Status = OpenSdSession(&SdCard); R_FAILED(Status)) return SdFileError(Status);
     const auto Commit = [&] {
       if (const auto Error = SaveInodeStore(); Error) return Error;
       return SdFileError(SdRetry(fsFsCommit, &SdCard));
@@ -9070,7 +9393,7 @@ private:
         }
       }
     }
-    fsFsClose(&SdCard);
+    CloseSdSession(&SdCard);
     if (!Error) InvalidateReadCache(File.Inode);
     return Error;
   }
@@ -9154,9 +9477,9 @@ private:
     const auto Existing = Inodes.find(File.Inode);
     if (Existing == Inodes.end() || !Existing->second.ManagedFile) {
       FsFileSystem SdCard {};
-      if (const auto Status = SdRetry(fsOpenSdCardFileSystem, &SdCard); R_FAILED(Status)) return SdFileError(Status);
+      if (const auto Status = OpenSdSession(&SdCard); R_FAILED(Status)) return SdFileError(Status);
       const auto Promotion = PromoteSdFile(SdCard, File.Path);
-      fsFsClose(&SdCard);
+      CloseSdSession(&SdCard);
       if (Promotion) return Promotion;
     }
     auto& Record = Inodes.at(File.Inode);
@@ -9243,9 +9566,9 @@ private:
         int64_t Links = 2;
         if (!IsOverflowDirectory(File->Path)) {
           FsFileSystem SdCard {};
-          if (const auto Status = SdRetry(fsOpenSdCardFileSystem, &SdCard); R_FAILED(Status)) return SdFileError(Status);
+          if (const auto Status = OpenSdSession(&SdCard); R_FAILED(Status)) return SdFileError(Status);
           Links = DirectoryLinks(SdCard, File->Path);
-          fsFsClose(&SdCard);
+          CloseSdSession(&SdCard);
           if (Links < 0) return Links;
         }
         Info.Links = Links + OverflowSubdirectories(File->Path);
@@ -10327,7 +10650,7 @@ private:
       M.CachedKb = M.ShmemKb;
       return Pf::FormatMeminfo(M);
     }
-    if (Name == "/proc/cpuinfo") return Pf::FormatCpuinfo(ProcCpuid(), Cpus);
+    if (Name == "/proc/cpuinfo") return Pf::FormatCpuinfo(ProcCpuid(), Cpus, CpuClockKHz.load() / 1000);
     // /proc/version: the release and version uname reports.
     if (Name == "/proc/version") return Pf::FormatVersion(UnameRelease, UnameVersion);
     // The types mount(2) creates (KnownFsType), the devtmpfs of /dev, and the FAT card.
@@ -10511,8 +10834,8 @@ private:
       const std::string Base = "/sys/devices/system/cpu/cpu" + std::to_string(Cpu);
       if (Cpu) File(Base + "/online", 0644, Text("1\n"));
       for (const auto& Topology : Sf::TopologyFiles(Cpu, Cpus)) File(Base + "/topology/" + std::string(Topology.Name), 0444, Text(Topology.Text));
-      File(Base + "/cpufreq/scaling_cur_freq", 0444, Text(Switch2Guest::Sysctl::FormatUnsigned(Sf::CpuFreqKHz)));
-      File(Base + "/cpufreq/cpuinfo_max_freq", 0444, Text(Switch2Guest::Sysctl::FormatUnsigned(Sf::CpuFreqKHz)));
+      File(Base + "/cpufreq/scaling_cur_freq", 0444, Text(Switch2Guest::Sysctl::FormatUnsigned(CpuClockKHz.load())));
+      File(Base + "/cpufreq/cpuinfo_max_freq", 0444, Text(Switch2Guest::Sysctl::FormatUnsigned(CpuClockKHz.load())));
       File(Base + "/cpufreq/cpuinfo_min_freq", 0444, Text(Switch2Guest::Sysctl::FormatUnsigned(Sf::CpuFreqMinKHz)));
       File(Base + "/cpufreq/scaling_governor", 0644, Text(std::string(Sf::CpuGovernor)));
     }
@@ -10901,12 +11224,12 @@ private:
 
   int64_t PathStatUnmounted(uint64_t Directory, std::string_view Name, LinuxStat& Info, std::string* Resolved, bool Follow) {
     FsFileSystem SdCard {};
-    if (const auto Status = SdRetry(fsOpenSdCardFileSystem, &SdCard); R_FAILED(Status)) return SdFileError(Status);
+    if (const auto Status = OpenSdSession(&SdCard); R_FAILED(Status)) return SdFileError(Status);
     std::string Path;
     auto Error = ResolveSdPath(Directory, Name, SdCard, Path, Follow);
     if (!Error) {
       if (const auto Target = ProcLink(Path); !Target.empty()) {
-        fsFsClose(&SdCard);
+        CloseSdSession(&SdCard);
         Info = MakeStat(0120777, Target.size(), VirtualInode(std::string_view(Path).substr(RootPath.size())));
         Info.Device = KernelFileDevice(std::string_view(Path).substr(RootPath.size()));
         ApplyInputMetadata(Info, std::string_view(Path).substr(RootPath.size()));
@@ -10915,7 +11238,7 @@ private:
       }
       if (const auto Shm = ShmEntryName(Path)) {
         if (const auto Entry = ShmFiles.find(*Shm); Entry != ShmFiles.end()) {
-          fsFsClose(&SdCard);
+          CloseSdSession(&SdCard);
           if (Name.ends_with('/')) return -20;
           Info = ShmFileStat(Entry->second);
           if (Resolved) *Resolved = std::move(Path);
@@ -10924,7 +11247,7 @@ private:
       }
       if (const auto Queue = MqueueEntryName(Path)) {
         if (const auto Entry = Ipc().MqueueNames.find(*Queue); Entry != Ipc().MqueueNames.end()) {
-          fsFsClose(&SdCard);
+          CloseSdSession(&SdCard);
           if (Name.ends_with('/')) return -20;
           Info = MakeStat(ModeForInode(Entry->second->Inode, 0100000 | Entry->second->Mode), 80, Entry->second->Inode); // FILENT_SIZE
           Info.Device = DevDevice;
@@ -10933,7 +11256,7 @@ private:
         }
       }
       if (const auto VirtualDir = VirtualDirectory(Path); !VirtualDir.empty()) {
-        fsFsClose(&SdCard);
+        CloseSdSession(&SdCard);
         Info = MakeStat(VirtualDirectoryMode(VirtualDir), 0, VirtualInode(VirtualDir));
         Info.Device = VirtualDir.starts_with("/dev") ? DevDevice : KernelFileDevice(VirtualDir);
         if (VirtualDir == ShmDirectory) ShmDirectoryStat(Info);
@@ -10946,7 +11269,7 @@ private:
         const auto GuestPath = std::string_view(Path).substr(RootPath.size());
         if (const auto Link = ProcNs(GuestPath)) {
           // A namespace link: a symlink to "user:[4026531837]"; followed, the nsfs file of that namespace.
-          fsFsClose(&SdCard);
+          CloseSdSession(&SdCard);
           if (Name.ends_with('/')) return -20;
           if (!Follow) {
             Info = MakeStat(0120777, Link->Text.size(), VirtualInode(GuestPath));
@@ -10962,7 +11285,7 @@ private:
         }
         if (GuestPath.starts_with(EventPrefix)) {
           const auto* Node = EvdevAt(GuestPath);
-          fsFsClose(&SdCard);
+          CloseSdSession(&SdCard);
           if (!Node) return -2;
           if (Name.ends_with('/')) return -20;
           Info = EvdevStat(**Node);
@@ -10973,7 +11296,7 @@ private:
         const bool Device = Kind != CharDev::None;
         const auto Contents = ProcFile(GuestPath);
         if (Device || Contents) {
-          fsFsClose(&SdCard);
+          CloseSdSession(&SdCard);
           if (Name.ends_with('/')) return -20;
           // Linux reports zero for sysfs/proc attributes and the actual size for udev's regular database files.
           const bool UdevRecord = PathContains(UdevDirectory, GuestPath);
@@ -10989,14 +11312,14 @@ private:
           return 0;
         }
         if (PathContains(UdevDirectory, GuestPath)) {
-          fsFsClose(&SdCard);
+          CloseSdSession(&SdCard);
           return -2;
         }
       }
       const auto* Target = SymlinkAt(Path);
       const auto Special = SpecialNodeAt(Path);
       if (Target || Special) {
-        fsFsClose(&SdCard);
+        CloseSdSession(&SdCard);
         if (Name.ends_with('/')) return -20;
         const auto Inode = SdInode(Path);
         Info = MakeStat(Special ? ModeForInode(Inode, Special) : 0120777, Target ? Target->size() : 0, Inode);
@@ -11014,11 +11337,15 @@ private:
       if (Name.ends_with('/')) {
         Error = -20;
       } else {
+        // The size comes from a cached read-only handle (WithDiskFile's cache) when there is one, and the handle
+        // goes back to it: a stat opened and closed the file every time (M8 Perf 5, 0.20.59: stat of /etc/passwd
+        // 151 us). The cache is closed before any SD call that can change a file, so the size is current.
         FsFile File {};
-        Error = SdFileError(SdRetry(fsFsOpenFile, &SdCard, Backing.c_str(), FsOpenMode_Read, &File));
+        if (!TakeCachedSdFile(Backing, File)) Error = SdFileError(SdRetry(fsFsOpenFile, &SdCard, Backing.c_str(), FsOpenMode_Read, &File));
         if (!Error) {
           Error = SdFileError(SdRetry(fsFileGetSize, &File, &Size));
-          fsFileClose(&File);
+          if (Error) fsFileClose(&File);
+          else ReturnSdFile(Backing, File);
         }
       }
     }
@@ -11032,7 +11359,7 @@ private:
       Inode = SdInode(Path);
       if (!Overflow) ImportTimestamps(SdCard, Backing, Inode);
     }
-    fsFsClose(&SdCard);
+    CloseSdSession(&SdCard);
     if (Error) return Error;
     const auto Allocated = Size;
     Size = LogicalSize(Inode).value_or(Size);
@@ -11698,16 +12025,21 @@ private:
     const auto Name = std::string_view(Path).substr(Path.rfind('/') + 1);
     auto Directory = SdNames.find(Parent);
     if (Directory == SdNames.end()) {
-      if (const auto Error = Probe()) return Error;
+      // A missing name lists the directory as well, so the next missing name in it costs no SD call: Horizon scans
+      // the whole directory to report one (M8 Perf 5, 0.20.59: stat of a missing /etc name 1.87 ms, a found one
+      // 151 us), and ld.so's library search, PATH lookups and apt's list probes ask for many.
+      const auto Missing = Probe();
+      if (Missing && Missing != -2) return Missing;
       FsDir Listing {};
       auto Error = SdFileError(SdRetry(fsFsOpenDirectory, &SdCard, std::string(Parent).c_str(),
                                       FsDirOpenMode_ReadDirs | FsDirOpenMode_ReadFiles | FsDirOpenMode_NoFileSize, &Listing));
-      if (Error) return Error;
+      if (Error) return Missing ? Missing : Error;
       SdDirectoryNames Names;
-      std::array<FsDirectoryEntry, 8> Batch;
+      // 64 entries per call (49 KiB): a call costs an IPC round trip; 8 per call took 250 calls for a 2000-name folder.
+      std::vector<FsDirectoryEntry> Batch(64);
       for (;;) {
         s64 Count {};
-        Error = SdFileError(SdRetry(fsDirRead, &Listing, &Count, Batch.size(), Batch.data()));
+        Error = SdFileError(SdRetry(fsDirRead, &Listing, &Count, static_cast<s64>(Batch.size()), Batch.data()));
         if (Error || !Count) break;
         for (s64 Index = 0; Index < Count; ++Index) {
           const auto& Entry = Batch[Index];
@@ -11718,7 +12050,7 @@ private:
       if (Error) return Error;
       if (SdNames.size() >= SdNamesLimit) SdNames.clear();
       Directory = SdNames.emplace(std::string(Parent), std::move(Names)).first;
-      if (Collision) *Collision = !Directory->second.contains(Name);
+      if (Collision) *Collision = !Missing && !Directory->second.contains(Name);
     } else if (Collision && !Directory->second.contains(Name)) {
       const auto Error = Probe();
       if (Error != 0 && Error != -2) return Error;
@@ -12181,17 +12513,35 @@ private:
     const bool DestinationDirectory = Destination && IsOverflowDirectory(New);
     const bool LastDestinationLink = Destination && !Exchange && InodeLinkCount(Destination) == 1;
 
-    decltype(SdInodes) Names;
-    for (const auto& [Path, Inode] : SdInodes) {
-      if (PathContains(Old, Path)) Names.emplace(New + Path.substr(Old.size()), Inode);
-      else if (PathContains(New, Path)) {
-        if (Exchange) Names.emplace(Old + Path.substr(New.size()), Inode);
-      } else Names.emplace(Path, Inode);
-    }
+    // Only the names at and below Old and New change. They move as tracked edits, so the save writes a journal frame
+    // of just those names (M8 Perf 3: rebuilding the whole map marked every name changed and forced a checkpoint;
+    // renaming a 100-name folder took 20 ms with 1,000 names in the store and 42 ms with 100,000).
+    std::vector<std::pair<std::string, uint64_t>> Taken;
+    const auto Take = [&](const std::string& Root) {
+      for (auto It = SdInodes.lower_bound(Root); It != SdInodes.end() && It->first.starts_with(Root);) {
+        if (PathContains(Root, It->first)) {
+          Taken.emplace_back(It->first, It->second);
+          It = SdInodes.erase(It);
+        } else {
+          ++It;
+        }
+      }
+    };
     const auto SourceTimes = Inodes[Source].Times;
     const auto DestinationTimes = Destination ? Inodes[Destination].Times : std::nullopt;
     const bool PreviousDirty = InodeStoreDirty;
-    SdInodes.swap(Names);
+    Take(Old);
+    const auto FromOld = Taken.size();
+    Take(New);
+    std::vector<std::string> Added;
+    for (size_t Index = 0; Index < Taken.size(); ++Index) {
+      const auto& [Path, Inode] = Taken[Index];
+      // A replaced destination loses its names; an exchanged one moves to Old.
+      if (Index >= FromOld && !Exchange) continue;
+      auto Moved = Index < FromOld ? New + Path.substr(Old.size()) : Old + Path.substr(New.size());
+      SdInodes.emplace(Moved, Inode);
+      Added.push_back(std::move(Moved));
+    }
     MarkInodeChanged(Source);
     if (Destination) {
       Inodes[Destination].Unlinked = LastDestinationLink;
@@ -12203,7 +12553,8 @@ private:
     const auto NewParentTimes = OldParent != NewParent ?
       std::optional {UpdateParentTimestamps(NewParent)} : std::nullopt;
     if (const auto Error = SaveInodeStore(); Error < 0) {
-      SdInodes.swap(Names);
+      for (const auto& Path : Added) SdInodes.erase(Path);
+      for (const auto& [Path, Inode] : Taken) SdInodes.emplace(Path, Inode);
       Inodes[Source].Times = SourceTimes;
       if (Destination) {
         Inodes[Destination].Times = DestinationTimes;
@@ -12308,13 +12659,18 @@ private:
       const auto SourceTimes = Inodes[Source].Times;
       const auto DestinationTimes = Inodes[Destination].Times;
       const bool PreviousDirty = InodeStoreDirty;
-      auto PreviousNames = SdInodes;
+      // Replaced names, put back with the moves undone if the save fails (no copy of the whole name map).
+      std::vector<std::pair<std::string, uint64_t>> Dropped;
       if (Exchange) {
         TrackRenamedSdEntry(New, DirectoryBackupPath, false);
       } else {
         for (auto It = SdInodes.lower_bound(New); It != SdInodes.end() && It->first.starts_with(New);) {
-          if (PathContains(New, It->first)) It = SdInodes.erase(It);
-          else ++It;
+          if (PathContains(New, It->first)) {
+            Dropped.emplace_back(It->first, It->second);
+            It = SdInodes.erase(It);
+          } else {
+            ++It;
+          }
         }
       }
       TrackRenamedSdEntry(Old, New, false);
@@ -12330,7 +12686,10 @@ private:
         std::optional {UpdateParentTimestamps(NewParent)} : std::nullopt;
       Error = SaveInodeStore();
       if (Error && !BulkCreates) {
-        SdInodes.swap(PreviousNames);
+        if (Exchange) TrackRenamedSdEntry(Old, DirectoryBackupPath, false);
+        TrackRenamedSdEntry(New, Old, false);
+        if (Exchange) TrackRenamedSdEntry(DirectoryBackupPath, New, false);
+        for (const auto& [Path, Inode] : Dropped) SdInodes.emplace(Path, Inode);
         Inodes[Source].Times = SourceTimes;
         Inodes[Destination].Times = DestinationTimes;
         RestoreParentTimestamps(OldParentTimes);
@@ -12383,7 +12742,9 @@ private:
     const auto Source = SdInode(Old);
     ImportTimestamps(SdCard, Old, Source);
     const auto SourceTimes = Inodes[Source].Times;
-    auto PreviousNames = BulkCreates ? TrackedNames {} : SdInodes;
+    // Names dropped below, put back if the save fails. M8 Perf 3: a copy of the whole name map was kept instead, on
+    // every native unlink and rename (remove took 18.3 ms per name at 1,000 names and 29.1 ms at 100,000).
+    std::vector<std::pair<std::string, uint64_t>> Dropped;
     const auto PreviousDirty = InodeStoreDirty;
     Error = SdFileError(Type == FsDirEntryType_Dir ? SdRetry(fsFsRenameDirectory, &SdCard, Old.c_str(), New.c_str()) :
                                                    SdRetry(fsFsRenameFile, &SdCard, Old.c_str(), New.c_str()));
@@ -12399,8 +12760,12 @@ private:
       // A previously used but now absent name must not shadow the moved inode.
       const auto& Stale = Remove ? Old : New;
       for (auto It = SdInodes.lower_bound(Stale); It != SdInodes.end() && It->first.starts_with(Stale);) {
-        if (PathContains(Stale, It->first)) It = SdInodes.erase(It);
-        else ++It;
+        if (PathContains(Stale, It->first)) {
+          if (!BulkCreates) Dropped.emplace_back(It->first, It->second);
+          It = SdInodes.erase(It);
+        } else {
+          ++It;
+        }
       }
       if (!Remove) TrackRenamedSdEntry(Old, New, false);
       MarkInodeChanged(Source);
@@ -12411,7 +12776,8 @@ private:
         std::optional {UpdateParentTimestamps(NewParent)} : std::nullopt;
       Error = SaveInodeStore();
       if (Error) {
-        SdInodes.swap(PreviousNames);
+        if (!Remove) TrackRenamedSdEntry(New, Old, false);
+        for (const auto& [Path, Inode] : Dropped) SdInodes.emplace(Path, Inode);
         Inodes[Source].Times = SourceTimes;
         RestoreParentTimestamps(OldParentTimes);
         if (NewParentTimes) RestoreParentTimestamps(*NewParentTimes);
@@ -12425,7 +12791,16 @@ private:
       if (!Error && !Remove) TrackRenamedHandles(Old, New);
       return Error;
     }
-    if (const auto Recovery = RecoverDirectoryRename(SdCard); Recovery) {
+    // The move and the metadata save succeeded, so the state is known: what recovery would decide from re-reading the
+    // intent and probing the three paths (remove the backup, or nothing) is done directly, in the same order. M8 Perf 3:
+    // the re-read and the probes were about five of the nineteen SD calls of every native unlink and rename.
+    int64_t Finished = 1;
+    if (!Error) {
+      Finished = Remove ? SdFileError(Type == FsDirEntryType_File ? SdRetry(fsFsDeleteFile, &SdCard, DirectoryBackupPath) :
+                                                                  SdRetry(fsFsDeleteDirectory, &SdCard, DirectoryBackupPath)) : 0;
+      if (!Finished) Finished = FinishInodeIntent(SdCard, DirectoryIntentPath);
+    }
+    if (const auto Recovery = Finished ? RecoverDirectoryRename(SdCard) : 0; Recovery) {
       InodeStoreAvailable = false;
       char Message[160];
       std::snprintf(Message, sizeof(Message), "Guest native move could not finish recovery (move %lld, recovery %lld, %zu names, %zu inodes).",
@@ -12444,7 +12819,7 @@ private:
     if (!NewName) return NewName.Error;
 
     FsFileSystem SdCard {};
-    if (const auto Status = SdRetry(fsOpenSdCardFileSystem, &SdCard); R_FAILED(Status)) return SdFileError(Status);
+    if (const auto Status = OpenSdSession(&SdCard); R_FAILED(Status)) return SdFileError(Status);
     std::string OldPath, NewPath;
     const auto WithoutTrailingSlashes = [](std::string_view Name) {
       const auto Last = Name.find_last_not_of('/');
@@ -12474,7 +12849,7 @@ private:
     if (!Error && (OldPath == RootPath || OldPath == Task->Fs->LaunchFolder || NewPath == RootPath || NewPath == Task->Fs->LaunchFolder)) Error = -16;
     if (!Error && (VirtualDirectory(OldPath) == ShmDirectory || VirtualDirectory(NewPath) == ShmDirectory)) Error = -16;
     if (!Error && (ShmEntryName(OldPath) || ShmEntryName(NewPath))) {
-      fsFsClose(&SdCard);
+      CloseSdSession(&SdCard);
       return RenameShmFile(ShmEntryName(OldPath), ShmEntryName(NewPath), OldName->ends_with('/'), NewName->ends_with('/'), Flags);
     }
     const bool OldLink = !Error && IsVirtualEntry(OldPath);
@@ -12506,12 +12881,12 @@ private:
       }
       if (!Error && Store) {
         Error = RenameThroughStore(SdCard, OldPath, NewPath, OldType, Flags);
-        fsFsClose(&SdCard);
+        CloseSdSession(&SdCard);
         return Error;
       }
     }
     if (!Error && OldLink && NewLink && !(Flags & 1)) {
-      fsFsClose(&SdCard);
+      CloseSdSession(&SdCard);
       return RenameInodeEntries(OldPath, NewPath, Flags & 2);
     }
     if (!Error && (OldPath != NewPath || Flags)) {
@@ -12535,13 +12910,13 @@ private:
                 if (!Error) Error = RenameSdDirectories(SdCard, Directory, Other, true, true);
               }
             }
-            fsFsClose(&SdCard);
+            CloseSdSession(&SdCard);
             return Error;
           } else {
             Error = PromoteSdFile(SdCard, OldPath);
             if (!Error) Error = PromoteSdFile(SdCard, NewPath);
             if (!Error) {
-              fsFsClose(&SdCard);
+              CloseSdSession(&SdCard);
               return RenameInodeEntries(OldPath, NewPath, Flags & 2);
             }
           }
@@ -12551,13 +12926,13 @@ private:
       }
       if (!Error) {
         if (OldLink) {
-          fsFsClose(&SdCard);
+          CloseSdSession(&SdCard);
           return RenameInodeEntries(OldPath, NewPath, false, false);
         }
         Error = MoveNativeEntry(SdCard, OldPath, NewPath, OldType);
       }
     }
-    fsFsClose(&SdCard);
+    CloseSdSession(&SdCard);
     return Error;
   }
 
@@ -12632,7 +13007,7 @@ private:
     }
 
     FsFileSystem SdCard {};
-    if (const auto Status = SdRetry(fsOpenSdCardFileSystem, &SdCard); R_FAILED(Status)) return SdFileError(Status);
+    if (const auto Status = OpenSdSession(&SdCard); R_FAILED(Status)) return SdFileError(Status);
     std::string OldPath, NewPath;
     auto Error = Temporary ? int64_t {0} : ResolveSdPath(OldFD, *OldName, SdCard, OldPath, Flags & Follow);
     const auto OldMount = LastMount;
@@ -12645,7 +13020,7 @@ private:
     }
     if (!Error && !Temporary && !NewEntered && OldMount != NewMount && NameIsFree(SdCard, NewPath)) Error = -18;
     if (!Error && !Temporary && (ShmEntryName(OldPath) || ShmEntryName(NewPath))) {
-      fsFsClose(&SdCard);
+      CloseSdSession(&SdCard);
       return LinkShmFile(ShmEntryName(OldPath), ShmEntryName(NewPath), NewName->ends_with('/'));
     }
     if (!Error && NewName->ends_with('/')) Error = -2;
@@ -12686,7 +13061,7 @@ private:
         Temporary->Path = NewPath;
       }
     }
-    fsFsClose(&SdCard);
+    CloseSdSession(&SdCard);
     return Error;
   }
 
@@ -12711,7 +13086,7 @@ private:
     const auto Type = Mode & 0170000;
     const auto* Name = &NodeName;
     FsFileSystem SdCard {};
-    if (const auto Status = SdRetry(fsOpenSdCardFileSystem, &SdCard); R_FAILED(Status)) return SdFileError(Status);
+    if (const auto Status = OpenSdSession(&SdCard); R_FAILED(Status)) return SdFileError(Status);
     std::string Path;
     auto Error = ResolveSdPath(FD, *Name, SdCard, Path, false);
     const auto ParentMount = LastParentMount;
@@ -12726,7 +13101,7 @@ private:
       const auto Existing = EntryType(SdCard, Path, ExistingType);
       if (Existing != -2) Error = Existing ? Existing : -17;
     }
-    fsFsClose(&SdCard);
+    CloseSdSession(&SdCard);
     if (Error) return Error;
     InodeMetadata Record {};
     Record.SpecialType = Type;
@@ -12783,7 +13158,7 @@ private:
     if (!Name) return Name.Error;
     if (Target->empty()) return -2;
     FsFileSystem SdCard {};
-    if (const auto Status = SdRetry(fsOpenSdCardFileSystem, &SdCard); R_FAILED(Status)) return SdFileError(Status);
+    if (const auto Status = OpenSdSession(&SdCard); R_FAILED(Status)) return SdFileError(Status);
     std::string Path;
     auto Error = ResolveSdPath(FD, *Name, SdCard, Path, false);
     const auto ParentMount = LastParentMount;
@@ -12797,7 +13172,7 @@ private:
       const auto Existing = EntryType(SdCard, Path, Type);
       if (Existing != -2) Error = Existing ? Existing : -17;
     }
-    fsFsClose(&SdCard);
+    CloseSdSession(&SdCard);
     if (Error) return Error;
     InodeMetadata Record {};
     Record.Symlink = *Target;
@@ -12937,7 +13312,15 @@ private:
     Error = SdFileError(Directory ? SdRetry(fsFsCreateDirectory, &SdCard, DirectoryBackupPath) :
                                              SdRetry(fsFsCreateFile, &SdCard, DirectoryBackupPath, 0, 0));
     if (!Error) Error = CheckpointNewEntry(Path, Mode, Directory);
-    if (const auto Recovery = RecoverDirectoryRename(SdCard); Recovery) {
+    // Created and recorded: recovery's plan is known (move the staged entry to its name, then end the intent), so it
+    // runs directly instead of re-reading the intent and probing the paths (M8 Perf 3, as in MoveNativeEntry).
+    int64_t Finished = 1;
+    if (!Error) {
+      Finished = SdFileError(Directory ? SdRetry(fsFsRenameDirectory, &SdCard, DirectoryBackupPath, Path.c_str()) :
+                                         SdRetry(fsFsRenameFile, &SdCard, DirectoryBackupPath, Path.c_str()));
+      if (!Finished) Finished = FinishInodeIntent(SdCard, DirectoryIntentPath);
+    }
+    if (const auto Recovery = Finished ? RecoverDirectoryRename(SdCard) : 0; Recovery) {
       InodeStoreAvailable = false;
       char Message[200];
       std::snprintf(Message, sizeof(Message), "Guest native creation could not finish recovery (create %lld, recovery %lld) for %s.",
@@ -12992,7 +13375,7 @@ private:
 
   int64_t CreateDirectoryPath(uint64_t FD, std::string_view Name, uint64_t Mode) {
     FsFileSystem SdCard {};
-    if (const auto Status = SdRetry(fsOpenSdCardFileSystem, &SdCard); R_FAILED(Status)) return SdFileError(Status);
+    if (const auto Status = OpenSdSession(&SdCard); R_FAILED(Status)) return SdFileError(Status);
     std::string Path;
     const auto Last = Name.find_last_not_of('/');
     const auto Pathname = Last == Name.npos ? Name : Name.substr(0, Last + 1);
@@ -13018,7 +13401,7 @@ private:
         else if (!Error) Error = -17;
       }
     }
-    fsFsClose(&SdCard);
+    CloseSdSession(&SdCard);
     return Error;
   }
 
@@ -13047,18 +13430,18 @@ private:
     if (!Name) return Name.Error;
 
     FsFileSystem SdCard {};
-    if (const auto Status = SdRetry(fsOpenSdCardFileSystem, &SdCard); R_FAILED(Status)) return SdFileError(Status);
+    if (const auto Status = OpenSdSession(&SdCard); R_FAILED(Status)) return SdFileError(Status);
     std::string Path;
     auto Error = ResolveSdPath(FD, *Name, SdCard, Path, false);
     const bool Mounted = LastCrossed;
     if (!Error) Error = MountDenies(LastParentMount, false);
     if (!Error) {
       if (const auto Shm = ShmEntryName(Path)) {
-        fsFsClose(&SdCard);
+        CloseSdSession(&SdCard);
         return UnlinkShmFile(*Shm, Name->ends_with('/'));
       }
       if (const auto Queue = MqueueEntryName(Path)) {
-        fsFsClose(&SdCard);
+        CloseSdSession(&SdCard);
         if (Name->ends_with('/')) return -20;
         return UnlinkMqueueNamed(*Queue);
       }
@@ -13073,7 +13456,7 @@ private:
     if (!Error && !CanModifyParent(Path)) Error = -13;
     if (!Error && !CanRemoveStickyEntry(Path)) Error = -1;
     if (!Error && (Managed || Virtual)) {
-      fsFsClose(&SdCard);
+      CloseSdSession(&SdCard);
       return UnlinkInodeEntry(Path);
     }
     if (!Error) {
@@ -13082,12 +13465,12 @@ private:
       ForEachOpenFile([&](const OpenFile& File) { Live |= File.Inode == Inode && File.RealFile; });
       if (Live) {
         Error = PromoteSdFile(SdCard, Path);
-        fsFsClose(&SdCard);
+        CloseSdSession(&SdCard);
         return Error ? Error : UnlinkInodeEntry(Path);
       }
       Error = MoveNativeEntry(SdCard, Path, DirectoryBackupPath, FsDirEntryType_File, true);
     }
-    fsFsClose(&SdCard);
+    CloseSdSession(&SdCard);
     return Error;
   }
 
@@ -13104,7 +13487,7 @@ private:
     }
 
     FsFileSystem SdCard {};
-    if (const auto Status = SdRetry(fsOpenSdCardFileSystem, &SdCard); R_FAILED(Status)) return SdFileError(Status);
+    if (const auto Status = OpenSdSession(&SdCard); R_FAILED(Status)) return SdFileError(Status);
     std::string Path;
     auto Pathname = *Name;
     if (Last != Name->npos) Pathname = Name->substr(0, Last + 1);
@@ -13124,7 +13507,7 @@ private:
     if (!Error && !CanRemoveStickyEntry(Path)) Error = -1;
     if (!Error && IsOverflowDirectory(Path)) {
       Error = HasStoreChildren(Path) ? -39 : UnlinkInodeEntry(Path);
-      fsFsClose(&SdCard);
+      CloseSdSession(&SdCard);
       if (!Error) MarkDirectoryRemoved(Path);
       return Error;
     }
@@ -13150,7 +13533,7 @@ private:
       }
     }
     if (!Error) Error = MoveNativeEntry(SdCard, Path, DirectoryBackupPath, FsDirEntryType_Dir, true);
-    fsFsClose(&SdCard);
+    CloseSdSession(&SdCard);
     if (!Error) MarkDirectoryRemoved(Path);
     return Error;
   }
@@ -13653,7 +14036,7 @@ private:
     SdNames.clear(); // the launcher may have changed the card since the last session
     ObjectFolders.clear();
     FsFileSystem SdCard {};
-    if (R_FAILED(SdRetry(fsOpenSdCardFileSystem, &SdCard))) return;
+    if (R_FAILED(OpenSdSession(&SdCard))) return;
     std::vector<uint8_t> First, Second;
     const auto A = ReadInodeSlot(SdCard, InodeStorePaths[0], First);
     const auto B = ReadInodeSlot(SdCard, InodeStorePaths[1], Second);
@@ -13754,7 +14137,7 @@ private:
         if (Error && Error != -2) WriteLog("A native directory shadowed by an overflow directory could not be removed.");
       }
     }
-    fsFsClose(&SdCard);
+    CloseSdSession(&SdCard);
     // A journal left by a crash becomes a checkpoint, after the intents above
     // were recovered against the replayed generation.
     if (InodeStoreAvailable && (FoldJournal || JournalBytes) && WriteCheckpoint() < 0) {
@@ -13884,9 +14267,9 @@ private:
     PerfCounters.StoreEncodeTicks += armGetSystemTick() - PerfStart;
     if (Bytes.empty()) return -28;
     FsFileSystem SdCard {};
-    if (const auto Status = SdRetry(fsOpenSdCardFileSystem, &SdCard); R_FAILED(Status)) return SdFileError(Status);
+    if (const auto Status = OpenSdSession(&SdCard); R_FAILED(Status)) return SdFileError(Status);
     const auto Error = AppendJournal(SdCard, JournalBytes, Bytes, BulkCreates ? FsWriteOption_None : FsWriteOption_Flush);
-    fsFsClose(&SdCard);
+    CloseSdSession(&SdCard);
     ++PerfCounters.StoreSaves;
     PerfCounters.StoreBytes += Bytes.size();
     PerfCounters.StoreTicks += armGetSystemTick() - PerfStart;
@@ -13912,7 +14295,7 @@ private:
     PerfCounters.StoreEncodeTicks += armGetSystemTick() - PerfStart;
     if (Bytes.empty()) return -28;
     FsFileSystem SdCard {};
-    if (const auto Status = SdRetry(fsOpenSdCardFileSystem, &SdCard); R_FAILED(Status)) return SdFileError(Status);
+    if (const auto Status = OpenSdSession(&SdCard); R_FAILED(Status)) return SdFileError(Status);
     const int Slot = CheckpointSlot == 0 ? 1 : 0;
     const auto* Path = InodeStorePaths[Slot];
     auto Error = WriteInodeFile(SdCard, Path, Bytes);
@@ -13926,7 +14309,7 @@ private:
       Emptied = !Truncated || Truncated == -2;
       if (!Emptied) WriteLog("Guest inode journal could not be emptied after a checkpoint; replay skips its old frames.");
     }
-    fsFsClose(&SdCard);
+    CloseSdSession(&SdCard);
     ++PerfCounters.Checkpoints;
     PerfCounters.CheckpointBytes += Bytes.size();
     PerfCounters.CheckpointTicks += armGetSystemTick() - PerfStart;
@@ -13996,9 +14379,9 @@ private:
   int64_t CommitSdInodeStore() {
     if (const auto Error = SaveInodeStore(); Error) return Error;
     FsFileSystem SdCard {};
-    if (const auto Status = SdRetry(fsOpenSdCardFileSystem, &SdCard); R_FAILED(Status)) return SdFileError(Status);
+    if (const auto Status = OpenSdSession(&SdCard); R_FAILED(Status)) return SdFileError(Status);
     const auto Error = SdFileError(SdRetry(fsFsCommit, &SdCard));
-    fsFsClose(&SdCard);
+    CloseSdSession(&SdCard);
     return Error;
   }
 
@@ -14007,13 +14390,13 @@ private:
     const auto Name = GuestString(Address);
     if (!Name) return Name.Error;
     FsFileSystem SdCard {};
-    if (const auto Status = SdRetry(fsOpenSdCardFileSystem, &SdCard); R_FAILED(Status)) return SdFileError(Status);
+    if (const auto Status = OpenSdSession(&SdCard); R_FAILED(Status)) return SdFileError(Status);
     std::string Path;
     auto Error = ResolveSdPath(CurrentDirectory, *Name, SdCard, Path);
     const auto FileMount = LastMount;
     if (!Error) {
       if (const auto Shm = ShmEntryName(Path)) {
-        fsFsClose(&SdCard);
+        CloseSdSession(&SdCard);
         return TruncateShmFile(*Shm, Name->ends_with('/'), Size);
       }
     }
@@ -14038,7 +14421,7 @@ private:
       else if (InodeExecuting(Inode)) Error = -26;
       else ImportTimestamps(SdCard, Backing, Inode);
     }
-    fsFsClose(&SdCard);
+    CloseSdSession(&SdCard);
     if (Error) return Error;
     OpenFile File;
     File.Path = std::move(Path);
@@ -14295,11 +14678,11 @@ private:
 
   int64_t QuerySdFilesystem(LinuxStatFS& Info) {
     FsFileSystem SdCard {};
-    if (const auto Status = SdRetry(fsOpenSdCardFileSystem, &SdCard); R_FAILED(Status)) return SdFileError(Status);
+    if (const auto Status = OpenSdSession(&SdCard); R_FAILED(Status)) return SdFileError(Status);
     s64 Total {}, Free {};
     auto Error = SdFileError(SdRetry(fsFsGetTotalSpace, &SdCard, "/", &Total));
     if (!Error) Error = SdFileError(SdRetry(fsFsGetFreeSpace, &SdCard, "/", &Free));
-    fsFsClose(&SdCard);
+    CloseSdSession(&SdCard);
     if (Error) return Error;
     if (Total < 0 || Free < 0 || Free > Total) return -5;
 
@@ -14539,7 +14922,7 @@ private:
     DirtyFileData.clear();
     if (const auto Error = SaveInodeStore(); Error < 0) return Error;
     FsFileSystem SdCard {};
-    if (const auto Status = SdRetry(fsOpenSdCardFileSystem, &SdCard); R_FAILED(Status)) return SdFileError(Status);
+    if (const auto Status = OpenSdSession(&SdCard); R_FAILED(Status)) return SdFileError(Status);
     auto Error = SdFileError(SdRetry(fsFsCommit, &SdCard));
     if (!Error && InodeStoreAvailable && InodeGeneration && std::any_of(Inodes.begin(), Inodes.end(), [](const auto& Entry) {
           return Entry.second.ManagedFile && Entry.second.Unlinked;
@@ -14550,7 +14933,7 @@ private:
       const auto Older = DecodeInodeSnapshot(Bytes);
       Error = ReclaimUnlinkedObjects(SdCard, Older ? &*Older : nullptr);
     }
-    fsFsClose(&SdCard);
+    CloseSdSession(&SdCard);
     return Error;
   }
 
@@ -15528,8 +15911,11 @@ private:
     const auto Bytes = Socket.ReadLimit(Count);
     Socket.CopyInput(Buffer, Bytes);
     if (!Peek) {
+      // Waking every I/O waiter on each read made a pipe ping-pong wake the other side for nothing, which reran its
+      // empty read (0.20.54: 76 us per round trip against 11 us through a futex).
+      const bool WasFull = Socket.Full();
       Socket.ConsumeRead(Bytes);
-      ++IOEpoch;
+      if (WasFull) ++IOEpoch; // a writer may have room now
     }
     return Bytes;
   }
@@ -15568,9 +15954,13 @@ private:
     }
     std::optional<SocketCred> Cred;
     if (!Socket.Pipe) Cred = MessageCredentials();
+    // A pipe reader blocks only on an empty pipe, so only a write into an empty one, or one a poller watches, can
+    // end a wait (Linux pipe_write: was_empty or poll_usage). Stream readers may wait for more bytes (MSG_WAITALL,
+    // SO_RCVLOWAT): every write wakes them.
+    const bool WakeReaders = !Socket.Pipe || Peer->Input.empty() || Peer->Polled;
     const auto Written = Socket.Send({reinterpret_cast<const uint8_t*>(Buffer) + Done, Remaining}, Done ? std::vector<std::shared_ptr<OpenFile>> {} : std::move(Files),
                                      Merge, Packet, Cred);
-    ++IOEpoch;
+    if (WakeReaders) ++IOEpoch;
     if (Blocking && Done + Written < Count) {
       Current->StreamProgress = Done + Written;
       return WaitForIO();
@@ -15922,9 +16312,10 @@ private:
     std::vector<std::shared_ptr<OpenFile>> Files;
     if (HadRights) Files = Socket.Rights.front().Files;
     if (!Peek) {
+      const bool WasFull = Socket.Full(); // see ReadSocket
       Socket.Consume(Count);
       if (Socket.PeekOff > 0) Socket.PeekOff = static_cast<int32_t>(std::max<int64_t>(0, Socket.PeekOff - static_cast<int64_t>(Count)));
-      ++IOEpoch;
+      if (WasFull) ++IOEpoch;
     } else if (Socket.PeekOff >= 0) {
       Socket.PeekOff += static_cast<int32_t>(Count);
     }
@@ -18271,6 +18662,16 @@ private:
     if (!SchedActor(*Owner).SameOwner && !Task->Creds.Capable(CapSysNice)) return -1;
     if (const auto Error = AffinityApply(Thread->CpuMask, Requested, Count)) return Error;
     ApplyHostAffinity(*Thread);
+    if (Thread == Current) {
+      // The core is sampled once per dispatch (GuestThreadPass), and code after this call may make no syscall at all
+      // (clocks come from the vDSO): the time so far goes to the old core, the time from now on to a core of the new
+      // mask, where the kernel moves the thread (thread-suite proc_stat_counts_busy_cpu).
+      CommitCpuTime(*Thread);
+      if (const auto Cores = HostCoresOf(Thread->CpuMask)) {
+        const auto Here = static_cast<uint32_t>(svcGetCurrentProcessorNumber());
+        Thread->LastCpu = GuestCpuOfCore(Cores >> Here & 1 ? Here : static_cast<uint32_t>(std::countr_zero(Cores)));
+      }
+    }
     return 0;
   }
 
@@ -18564,7 +18965,10 @@ private:
       if (Modes & AdjEstError) Ntp.EstError = Request.EstError;
       if (Modes & AdjTimeConstant) Ntp.Constant = std::clamp<int64_t>(Request.Constant, 0, 10);
       if (Modes & AdjTick) Ntp.Tick = Request.Tick;
-      if (Modes & AdjTai) Realtime.TaiOffsetNs = Request.Constant * 1'000'000'000;
+      if (Modes & AdjTai) {
+        Realtime.TaiOffsetNs = Request.Constant * 1'000'000'000;
+        PublishVdsoClock();
+      }
     }
     GuestTimex Reply {};
     Reply.Modes = Modes;
@@ -19272,7 +19676,7 @@ private:
       if (Used && Service && !Tty.Queue) {
         // Keep the diagnostic timings even at Standard log level.
         const auto Host = Task->Host.get();
-        if (Logging != LogLevel::Standard ||
+        if (Logging != LogLevel::Standard || Task->LogOutput ||
             (Host && Host->Launch.OnCard && (Host->Launch.Program == "/fex/games/op-bench.elf" ||
                                             Host->Launch.Program == "/fex/games/op-bench-direct.elf"))) {
           LogGuestOutput(Buffer, Used);
@@ -19399,6 +19803,7 @@ private:
     if (File.Fifo) {
       const auto Access = File.StatusFlags & 3;
       const auto& Fifo = *File.Fifo;
+      if (Fifo.Reader) Fifo.Reader->Polled = true; // every write now wakes (WriteSocket)
       int16_t Ready {};
       if (Access != 1) {
         if (!Fifo.Reader->Input.empty()) Ready |= Events & 1;
@@ -19411,6 +19816,9 @@ private:
       return Ready;
     }
     const bool WriteEnd = (File.StatusFlags & 3) == 1;
+    // Every write into the pipe now wakes (WriteSocket); the reading socket holds the buffer.
+    if (!WriteEnd) File.Socket->Polled = true;
+    else if (const auto Reader = File.Socket->Peer.lock()) Reader->Polled = true;
     // pipe_poll: no readers is POLLERR; the buffer still takes writes.
     if (WriteEnd && File.Socket->Peer.expired()) return 8 | (Events & 4);
     if (!WriteEnd && File.Socket->Peer.expired()) {
@@ -19973,8 +20381,9 @@ private:
       Output = Filtered;
     }
     // Detailed and Trace logs keep the program output, so a console run's
-    // results (such as the suites' TAP lines) reach the downloaded log.
-    if (File->Console == ConsoleStream::Error || Logging != LogLevel::Standard) {
+    // results (such as the suites' TAP lines) reach the downloaded log; so
+    // does a program with a .log-output sidecar at every level.
+    if (File->Console == ConsoleStream::Error || Logging != LogLevel::Standard || Task->LogOutput) {
       LogGuestOutput(Output.data(), Output.size());
     }
     if (ActiveHost) {
@@ -20036,7 +20445,7 @@ private:
     constexpr uint64_t Preserved = 020000000 | 0200000 | NoFollow | 04000 | 02000 | SyncFlag | NoAtimeFlag | 3;
     if (!(Flags & 3) || (Flags & Create)) return Invalid;
     FsFileSystem SdCard {};
-    if (const auto Status = SdRetry(fsOpenSdCardFileSystem, &SdCard); R_FAILED(Status)) return SdFileError(Status);
+    if (const auto Status = OpenSdSession(&SdCard); R_FAILED(Status)) return SdFileError(Status);
     std::string Path;
     auto Error = ResolveSdPath(Directory, Name, SdCard, Path, !(Flags & NoFollow), Resolve);
     FsDirEntryType Type {};
@@ -20092,7 +20501,7 @@ private:
         }
       }
     }
-    fsFsClose(&SdCard);
+    CloseSdSession(&SdCard);
     if (Error) return Error;
     std::erase_if(DiskFiles, [](const auto& Entry) { return Entry.expired(); });
     DiskFiles.emplace_back(File);
@@ -20136,20 +20545,20 @@ private:
                                  : Flags & (Nonblocking | LargeFile | Append | SyncFlag | NoAtimeFlag | 3);
     {
       FsFileSystem SdCard {};
-      if (const auto Status = SdRetry(fsOpenSdCardFileSystem, &SdCard); R_FAILED(Status)) return SdFileError(Status);
+      if (const auto Status = OpenSdSession(&SdCard); R_FAILED(Status)) return SdFileError(Status);
       if (const auto Error = ResolveSdPath(Directory, *Name, SdCard, File->Path, !(Flags & NoFollow) && !((Flags & Create) && (Flags & Exclusive)), Resolve); Error < 0) {
-        fsFsClose(&SdCard);
+        CloseSdSession(&SdCard);
         return Error;
       }
       File->Mount = LastMount;
       const auto OpenParentMount = LastParentMount;
       if ((Flags & Create) && Name->ends_with('/')) {
-        fsFsClose(&SdCard);
+        CloseSdSession(&SdCard);
         return -21;
       }
       const auto& Path = File->Path;
       if (!ProcLink(Path).empty()) {
-        fsFsClose(&SdCard);
+        CloseSdSession(&SdCard);
         if (!PathOnly) return (Flags & Create) && (Flags & Exclusive) ? -17 : -40;
         if (Flags & DirectoryOnly) return -20;
         File->Inode = VirtualInode(std::string_view(Path).substr(RootPath.size()));
@@ -20158,7 +20567,7 @@ private:
         return FD;
       }
       if (const auto VirtualDir = VirtualDirectory(Path); !VirtualDir.empty()) {
-        fsFsClose(&SdCard);
+        CloseSdSession(&SdCard);
         if ((Flags & (Create | Truncate)) || (Flags & 3)) return -21;
         File->Inode = VirtualInode(VirtualDir);
         if ((Flags & NoAtimeFlag) && !OwnsInodeOrRoot(File->Inode)) return -1;
@@ -20169,14 +20578,14 @@ private:
       }
       if (const auto Queue = MqueueEntryName(Path)) {
         // The mqueue file system: a name is a queue; opening creates it with O_CREAT (mqueue_create) like mq_open.
-        fsFsClose(&SdCard);
+        CloseSdSession(&SdCard);
         if ((Flags & DirectoryOnly) || Name->ends_with('/')) return -20;
         if (Queue->size() > Switch2Guest::MqNameMax) return -36;
         if (*Queue == "." || *Queue == "..") return -13;
         return OpenMqueueNamed(*Queue, Flags, CreationMode, MqAttr {0, Switch2Guest::MqDefaultMaxMsg, Switch2Guest::MqDefaultMsgSize, 0}, false);
       }
       if (const auto Shm = ShmEntryName(Path)) {
-        fsFsClose(&SdCard);
+        CloseSdSession(&SdCard);
         const auto Error = OpenShmFile(*File, *Shm, Flags, CreationMode, Name->ends_with('/'));
         if (Error) return Error;
         Descriptors().Files[FD] = std::move(File);
@@ -20187,7 +20596,7 @@ private:
         const auto GuestPath = std::string_view(Path).substr(RootPath.size());
         if (const auto Link = ProcNs(GuestPath)) {
           // An nsfs file: read-only, for setns and the NS_GET_* ioctls. The process must be inspectable.
-          fsFsClose(&SdCard);
+          CloseSdSession(&SdCard);
           if ((Flags & DirectoryOnly) || Name->ends_with('/')) return -20;
           if ((Flags & Create) && (Flags & Exclusive)) return -17;
           if (!PathOnly && (Flags & 3)) return -13;
@@ -20202,7 +20611,7 @@ private:
         auto Contents = ProcFile(GuestPath);
         if (GuestPath.starts_with(EventPrefix)) {
           const auto* Node = EvdevAt(GuestPath);
-          fsFsClose(&SdCard);
+          CloseSdSession(&SdCard);
           if (!Node) return -2;
           if ((Flags & DirectoryOnly) || Name->ends_with('/')) return -20;
           if ((Flags & Create) && (Flags & Exclusive)) return -17;
@@ -20232,7 +20641,7 @@ private:
         const bool Device = Kind != CharDev::None;
         const bool Tty = Kind == CharDev::Tty && Task->Ctty;
         if (Contents || Device) {
-          fsFsClose(&SdCard);
+          CloseSdSession(&SdCard);
           if ((Flags & DirectoryOnly) || Name->ends_with('/')) return -20;
           // proc_mountinfo_open and proc_mounts_open: another user's mount table needs ptrace_may_access (read)
           if (Contents && !PathOnly) {
@@ -20310,7 +20719,7 @@ private:
           return FD;
         }
         if (PathContains(UdevDirectory, GuestPath)) {
-          fsFsClose(&SdCard);
+          CloseSdSession(&SdCard);
           if (Flags & Create) {
             if (const auto Denied = MountDenies(OpenParentMount, true)) return Denied;
           }
@@ -20318,7 +20727,7 @@ private:
         }
       }
       if (SymlinkAt(Path)) {
-        fsFsClose(&SdCard);
+        CloseSdSession(&SdCard);
         if (!PathOnly) return (Flags & Create) && (Flags & Exclusive) ? -17 : -40;
         if (Flags & DirectoryOnly) return -20;
         File->Inode = SdInode(Path);
@@ -20327,7 +20736,7 @@ private:
         return FD;
       }
       if (const auto Special = SpecialNodeAt(Path)) {
-        fsFsClose(&SdCard);
+        CloseSdSession(&SdCard);
         if (Flags & DirectoryOnly || Name->ends_with('/')) return -20;
         if ((Flags & Create) && (Flags & Exclusive)) return -17;
         File->Inode = SdInode(Path);
@@ -20351,18 +20760,18 @@ private:
       if (Flags & Create) {
         if (Lookup == -2) {
           if (const auto Denied = MountDenies(OpenParentMount, true)) {
-            fsFsClose(&SdCard);
+            CloseSdSession(&SdCard);
             return Denied;
           }
           if (!CanModifyParent(Path)) {
-            fsFsClose(&SdCard);
+            CloseSdSession(&SdCard);
             return -13;
           }
           const bool Overflow = Collision || NeedsOverflow(Path);
           const auto Error = Overflow ? CreateOverflowFile(SdCard, Path, CreationMode) :
                                         CreateNativeEntry(SdCard, Path, CreationMode, false);
           if (Error) {
-            fsFsClose(&SdCard);
+            CloseSdSession(&SdCard);
             return Error;
           }
           Lookup = 0;
@@ -20370,24 +20779,24 @@ private:
           Created = true;
           if (Overflow) Backing = FileBackingPath(Path);
         } else if (!Lookup && (Flags & Exclusive)) {
-          fsFsClose(&SdCard);
+          CloseSdSession(&SdCard);
           return -17;
         }
       }
       // A created overflow file is managed, so look its object up afterwards.
       if (Lookup) {
-        fsFsClose(&SdCard);
+        CloseSdSession(&SdCard);
         return Lookup;
       }
       Result Status = 0;
       if (Type == FsDirEntryType_Dir && ((Flags & (Create | Truncate)) || (Flags & 3))) {
-        fsFsClose(&SdCard);
+        CloseSdSession(&SdCard);
         return -21;
       }
       if (!Created && !PathOnly && Type == FsDirEntryType_File && (WriteAccess(Flags) || (Flags & Truncate))) {
         // get_write_access: a regular file cannot be opened for writing below a read-only mount or file system
         if (const auto Denied = MountDenies(File->Mount, false)) {
-          fsFsClose(&SdCard);
+          CloseSdSession(&SdCard);
           return Denied;
         }
       }
@@ -20397,15 +20806,15 @@ private:
         const auto Access = Flags & 3;
         const uint32_t Required = (Access != 1 ? 4 : 0) | (Access != 0 || (Flags & Truncate) ? 2 : 0);
         if (!InodeAllows(Inode, Mode, Required)) {
-          fsFsClose(&SdCard);
+          CloseSdSession(&SdCard);
           return -13;
         }
         if ((WriteAccess(Flags) || (Flags & Truncate)) && InodeExecuting(Inode)) {
-          fsFsClose(&SdCard);
+          CloseSdSession(&SdCard);
           return -26;
         }
         if ((Flags & NoAtimeFlag) && !OwnsInodeOrRoot(Inode)) {
-          fsFsClose(&SdCard);
+          CloseSdSession(&SdCard);
           return -1;
         }
       }
@@ -20413,7 +20822,11 @@ private:
         uint32_t Mode = (Flags & 3) == 1 ? 0 : FsOpenMode_Read;
         if ((Flags & 3) || (Flags & Truncate)) Mode |= FsOpenMode_Write | FsOpenMode_Append;
         FsFile Native {};
-        Status = SdRetry(fsFsOpenFile, &SdCard, Backing.c_str(), Mode, &Native);
+        // A read-only open checks the file with a handle that then goes to the read-handle cache, where the first
+        // read (WithDiskFile) finds it instead of opening the file a second time (M8 Perf 5).
+        const bool ReadOnly = Mode == FsOpenMode_Read;
+        if (!ReadOnly || !TakeCachedSdFile(Backing, Native)) Status = SdRetry(fsFsOpenFile, &SdCard, Backing.c_str(), Mode, &Native);
+        else Status = 0;
         File->RealFile = R_SUCCEEDED(Status);
         if (File->RealFile) {
           int64_t Error {};
@@ -20422,9 +20835,10 @@ private:
             File->Path = Path;
             Error = FileExtents(File->Inode) ? ResizeDiskFile(*File, 0) : ResizeDiskInode(Native, File->Inode, 0, true);
           }
-          fsFileClose(&Native);
+          if (ReadOnly) ReturnSdFile(Backing, Native);
+          else fsFileClose(&Native);
           if (Error) {
-            fsFsClose(&SdCard);
+            CloseSdSession(&SdCard);
             return Error;
           }
         }
@@ -20434,7 +20848,7 @@ private:
         if (!IsOverflowDirectory(Path)) ImportTimestamps(SdCard, Backing, Inode);
         if (File->RealFile && (Flags & Truncate)) MarkFileDataChanged(Inode);
       }
-      fsFsClose(&SdCard);
+      CloseSdSession(&SdCard);
       if (Logging == LogLevel::Trace) {
         char Message[1024];
         std::snprintf(Message, sizeof(Message), "openat %s -> 0x%08x", Backing.c_str(), Status);
@@ -20690,7 +21104,8 @@ private:
       }
       auto* Data = static_cast<char*>(Buffer);
       while (Read < PhysicalCount) {
-        const auto Chunk = std::min<uint64_t>(PhysicalCount - Read, 65536);
+        // Large chunks: guest buffers go to the service directly (SdDirectGuestBuffers), or the bounce loop splits them.
+        const auto Chunk = std::min<uint64_t>(PhysicalCount - Read, 4 << 20);
         u64 Received {};
         const auto Status = SdReadGuest(&Native, Offset + Read, Data + Read, Chunk, &Received);
         if (R_FAILED(Status) && !Read && !Logical) {
@@ -22569,7 +22984,10 @@ std::optional<uint64_t> RunGuest(uint64_t Entry, std::span<const Segment> Segmen
                                  const ElfImage* ProgramImage, uint64_t InterpreterBase, const std::string& WorkingDirectory, bool SingleBlock, bool Interactive) {
   BeginGuestLog();
   struct LogScope {
-    ~LogScope() { EndGuestLog(); }
+    ~LogScope() {
+      CloseCachedSdFiles(); // the launcher's own file code (fsdev) may delete or replace them next
+      EndGuestLog();
+    }
   } GuestLogScope;
   auto Run = [&] {
     return RunGuestOnCurrentThread(Entry, Segments, Folder, Program, Arguments, ProgramImage, InterpreterBase, WorkingDirectory, SingleBlock, Interactive);
@@ -22693,7 +23111,10 @@ std::vector<std::shared_ptr<HostSession>> GuestService::Close() {
 void RunGuestServiceThread(GuestService& Service) {
   BeginGuestLog();
   struct LogScope {
-    ~LogScope() { EndGuestLog(); }
+    ~LogScope() {
+      CloseCachedSdFiles(); // the launcher's own file code (fsdev) may delete or replace them next
+      EndGuestLog();
+    }
   } GuestLogScope;
   const auto InputGid = PrepareRootfsFiles();
   using namespace FEXCore;
@@ -22748,13 +23169,13 @@ void GuestService::Join() {
 
 Result ReadDirectory(const std::string& Folder, std::vector<DirectoryEntry>& Entries) {
   FsFileSystem SdCard {};
-  Result Status = SdRetry(fsOpenSdCardFileSystem, &SdCard);
+  Result Status = OpenSdSession(&SdCard);
   if (R_FAILED(Status)) {
     return Status;
   }
   FsDir Directory {};
   Status = SdRetry(fsFsOpenDirectory, &SdCard, Folder.c_str(), FsDirOpenMode_ReadDirs | FsDirOpenMode_ReadFiles | FsDirOpenMode_NoFileSize, &Directory);
-  fsFsClose(&SdCard);
+  CloseSdSession(&SdCard);
   if (R_FAILED(Status)) {
     return Status;
   }

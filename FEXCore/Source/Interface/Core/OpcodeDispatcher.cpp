@@ -10,6 +10,7 @@ $end_info$
 #include "FEXCore/Utils/Telemetry.h"
 #include "Interface/Context/Context.h"
 #include "Interface/Core/OpcodeDispatcher.h"
+#include "Interface/Core/JIT/Relocations.h"
 #include "Interface/Core/X86Tables/X86Tables.h"
 #include "Interface/IR/IR.h"
 #include "Interface/IR/IREmitter.h"
@@ -3310,6 +3311,16 @@ void OpDispatchBuilder::TranslatedStringMove(X86Tables::DecodedOp Op, bool Copy)
     }
   };
 
+  // REP with 64-bit addresses and no FS/GS base: one runtime call moves the elements a page at a time instead of one
+  // checked load and store per element (M8 Perf 2: rep movsb took 21.8 ns per byte).
+  const auto Segment = Op->Flags & X86Tables::DecodeFlags::FLAG_SEGMENTS;
+  if (Repeat && Is64BitMode && AddrSize == OpSize::i64Bit && Segment != X86Tables::DecodeFlags::FLAG_FS_PREFIX &&
+      Segment != X86Tables::DecodeFlags::FLAG_GS_PREFIX) {
+    FlushRegisterCache();
+    _GuestStringOp(Size, Copy);
+    return;
+  }
+
   auto Iteration = [&]() {
     auto Dest = Load(X86State::REG_RDI);
     auto DestAddress = AppendSegmentOffset(Dest, 0, X86Tables::DecodeFlags::FLAG_ES_PREFIX, true);
@@ -4593,7 +4604,8 @@ AddressMode OpDispatchBuilder::DecodeAddress(const X86Tables::DecodedOp& Op, con
     A.Base = _EntrypointOffset(GPRSize, Operand.Data.LiteralRelocation.EntrypointOffset);
   } else if (Operand.IsLiteralPatchable()) {
     A.Base = _PatchableGuestData(OpSize::i64Bit, Operand.Data.LiteralPatchable.Value, Op->PC + Operand.Data.LiteralPatchable.FieldOffset,
-                                 static_cast<uint64_t>(Operand.Data.LiteralPatchable.Width));
+                                 static_cast<uint64_t>(Operand.Data.LiteralPatchable.Width) |
+                                   (Operand.Data.LiteralPatchable.SignExtended ? 0 : CPU::PatchableGuestDataZeroExtend));
   } else {
     LOGMAN_MSG_A_FMT("Unknown Src Type: {}\n", Operand.Type);
   }

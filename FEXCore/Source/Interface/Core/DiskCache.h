@@ -102,6 +102,7 @@ namespace DiskCache {
         uint8_t RegisterIndex;
         uint8_t ValueSize;
         uint32_t SiteOffset;
+        uint8_t ZeroExtend; // RELOC_GUEST_PATCHABLE_DATA_MOVE only
       } PatchableData;
     };
   };
@@ -119,6 +120,12 @@ namespace DiskCache {
     std::span<const uint64_t> GuestPages;
     std::span<uint64_t> EntryPointRIPs;
     std::span<const uint32_t> EntryPointHostOffsets;
+#ifdef __SWITCH2__
+    // Block exit link slots (CodeCache RELOC_SWITCH2_LINK_SLOT), filled in when the code is published.
+    fextl::vector<size_t> LinkSlotOffsets;
+    // The entry's packed relocations (in Blob), for the validation mismatch report.
+    std::span<const BlobSmallRelocation> SmallRelocs;
+#endif
 
     // the spans above point to memory owned by the Blob vec, so it's important this can't be copied
     CodeHitData() = default;
@@ -213,6 +220,8 @@ namespace DiskCache {
     bool OpenCacheDB(const fextl::string& CacheDBName, bool ReadOnly);
     uint64_t MakeLookupKey(Core::InternalThreadState* Thread, const uint64_t ModuleOffset, bool Writable, bool MonoBackpatcher);
     IndexEntry* LookupLocked(const uint64_t LookupKey, const XXH128_hash_t& GuestHash, const uint64_t GuestFootprint);
+    // Guest code bytes at a guest address. With a GuestMemory owner (Switch 2), guest addresses are not host addresses.
+    bool ReadGuest(uint64_t Address, std::span<uint8_t> Out) const;
 
     bool ReadingDiskCache {};
     bool WritingDiskCache {};
@@ -220,15 +229,30 @@ namespace DiskCache {
     XXH128_hash_t BucketHash;
     fextl::vector<fextl::unique_ptr<IndexedDB>> ROCacheDBs;
     fextl::unique_ptr<IndexedDB> RWCacheDB;
+#ifdef __SWITCH2__
+    // Switch 2 runs every guest process in one host process, each with its own context. The index and its blobs are
+    // shared by all of them, in memory only (see Init), so a fork child or an exec'd program finds what another
+    // process translated. The bucket hash in each lookup key keeps contexts with different code generation apart.
+    static inline ::FEXCore::DiskCache::Index Index;
+    static inline std::mutex IndexLock;
+#else
     Index Index;
     std::mutex IndexLock;
+#endif
     bool FoundMetadata = false;
     struct CacheStoreWorkItem;
 
     struct PruneMemoryLRUWorkItem;
+#ifdef __SWITCH2__
+    // Bytes held by the shared in-memory index; nothing is evicted, a full cache stops storing.
+    static inline std::atomic<uint64_t> MemoryLRUCurrentSize {};
+    static inline std::mutex MemoryLRULock;
+    static inline fextl::list<MemoryLRUKey> MemoryLRU;
+#else
     std::atomic<uint64_t> MemoryLRUCurrentSize {};
     std::mutex MemoryLRULock;
     fextl::list<MemoryLRUKey> MemoryLRU;
+#endif
 
     // the Writer holds references to all this stuff above and needs to be last
     fextl::unique_ptr<WorkQueueThread> Writer;
@@ -249,7 +273,7 @@ namespace DiskCache {
   // The current version of the diskcache.
   // This must be changed any time codegen changes occur!
   // Be aware of the impact of changing this frequently!
-  static constexpr uint16_t FormatVersion = 44;
+  static constexpr uint16_t FormatVersion = 45; // 45: ZeroExtend, Truncate32 and Switch 2 link-slot relocations
 
   static constexpr uint32_t LOOKUP_KEY_MAX_BUCKET_DEPTH = 500;
 

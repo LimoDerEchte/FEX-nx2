@@ -163,7 +163,11 @@ public:
       LOGMAN_THROW_A_FMT(false, "Can't use positioned ops on a seekable file!");
       return -1;
     }
-#ifndef _WIN32
+#if defined(__SWITCH2__)
+    // Horizon's C library has no pread, pwrite or flock. Only the disk cache's files use them, and Switch 2 keeps that
+    // cache in memory (DiskCache::Init).
+    return -1;
+#elif !defined(_WIN32)
     return pread(Handle, Buffer, Bytes, Offset);
 #else
     DWORD BytesRead {};
@@ -184,7 +188,9 @@ public:
       LOGMAN_THROW_A_FMT(false, "Can't use positioned ops on a seekable file!");
       return -1;
     }
-#ifndef _WIN32
+#if defined(__SWITCH2__)
+    return -1; // see PRead
+#elif !defined(_WIN32)
     return pwrite(Handle, Buffer, Bytes, Offset);
 #else
     DWORD BytesWritten {};
@@ -216,7 +222,9 @@ public:
     if (!Locked) {
       return false; // we could return true here :thonk:
     }
-#ifndef _WIN32
+#if defined(__SWITCH2__)
+    return false; // see PRead
+#elif !defined(_WIN32)
     if (flock(Handle, LOCK_UN) == -1) {
       return false;
     }
@@ -343,7 +351,9 @@ private:
     if (Locked) {
       return true;
     }
-#ifndef _WIN32
+#if defined(__SWITCH2__)
+    return false; // see PRead
+#elif !defined(_WIN32)
     if (flock(Handle, LOCK_EX | LOCK_NB) == -1) {
       return false;
     }

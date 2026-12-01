@@ -88,12 +88,17 @@ auto Arm64JITCore::InsertGuestRIPLiteral(uint64_t GuestRIP) -> NamedSymbolLitera
   };
 }
 
-void Arm64JITCore::InsertGuestRIPMove(ARMEmitter::Register Reg, uint64_t Constant) {
+void Arm64JITCore::InsertGuestRIPMove(ARMEmitter::Register Reg, uint64_t Constant, bool Truncate32) {
   Relocation MoveABI {};
   MoveABI.GuestRIP.Header = {.Offset = GetCursorOffset(), .Type = FEXCore::CPU::RelocationTypes::RELOC_GUEST_RIP_MOVE};
   // NOTE: Cache serialization will subtract the guest binary base address later to produce consistency results
+  // The relocation keeps the full address and truncates when applied: truncating first would make the stored offset
+  // from the block entry wrong at any other load address.
   MoveABI.GuestRIP.GuestRIP = Constant;
-  MoveABI.GuestRIP.RegisterIndex = Reg.Idx();
+  MoveABI.GuestRIP.RegisterIndex = Reg.Idx() | (Truncate32 ? RelocGuestRIPMoveTruncate32 : 0);
+  if (Truncate32) {
+    Constant &= 0xFFFF'FFFFULL;
+  }
 
   // Pointers are required to fit within 48-bit VA space.
   // TODO: Force 6-byte `MaxSize`, with sign extension to 64-bit. Current code not smart enough to handle negatives.
@@ -122,12 +127,25 @@ auto Arm64JITCore::InsertGuestPatchableRIPLiteral(uint64_t GuestRIP, uint64_t Si
 }
 
 void Arm64JITCore::InsertGuestPatchableMove(FEXCore::CPU::RelocationTypes Type, ARMEmitter::Register Reg, uint64_t Value,
-                                            uint64_t SiteAddress, uint8_t ValueSize) {
+                                            uint64_t SiteAddress, uint8_t ValueSize, bool ZeroExtend) {
   Relocation MoveABI = Relocation::Default();
   MoveABI.GuestPatchableData.Header = {.Offset = GetCursorOffset(), .Type = Type};
   MoveABI.GuestPatchableData.RegisterIndex = Reg.Idx();
   MoveABI.GuestPatchableData.ValueSize = ValueSize;
   MoveABI.GuestPatchableData.SiteAddress = SiteAddress;
+  if (Type == FEXCore::CPU::RelocationTypes::RELOC_GUEST_PATCHABLE_DATA_MOVE && ValueSize < 8) {
+    // A cache load rebuilds the constant from the live guest bytes and extends them as the decoder did (the value
+    // alone cannot tell when the field's top bit is clear).
+    const uint64_t Low = Value & ((1ULL << (ValueSize * 8)) - 1);
+    const uint64_t Sign = 1ULL << (ValueSize * 8 - 1);
+    if (Value != (ZeroExtend ? Low : (Low ^ Sign) - Sign)) {
+      // Not the site's bytes extended that way: not relocatable. Without a relocation, the disk cache hashes the
+      // site's bytes with the rest of the block instead of masking them.
+      LoadConstant(ARMEmitter::Size::i64Bit, Reg, Value);
+      return;
+    }
+    MoveABI.GuestPatchableData.ZeroExtend = ZeroExtend;
+  }
 
   // this might get patched on disk cache load
   LoadConstant(ARMEmitter::Size::i64Bit, Reg, Value, FEXCore::CPU::Arm64Emitter::PadType::DOPAD);

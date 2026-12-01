@@ -119,9 +119,14 @@ ContextImpl::ContextImpl(const FEXCore::HostFeatures& Features, std::shared_ptr<
   HostRNGAvailable = true;
 #endif
 
+#ifdef __SWITCH2__
+  // The disk cache reads guest code through GuestMemory (DiskCache::ReadGuest), and runs in memory only (Init).
+  DiskCache.Init(this);
+#else
   if (!GuestMemory) {
     DiskCache.Init(this);
   }
+#endif
 }
 
 struct GetFrameBlockInfoResult {
@@ -934,11 +939,24 @@ uintptr_t ContextImpl::CompileBlock(FEXCore::Core::CpuStateFrame* Frame, uint64_
   std::optional<ExecutableFileSectionInfo> Region = SyscallHandler->LookupExecutableFileSection(Thread, GuestRIP);
   std::optional<DiskCache::CodeHitData> Hit;
   std::optional<uint64_t> DiskCacheGuestCodeKey;
-  if (!GuestMemory) {
+#ifdef __SWITCH2__
+  // The disk cache reads guest code through GuestMemory (DiskCache::ReadGuest).
+  constexpr bool DiskCacheWithGuestMemory = true;
+#else
+  constexpr bool DiskCacheWithGuestMemory = false;
+#endif
+  if (!GuestMemory || DiskCacheWithGuestMemory) {
     FEXCORE_PROFILE_ACCUMULATION(Thread, AccumulatedDiskCacheLookupTime);
     Hit = DiskCache.Lookup(Thread, Region, GuestRIP, DiskCacheGuestCodeKey);
     if (Hit && !DiskCache.IsValidating()) {
+#ifdef __SWITCH2__
+      FEXCore::Switch2::TraceGuest("Cache load", GuestRIP, Hit->HostCode.size());
+#endif
+#ifdef __SWITCH2__
+      auto LoadedCode = Thread->CPUBackend->LoadCachedCode(Hit->HostCode, Hit->LinkSlotOffsets);
+#else
       auto LoadedCode = Thread->CPUBackend->LoadCachedCode(Hit->HostCode);
+#endif
       if (LoadedCode.BlockBegin) {
         for (auto& CodePage : Hit->GuestPages) {
           if (Thread->LookupCache->AddBlockExecutableRange(Thread, Hit->EntryPointRIPs, CodePage, FEXCore::Utils::FEX_PAGE_SIZE)) {
@@ -1051,9 +1069,20 @@ uintptr_t ContextImpl::CompileBlock(FEXCore::Core::CpuStateFrame* Frame, uint64_
         Relocations = *DebugData->Relocations;
       }
       std::span<const uint8_t> GuestCode = {reinterpret_cast<const uint8_t*>(StartAddr), Length};
+      fextl::vector<uint8_t> GuestCodeCopy;
+      if (GuestMemory) {
+        // Guest addresses are not host addresses here.
+        GuestCodeCopy.resize(Length);
+        if (GuestMemory->ReadCode(StartAddr, GuestCodeCopy).Read != Length) {
+          GuestCodeCopy.clear();
+        }
+        GuestCode = GuestCodeCopy;
+      }
       const Frontend::Decoder::DecodedBlockInformation* BlockInfo =
         NeedsAddGuestCodeRanges ? Thread->FrontendDecoder->GetDecodedBlockInfo() : nullptr;
-      DiskCache.Store(Thread, Region, GuestRIP, *DiskCacheGuestCodeKey, GuestCode, CompiledCode, Relocations, BlockInfo);
+      if (GuestCode.size() == Length) {
+        DiskCache.Store(Thread, Region, GuestRIP, *DiskCacheGuestCodeKey, GuestCode, CompiledCode, Relocations, BlockInfo);
+      }
     }
 
     if (CodeMapWriter && Region && Region->FileStartVA != 0) {

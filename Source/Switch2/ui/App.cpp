@@ -69,7 +69,12 @@ App::App(Platform& Pl, LauncherBackend& B, std::function<uint32_t()> RandFn) : P
   FadeOut = nullptr;  // no fade into the first screen
 }
 
-App::~App() { Be.SetFrameHook({}); }
+App::~App() {
+  Be.SetFrameHook({});
+  // Settings changed but not yet saved (the launcher closed with the Settings screen open) are kept.
+  std::string Error;
+  if (!Model.Save(Be.GetStorage(), Paths, Error)) Log("settings: %s", Error.c_str());
+}
 
 void App::ApplySettings() {
   for (const SettingDef& D : Model.Schema())

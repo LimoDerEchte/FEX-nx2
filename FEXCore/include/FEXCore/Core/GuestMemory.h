@@ -6,11 +6,13 @@
 #include <span>
 
 namespace FEXCore::Core {
+struct CpuStateFrame;
+
 // The context retains this interface for its lifetime. The owner must prevent
 // guest execution from racing mapping changes or backing reclamation.
 class GuestMemory {
 public:
-  enum class Fault : uint8_t { None, Unmapped, Protection, Backing, Unsupported };
+  enum class Fault : uint8_t { None, Unmapped, Protection, Backing, Unsupported, GeneralProtection };
   struct AccessResult {
     Fault Status;
     uint64_t Address;
@@ -51,6 +53,16 @@ public:
   virtual AccessResult AccessData(uint64_t Address, std::span<uint8_t> Bytes, bool Write) = 0;
   // Locked operations need the actual shared host bytes.
   virtual AtomicResult ResolveAtomic(uint64_t Address, size_t Size) = 0;
+  // The JIT's entry for a locked operation (Pair: CMPXCHG8B/16B). An owner whose host cannot do the operation in place
+  // may return Frame->AtomicBounce holding a copy of the guest bytes and set Frame->AtomicBounceAddress; the JIT then
+  // calls FinishAtomic right after the operation, which writes the copy back.
+  virtual AtomicResult ResolveAtomic(CpuStateFrame*, uint64_t Address, size_t Size, bool) {
+    return ResolveAtomic(Address, Size);
+  }
+  virtual void FinishAtomic(CpuStateFrame*) {}
+  // The host runs single (not pair) atomics in place on any address inside one 16-byte block (FEAT_LSE2). With
+  // CacheDataPages, the JIT then resolves such operations from the page cache without calling ResolveAtomic.
+  virtual bool UnalignedAtomics() const { return false; }
   // Resolve a readable, aligned guest cache line only on hosts with cache maintenance.
   virtual AtomicResult ResolveCacheLine(uint64_t Address) {
     return {nullptr, {Fault::Unsupported, Address}};

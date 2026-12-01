@@ -56,18 +56,13 @@ DEF_OP(EntrypointOffset) {
   auto Op = IROp->C<IR::IROp_EntrypointOffset>();
 
   auto Constant = Entry + Op->Offset;
-  uint64_t Mask = ~0ULL;
-  const auto OpSize = IROp->Size;
-  if (OpSize == IR::OpSize::i32Bit) {
-    Mask = 0xFFFF'FFFFULL;
-  }
-
-  InsertGuestRIPMove(GetReg(Node), Constant & Mask);
+  InsertGuestRIPMove(GetReg(Node), Constant, IROp->Size == IR::OpSize::i32Bit);
 }
 
 DEF_OP(PatchableGuestData) {
   auto Op = IROp->C<IR::IROp_PatchableGuestData>();
-  InsertGuestPatchableMove(RelocationTypes::RELOC_GUEST_PATCHABLE_DATA_MOVE, GetReg(Node), Op->Value, Op->SiteAddress, (uint8_t)Op->SiteSize);
+  InsertGuestPatchableMove(RelocationTypes::RELOC_GUEST_PATCHABLE_DATA_MOVE, GetReg(Node), Op->Value, Op->SiteAddress,
+                           (uint8_t)Op->SiteSize, (Op->SiteSize & PatchableGuestDataZeroExtend) != 0);
 }
 
 DEF_OP(PatchableGuestRIP) {

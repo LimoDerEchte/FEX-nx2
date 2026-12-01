@@ -113,6 +113,60 @@ static void CheckForkAddressReuse(GuestArena& Arena) {
   assert(*Child->Borrow(Address, 1, PF_R) == 42);
 }
 
+// Locked operations at every alignment: LSE2 hosts run the ones inside a 16-byte block in place, everything else
+// (block or page crossing, CMPXCHG8B) uses the frame's bounce copy between ResolveAtomic and FinishAtomic.
+struct CountingSplit final : Switch2Guest::SplitAtomicLock {
+  int Begun {}, Ended {};
+  void BeginSplitAtomic() override { ++Begun; }
+  void EndSplitAtomic() override { ++Ended; }
+};
+
+static void CheckLockedOperations(const std::shared_ptr<GuestAddressSpace>& Mm, uint64_t Base, uint64_t End) {
+  using Fault = CheckedGuestMemory::Fault;
+  CountingSplit Split;
+  CheckedGuestMemory Memory {Mm, true, &Split};
+  auto Frame = std::make_unique<FEXCore::Core::CpuStateFrame>();
+  // Inside one 16-byte block: the guest bytes themselves.
+  auto Inside = Memory.ResolveAtomic(Frame.get(), Base + 1, 4, false);
+  assert(Inside.Result.Status == Fault::None && reinterpret_cast<uint64_t>(Inside.Host) == Base + 1 && !Split.Begun);
+  assert(Memory.ResolveAtomic(Base + 8, 8).Host); // aligned
+  assert(Memory.ResolveAtomic(Base + 9, 4).Host); // LSE2, in place without a frame too
+  // Crossing a 16-byte block: the bounce copy, under the split lock.
+  std::array<uint8_t, 4> Bytes {1, 2, 3, 4};
+  assert(Memory.AccessData(Base + 14, Bytes, true).Status == Fault::None);
+  auto Crossing = Memory.ResolveAtomic(Frame.get(), Base + 14, 4, false);
+  assert(Crossing.Host == Frame->AtomicBounce && Split.Begun == 1 && !Split.Ended);
+  assert(Frame->AtomicBounceAddress == Base + 14 && Crossing.Host[0] == 1 && Crossing.Host[3] == 4);
+  uint32_t Value;
+  std::memcpy(&Value, Crossing.Host, 4);
+  Value += 0x01010101;
+  std::memcpy(Crossing.Host, &Value, 4);
+  Memory.FinishAtomic(Frame.get());
+  assert(Split.Ended == 1 && !Frame->AtomicBounceAddress);
+  assert(Memory.AccessData(Base + 14, Bytes, false).Status == Fault::None && Bytes[0] == 2 && Bytes[3] == 5);
+  // CMPXCHG8B off its alignment: CASP needs natural alignment, so a bounce copy even inside a block.
+  assert(Memory.ResolveAtomic(Frame.get(), Base + 4, 8, true).Host == Frame->AtomicBounce);
+  Memory.FinishAtomic(Frame.get());
+  assert(Memory.ResolveAtomic(Frame.get(), Base + 8, 8, true).Host != Frame->AtomicBounce);
+  // CMPXCHG16B off 16: #GP; aligned: in place.
+  assert(Memory.ResolveAtomic(Frame.get(), Base + 8, 16, true).Result.Status == Fault::GeneralProtection);
+  assert(Memory.ResolveAtomic(Frame.get(), Base + 16, 16, true).Host == reinterpret_cast<uint8_t*>(Base + 16));
+  // Across a page: the bounce copy; a fault on the second page is reported for that page, before any stop.
+  // (The caller left the second page read-only.)
+  assert(Mm->Set(End, PageSize, PF_R | PF_W | PF_X));
+  const auto Begun = Split.Begun;
+  assert(Memory.ResolveAtomic(Frame.get(), End - 2, 4, false).Host == Frame->AtomicBounce);
+  Memory.FinishAtomic(Frame.get());
+  assert(Mm->Set(End, PageSize, PF_R));
+  const auto Denied = Memory.ResolveAtomic(Frame.get(), End - 2, 4, false);
+  assert(Denied.Result.Status == Fault::Protection && Denied.Result.Address == End && Split.Begun == Begun + 1);
+  assert(Split.Begun == Split.Ended);
+  // Without LSE2 a misaligned operation is never done in place.
+  CheckedGuestMemory Strict {Mm};
+  assert(Strict.ResolveAtomic(Frame.get(), Base + 1, 4, false).Host == Frame->AtomicBounce);
+  Strict.FinishAtomic(Frame.get());
+}
+
 static void CheckGuestMemory(GuestArena& Arena) {
   using Fault = CheckedGuestMemory::Fault;
   GuestAddressSpace Other {Arena};
@@ -127,7 +181,12 @@ static void CheckGuestMemory(GuestArena& Arena) {
   Bytes = {};
   assert(Memory.ReadCode(End - 1, Bytes).Read == 2 && Bytes[0] == 12 && Bytes[1] == 34);
 
+  // Every change moves the mapping generation (threads clear their JIT page cache on it); reads do not.
+  const auto Before = GuestAddressSpace::MappingGeneration();
+  assert(Memory.AccessData(End - 1, Bytes, false).Status == Fault::None);
+  assert(GuestAddressSpace::MappingGeneration() == Before);
   assert(Mm->Set(End, PageSize, PF_R));
+  assert(GuestAddressSpace::MappingGeneration() > Before);
   const auto FetchFault = Memory.ReadCode(End - 1, Bytes);
   assert(FetchFault.Read == 1 && FetchFault.Status == Fault::Protection);
   Bytes = {56, 78};
@@ -143,6 +202,7 @@ static void CheckGuestMemory(GuestArena& Arena) {
   std::memcpy(Atomic.Host, Bytes.data(), Bytes.size());
   Bytes = {};
   assert(Memory.AccessData(Base, Bytes, false).Status == Fault::None && Bytes[0] == 12 && Bytes[1] == 34);
+  CheckLockedOperations(Mm, Base, End);
 
   assert(Memory.AccessData(Hidden, Bytes, false).Status == Fault::Unmapped);
   assert(Memory.AccessData(Hidden, Bytes, true).Status == Fault::Unmapped);

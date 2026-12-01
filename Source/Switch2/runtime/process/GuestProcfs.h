@@ -302,9 +302,10 @@ inline std::string CpuBrand(const CpuidInfo& C) {
 }
 
 // /proc/cpuinfo, one block per CPU (show_cpuinfo). Family, model and stepping decode leaf 1 as Linux does. The values the
-// console cannot know are fixed: microcode 0x0, cpu MHz 1000.000, bogomips 2000.00, cache size 512 KB, address sizes
+// console cannot know are fixed: microcode 0x0, cpu MHz (the launcher's CPU clock setting, else 1000), bogomips twice
+// that, cache size 512 KB, address sizes
 // 48/48, one package whose cores are the CPUs, and no bugs.
-inline std::string FormatCpuinfo(const CpuidInfo& C, uint32_t Cpus) {
+inline std::string FormatCpuinfo(const CpuidInfo& C, uint32_t Cpus, uint32_t MHz = 1000) {
   const uint32_t Eax = C.Leaf1.Eax;
   uint32_t Family = Eax >> 8 & 0xf, Model = Eax >> 4 & 0xf;
   if (Family == 0xf) Family += Eax >> 20 & 0xff;
@@ -320,15 +321,15 @@ inline std::string FormatCpuinfo(const CpuidInfo& C, uint32_t Cpus) {
     std::snprintf(Line, sizeof(Line), "\ncpu family\t: %u\nmodel\t\t: %u\nmodel name\t: ", Family, Model);
     Out += Line + Brand;
     std::snprintf(Line, sizeof(Line),
-                  "\nstepping\t: %u\nmicrocode\t: 0x0\ncpu MHz\t\t: 1000.000\ncache size\t: 512 KB\nphysical id\t: 0\n"
+                  "\nstepping\t: %u\nmicrocode\t: 0x0\ncpu MHz\t\t: %u.000\ncache size\t: 512 KB\nphysical id\t: 0\n"
                   "siblings\t: %u\ncore id\t\t: %u\ncpu cores\t: %u\napicid\t\t: %u\ninitial apicid\t: %u\nfpu\t\t: yes\n"
                   "fpu_exception\t: yes\ncpuid level\t: %u\nwp\t\t: yes\nflags\t\t:",
-                  Stepping, Cpus, I, Cpus, I, I, C.Leaf0.Eax);
+                  Stepping, MHz, Cpus, I, Cpus, I, I, C.Leaf0.Eax);
     Out += Line + Flags;
     std::snprintf(Line, sizeof(Line),
-                  "\nbugs\t\t:\nbogomips\t: 2000.00\nclflush size\t: %u\ncache_alignment\t: %u\n"
+                  "\nbugs\t\t:\nbogomips\t: %u.00\nclflush size\t: %u\ncache_alignment\t: %u\n"
                   "address sizes\t: 48 bits physical, 48 bits virtual\npower management:\n\n",
-                  Clflush, Clflush);
+                  MHz * 2, Clflush, Clflush);
     Out += Line;
   }
   return Out;

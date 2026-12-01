@@ -1479,6 +1479,13 @@ bool Decoder::CheckIfCacheable(FEXCore::Core::InternalThreadState& Thread, const
 
 void Decoder::DetectDataMasks(uint64_t OpAddress, DecodedBlocks& Block) {
   FEXCore::X86Tables::DecodedOperand* LiteralToPatch = nullptr;
+  // The literal's extension, as DecodeInstruction chose it.
+  const auto LiteralSignExtended = [this] {
+    const auto Flags = DecodeInst->TableInfo->Flags;
+    return (Flags & FEXCore::X86Tables::InstFlags::FLAGS_SRC_SEXT) ||
+           (DecodeFlags::GetSizeDstFlags(DecodeInst->Flags) == DecodeFlags::SIZE_64BIT &&
+            (Flags & FEXCore::X86Tables::InstFlags::FLAGS_SRC_SEXT64BIT));
+  };
 
   // cmp *, imm8 - seen varying in mono jitted code
   {
@@ -1497,6 +1504,7 @@ void Decoder::DetectDataMasks(uint64_t OpAddress, DecodedBlocks& Block) {
         LiteralToPatch->Type = X86Tables::DecodedOperand::OpType::LiteralPatchable;
         LiteralToPatch->Data.LiteralPatchable.FieldOffset = LastFieldReadOffset;
         LiteralToPatch->Data.LiteralPatchable.Width = LastFieldReadSize;
+        LiteralToPatch->Data.LiteralPatchable.SignExtended = LiteralSignExtended();
       }
     }
   }
@@ -1597,6 +1605,7 @@ void Decoder::DetectDataMasks(uint64_t OpAddress, DecodedBlocks& Block) {
       LiteralToPatch->Type = X86Tables::DecodedOperand::OpType::LiteralPatchable;
       LiteralToPatch->Data.LiteralPatchable.FieldOffset = LastFieldReadOffset;
       LiteralToPatch->Data.LiteralPatchable.Width = LastFieldReadSize;
+      LiteralToPatch->Data.LiteralPatchable.SignExtended = LiteralSignExtended();
     }
   }
 }

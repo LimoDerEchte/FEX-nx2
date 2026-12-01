@@ -74,7 +74,19 @@ LookupCache::LookupCache(FEXCore::Context::ContextImpl* CTX)
     // Start at maximum instead.
     L1PointerMask = MAX_L1_ENTRIES - 1;
   }
+#ifdef __SWITCH2__
+  // The allocation is not zeroed on Horizon (no lazily zeroed pages): zero the page table and the L1 entries in use.
+  // Page backing is zeroed as it is handed out (AllocateBackingForPage), and L1 as it grows.
+  ZeroLookupTables();
+#endif
 }
+
+#ifdef __SWITCH2__
+void LookupCache::ZeroLookupTables() {
+  memset(reinterpret_cast<void*>(PagePointer), 0, VirtualMemSize / FEXCore::Utils::FEX_PAGE_SIZE * 8);
+  memset(reinterpret_cast<void*>(L1Pointer), 0, (L1PointerMask + 1) * sizeof(LookupCacheEntry));
+}
+#endif
 
 LookupCache::~LookupCache() {
   FEXCore::Allocator::VirtualFree(reinterpret_cast<void*>(PagePointer), TotalCacheSize);
@@ -85,17 +97,28 @@ LookupCache::~LookupCache() {
 }
 
 void LookupCache::ClearL2Cache(const FEXCore::LookupCacheBaseLockToken& lk) {
+#ifdef __SWITCH2__
+  // Only the page table: page backing is zeroed when it is handed out again.
+  memset(reinterpret_cast<void*>(PagePointer), 0, VirtualMemSize / FEXCore::Utils::FEX_PAGE_SIZE * 8);
+#else
   // Clear out the page memory
   // PagePointer and PageMemory are sequential with each other. Clear both at once.
   FEXCore::Allocator::VirtualDontNeed(reinterpret_cast<void*>(PagePointer),
                                       ctx->Config.VirtualMemSize / FEXCore::Utils::FEX_PAGE_SIZE * 8 + CODE_SIZE, false);
+#endif
   AllocateOffset = 0;
 }
 
 void LookupCache::ClearThreadLocalCaches(const LookupCacheWriteLockToken&) {
   // TODO: Preserve code cache entries?
+#ifdef __SWITCH2__
+  // The page table and the L1 entries in use; page backing is only reachable through the page table.
+  ZeroLookupTables();
+  AllocateOffset = 0;
+#else
   // Clear L1 and L2 by clearing the full cache.
   FEXCore::Allocator::VirtualDontNeed(reinterpret_cast<void*>(PagePointer), TotalCacheSize, false);
+#endif
 
   // TODO: Rename this member to avoid confusion with code caching
   CachedCodePages.clear();

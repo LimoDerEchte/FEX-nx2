@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 #pragma once
+#include <cstring>
 #include "Interface/Context/Context.h"
 #include <FEXCore/Utils/LogManager.h>
 #include <FEXCore/Utils/SHMStats.h>
@@ -186,10 +187,16 @@ public:
     // L2 and L3 need to be locked
     uintptr_t HostPtr {};
     {
+#ifdef __SWITCH2__
+      // Switch 2 turns the thread stats on for all diagnostic logging (M8 Perf 5 probe). Timing this lock costs two
+      // isb + counter reads on every L1 miss, which would show up in the perf probes; only the miss count is kept.
+      auto lk = Shared->AcquireReadLock();
+#else
       std::optional<FEXCore::SHMStats::AccumulationBlock<uint64_t>> LockTime(
         Thread->ThreadStats ? &Thread->ThreadStats->AccumulatedCacheReadLockTime : nullptr);
       auto lk = Shared->AcquireReadLock();
       LockTime.reset();
+#endif
 
       if (!DisableL2Cache()) {
         // Try L2
@@ -246,7 +253,12 @@ public:
       if (AveragePerSecond >= DynamicL1CacheIncreaseCountHeuristic()) {
         if (CurrentL1Entries < MAX_L1_ENTRIES) {
           // Entries whose address has the new mask bit set would be unreachable by InvalidateCache
+#ifdef __SWITCH2__
+          // and the new upper half was never zeroed (the allocation is not, see the constructor).
+          FEXCore::Allocator::VirtualDontNeed(reinterpret_cast<void*>(L1Pointer), 2 * CurrentL1Entries * sizeof(LookupCacheEntry), false);
+#else
           FEXCore::Allocator::VirtualDontNeed(reinterpret_cast<void*>(L1Pointer), CurrentL1Entries * sizeof(LookupCacheEntry), false);
+#endif
 
           CurrentL1Entries <<= 1;
           L1PointerMask = CurrentL1Entries - 1;
@@ -363,6 +375,9 @@ public:
   void ClearCache(const LookupCacheWriteLockToken&);
   void ClearL2Cache(const LookupCacheBaseLockToken&);
   void ClearThreadLocalCaches(const LookupCacheWriteLockToken&);
+#ifdef __SWITCH2__
+  void ZeroLookupTables();
+#endif
 
   uintptr_t GetL1Pointer() const {
     return L1Pointer;
@@ -447,6 +462,9 @@ private:
     }
 
     AllocateOffset = NewEnd;
+#ifdef __SWITCH2__
+    memset(reinterpret_cast<void*>(PageMemory + NewBase), 0, SIZE_PER_PAGE);
+#endif
     return PageMemory + NewBase;
   }
 

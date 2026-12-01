@@ -7,8 +7,8 @@
 
 int main() {
   using Switch2Guest::WriteGuestFileRange;
-  constexpr size_t ChunkSize = 65536;
-  const std::array<char, ChunkSize * 2 + 3> Bytes {};
+  constexpr size_t ChunkSize = Switch2Guest::WriteChunkBytes;
+  static const std::array<char, ChunkSize * 2 + 3> Bytes {};
 
   for (const auto FailAt : {-1, 0, 1, 2, 3}) {
     int Calls = 0;

@@ -210,6 +210,8 @@ struct DecodedOperand {
       uint8_t Size;
       uint8_t FieldOffset;
       uint8_t Width;
+      // The decoder sign-extended the field (FLAGS_SRC_SEXT): a disk cache load must extend live bytes the same way.
+      bool SignExtended;
     } LiteralPatchable;
     struct {
       int64_t Offset;

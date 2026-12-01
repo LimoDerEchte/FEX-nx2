@@ -1,0 +1,21 @@
+{"group": "workloads", "kind": "workload", "notes": "50 x bash -c true", "probe": "bash_startup_x50", "run": "w1796075764", "seconds": 20.692957, "status": "exit 0"}
+{"group": "workloads", "kind": "workload", "notes": "10 x python3 -c pass", "probe": "python_startup_x10", "run": "w1796075764", "seconds": 25.939457, "status": "exit 0"}
+{"group": "workloads", "kind": "workload", "notes": "compileall -f of json, email, http, xml and asyncio, bytecode in the scratch folder", "probe": "python_compileall", "run": "w1796075764", "seconds": 57.344201, "status": "exit 0"}
+{"group": "workloads", "kind": "workload", "notes": "import of asyncio, email, json, http.client, xml.dom.minidom, decimal", "probe": "python_import_heavy", "run": "w1796075764", "seconds": 38.042279, "status": "exit 0"}
+{"group": "workloads", "kind": "workload", "notes": "xz -6 -T1 of 16 MiB of binaries", "probe": "xz_T1_16MiB", "run": "w1796075764", "seconds": 103.928288, "status": "exit 0"}
+{"group": "workloads", "kind": "workload", "notes": "xz -6 -T4 of 16 MiB of binaries, 1 MiB blocks", "probe": "xz_T4_16MiB", "run": "w1796075764", "seconds": 29.399665, "status": "exit 0"}
+{"group": "workloads", "kind": "workload", "notes": "gzip -6 of 16 MiB", "probe": "gzip_16MiB", "run": "w1796075764", "seconds": 7.172603, "status": "exit 0"}
+{"group": "workloads", "kind": "workload", "notes": "sha256sum of 16 MiB", "probe": "sha256sum_16MiB", "run": "w1796075764", "seconds": 0.410138, "status": "exit 0"}
+{"group": "workloads", "kind": "workload", "notes": "sort -n of 400,000 shuffled numbers", "probe": "sort_400k", "run": "w1796075764", "seconds": 9.352002, "status": "exit 0"}
+{"group": "workloads", "kind": "workload", "notes": "tar of /usr/share/doc", "probe": "tar_create_usr_share_doc", "run": "w1796075764", "seconds": 20.45826, "status": "exit 0"}
+{"group": "workloads", "kind": "workload", "notes": "extract of the same archive (many small files)", "probe": "tar_extract_usr_share_doc", "run": "w1796075764", "seconds": 65.017053, "status": "exit 0"}
+{"group": "workloads", "kind": "workload", "notes": "find over the extracted tree", "probe": "find_extracted", "run": "w1796075764", "seconds": 9.356173, "status": "exit 0"}
+{"group": "workloads", "kind": "workload", "notes": "rm -rf of the extracted tree", "probe": "rm_extracted", "run": "w1796075764", "seconds": 48.792731, "status": "exit 0"}
+{"group": "workloads", "kind": "workload", "notes": "find /usr -name '*.so*'", "probe": "find_usr", "run": "w1796075764", "seconds": 23.37025, "status": "exit 0"}
+{"group": "workloads", "kind": "workload", "notes": "grep -r of /usr/share/doc", "probe": "grep_usr_share_doc", "run": "w1796075764", "seconds": 13.965855, "status": "exit 0"}
+{"group": "workloads", "kind": "workload", "notes": "ls -lR /usr/lib", "probe": "ls_lR_usr_lib", "run": "w1796075764", "seconds": 30.99131, "status": "exit 0"}
+{"group": "workloads", "kind": "workload", "notes": "dpkg-query -W", "probe": "dpkg_query", "run": "w1796075764", "seconds": 0.559907, "status": "exit 0"}
+{"group": "workloads", "kind": "workload", "notes": "apt-cache policy", "probe": "apt_cache_policy", "run": "w1796075764", "seconds": 11.542702, "status": "exit 0"}
+{"group": "workloads", "kind": "workload", "notes": "apt-get -s upgrade (simulated)", "probe": "apt_simulate_upgrade", "run": "w1796075764", "seconds": 14.675084, "status": "exit 0"}
+{"group": "workloads", "kind": "workload", "notes": "gcc -O2 of a hello world", "probe": "gcc_hello", "run": "w1796075764", "seconds": 0.719798, "status": "exit 1"}
+{"group": "workloads", "kind": "workload", "notes": "timed from the launcher log (Wayland and XWayland start lines), not from a guest script", "probe": "desktop_launch", "run": "w1796075764", "seconds": null, "status": "blocked"}

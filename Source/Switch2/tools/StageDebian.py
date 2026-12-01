@@ -174,6 +174,20 @@ def stage_games(source, output, programs):
         bash("xz-scaling2.elf", ["--noprofile", "--norc", "./xz-scaling2.sh"])
         (games / "xz-scaling-profile.elf.profile").write_text("", encoding="utf-8")
 
+    # M8 Perf 0: guest performance probes and workload timings (docs/perf/README.md). The probes
+    # resume after a launcher crash; perf-suite-big.elf adds the 30,000 and 100,000 name datasets.
+    if programs.get("perf_suite"):
+        elf("perf_suite", "perf-suite.elf", ["-d", HOME_SCRATCH], "1000 1000")
+        elf("perf_suite", "perf-suite-big.elf", ["-d", HOME_SCRATCH, "-g", "namespace", "--big"], "1000 1000")
+        # Only the system call group, for a run with Standard logging (the runtime-lock timing skip acts only there).
+        elf("perf_suite", "perf-suite-syscalls.elf", ["-d", HOME_SCRATCH, "-g", "syscalls"], "1000 1000")
+        # Their PERF lines reach the launcher log at Standard logging as well.
+        for name in ("perf-suite.elf", "perf-suite-big.elf", "perf-suite-syscalls.elf", "perf-workloads.elf"):
+            (games / f"{name}.log-output").write_text("", encoding="utf-8")
+        script("perf-workloads.sh", "PerfWorkloads.sh")
+        bash("perf-workloads.elf", ["--noprofile", "--norc", "./perf-workloads.sh"])
+        (games / "perf-workloads.elf.user").write_text("1000 1000\n", encoding="utf-8")
+
     # The final pass of a milestone: every suite above that runs under a plain launch, in one program run as root (it
     # starts each suite as the user of the suite's own .user file). Add a milestone's new suites here.
     if programs.get("final_pass_suite"):
@@ -183,6 +197,11 @@ def stage_games(source, output, programs):
                                  "thread-suite.elf", "non-pie-suite-static.elf", "non-pie-suite.elf"]
         elf("final_pass_suite", "final-pass-suite.elf",
             [name for name in FINAL_PASS_SUITES if (games / name).is_file()], "0 0")
+        # M8 Perf 5: the user half with every shared translation cache hit compiled again and compared;
+        # a difference logs "DiskCache: validate".
+        elf("final_pass_suite", "final-pass-suite-jitcheck.elf",
+            [name for name in FINAL_PASS_SUITES if (games / name).is_file() and not name.endswith("-root.elf")], "0 0")
+        (games / "final-pass-suite-jitcheck.elf.jit-cache").write_text("validate\n", encoding="utf-8")
 
     if programs.get("process_acceptance"):
         script("process-tools.sh", "ProcessTools.sh")
@@ -219,6 +238,7 @@ if __name__ == "__main__":
     parser.add_argument("--container-suite", type=Path, help="Include the container and scheduling compatibility suite (--games only)")
     parser.add_argument("--thread-suite", type=Path, help="Include the multithreading suite (--games only)")
     parser.add_argument("--final-pass-suite", type=Path, help="Include the final-pass runner of every suite (--games only)")
+    parser.add_argument("--perf-suite", type=Path, help="M8 Perf 0: guest performance probes (--games only)")
     parser.add_argument("--op-bench", type=Path, help="EXPERIMENT: include the operation microbenchmark (--games only)")
     parser.add_argument("--pty-suite", type=Path, help="Include the pseudo-terminal compatibility suite (--games only)")
     parser.add_argument("--container-acceptance", type=Path, help="Include the container acceptance wrapper and tools (--games only)")
@@ -240,6 +260,7 @@ if __name__ == "__main__":
         programs["pty_suite"] = args.pty_suite
         programs["thread_suite"] = args.thread_suite
         programs["op_bench"] = args.op_bench
+        programs["perf_suite"] = args.perf_suite
         programs["final_pass_suite"] = args.final_pass_suite
         programs["container_acceptance"] = args.container_acceptance
         programs = {role: file.resolve() for role, file in programs.items() if file}

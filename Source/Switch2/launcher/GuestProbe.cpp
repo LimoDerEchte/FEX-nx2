@@ -32,7 +32,7 @@
 
 namespace {
 // The launcher's version: the banner, the Home screen's version block and the NACP (CMakeLists.txt) all show it.
-constexpr char LauncherVersion[] = "0.20.43";
+constexpr char LauncherVersion[] = "0.20.77";
 } // namespace
 
 namespace Switch2Guest {
@@ -48,6 +48,7 @@ bool LogWriteFailed {};
 bool BufferingGuestLog {};
 alignas(GuestPageSize) GuestLogBuffer<2 * 1024 * 1024> GuestLog;
 std::atomic<LogLevel> Logging {};
+std::atomic<uint32_t> CpuClockKHz {1000000}; // Sysfs::CpuFreqKHz
 constexpr const char* LogLevelLabels[] {"Logging  Standard", "Logging  Detailed", "Logging  Trace"};
 bool GraphicsActive {};
 

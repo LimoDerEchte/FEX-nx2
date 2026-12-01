@@ -118,9 +118,20 @@ namespace CPU {
     virtual CompiledCode EmitJITCode(uint64_t Entry, uint64_t Size, bool SingleInst, const FEXCore::IR::IRListView* IR,
                                      FEXCore::Core::DebugData* DebugData, bool CheckTF) = 0;
 
+#ifdef __SWITCH2__
+    // LinkSlotOffsets: the block exits' link slots, which the code buffer gives fresh slots on publication.
+    virtual CompiledCode LoadCachedCode(std::span<const uint8_t> HostBytes, std::span<const size_t> LinkSlotOffsets) {
+      return {};
+    }
+    // The link slot offsets of the block EmitJITCode last compiled.
+    virtual std::span<const size_t> LastLinkSlotOffsets() const {
+      return {};
+    }
+#else
     virtual CompiledCode LoadCachedCode(std::span<const uint8_t> HostBytes) {
       return {};
     }
+#endif
 
     virtual fextl::vector<FEXCore::CPU::Relocation> TakeRelocations(uint64_t GuestBaseAddress) = 0;
 

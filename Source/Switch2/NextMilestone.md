@@ -2,8 +2,480 @@
 
 ## Restart checkpoint
 
+- **Current: M8 (performance) committed on nx2 (0.20.77). Next: review the M9 (32-bit guests) plan
+  `docs/Milestone9Plan.md` with the user before starting.**
 - Filesystem work is deferred until after M7. Prior measurements are in
   [RuntimeProfiling.md](docs/RuntimeProfiling.md#package-installation-bottleneck).
+
+### Milestones restructured (user decision 2026-12-01)
+
+- M8 is performance only (Perf 0-5, `docs/Milestone8Plan.md`), committed once after its final pass. The 32-bit
+  tasks moved to M9 (`docs/Milestone9Plan.md`, review with the user before Task 1); graphics acceleration is M10
+  (`docs/Milestone10Plan.md`). AGENTS.md updated.
+
+### M8 Perf 5 bundle staged (0.20.63, 2026-12-01), console run pending
+
+- 0.20.60 console result: `docs/perf/2026-12-01-perf5b/findings.md`. The cache never ran (`DiskCache::Init` was
+  gated on no GuestMemory); 0 hits, no gain, suites clean. Translation is most of exec (`/bin/true` 105 ms of
+  146 ms), 140 ms per bash, 4.9 s per python. apt's slowdown is the RootFS, not the runtime.
+- 0.20.63 console (both Final Pass halves only): 665/0/16 (jitcheck) and 671/0/10, still 0 cache hits. Cause:
+  the Switch 2 build never compiled `DiskCache.cpp`; `FEXCore/Source/CMakeLists.txt` used a stub
+  (`host/HostDiskCache.cpp`, since the launcher UI commit) whose Lookup/Store did nothing.
+- 0.20.64 console: HOS crash in both Final Pass halves (log ends at the session start, no guest line).
+  Cause found in code: Switch 2 block linking (JIT.cpp) has each block exit hold the address of a link slot
+  that `CodeBuffer::StoreCode` allocates on publication. The cache copied those words verbatim and
+  `LoadCachedCode` published without slots, so cached blocks shared (and linked through) another code
+  buffer's slots, freed when that process exited.
+- 0.20.65 console (jitcheck only, Detailed): no crash; 663/2/16 (proc-suite `timer/alarm_survives_exec`,
+  `timer/timerfd_poll_readable`), about 3x the usual time; 113628 `DiskCache: validate` mismatches (24 MiB log).
+  Decoded classes: (1) 106k: `EmitGuestMemoryFailure` (JIT/MemoryOps.cpp) loaded the faulting guest RIP with a
+  plain `LoadConstant`, so a cached anonymous block at another address reported the wrong RIP (and different
+  constant lengths shifted later code: the `b`/tail-offset diffs). (2) 4.5k: `RELOC_GUEST_PATCHABLE_DATA_MOVE`
+  always sign-extended the live guest bytes; the JIT's constant is zero-extended for e.g. `mov $imm32, %r32`.
+  The timer failures are most likely the slow, log-bound run; recheck on 0.20.66.
+- 0.20.66 console (jitcheck, perf-suite, perf-workloads; Detailed): jitcheck 665/0/16, 3 validate lines (one
+  block, 32-bit masked `EntrypointOffset`), 448785 hits / 336462 misses. exec 146 -> 83 ms, python startup
+  0.65x, bash 0.79x, open/stat 2x. Findings `docs/perf/2026-12-01-perf5c/findings.md`, log
+  `.superpowers/sdd/console-0.20.66.log`.
+- 0.20.70 console (jitcheck): 665/0/16, 262 hits (validate mode recompiles; same as 0.20.66). Still the 3
+  validate lines of key anon-35faf39f9d10eff: cached `nop; nop; movn; movk x20` = 0xfffffffffca86420, live
+  `movz; movk x20` = 0xfca86420, so a 32-bit value sign-extended in the cached copy; the Truncate32 fix was not it.
+- 0.20.71 console (jitcheck): 665/0/16; the diagnostic named the relocation: type 4
+  (`RELOC_GUEST_PATCHABLE_DATA_MOVE`), x20, 4 bytes, ZeroExtend 0. Cause: 0.20.66 chose the extension from the
+  value, which is ambiguous when the field's top bit is clear, and data-masked bytes are not in the cache key,
+  so a block stored with a small immediate was reused where the immediate has its top bit set.
+- 0.20.72 console (jitcheck): 665/0/16, 0 `DiskCache: validate` lines. Perf 5.2 cache correctness accepted
+  on the console (the reloc diagnostic stays until M8's final pass, EXPERIMENT).
+- 0.20.73 console: clkrst works (no hang, rc 0), but the launcher set the CPU to 115 MHz ("115 MHz requested (was
+  998 MHz): rc 0, reads 115 MHz"): the driver answers GetPossibleClockRates with a Range [min, max] and the code
+  read it as discrete steps, taking the minimum. Console very laggy (user first suspected docked mode). No
+  "restored" line (the app was closed); the next launch read 998 MHz again, so the system reset the clock.
+- 0.20.74 console (CPU clock 1700, perf-suite + perf-workloads, Detailed; log `.superpowers/sdd/console-0.20.74.log`):
+  rate list Range [115, 1702] MHz; 1700 requested, reads 1689 MHz; /proc/cpuinfo 1689.000; restored 998 MHz at each
+  session end. Tick re-set the clock every 2 s (compared 1689 with the requested 1700): 0.20.76 compares with the
+  rate read back. Perf comparison against 0.20.66 (998 MHz) still to write up.
+- 0.20.77 (staged, archived `.superpowers/sdd/fex-switch2-guest-0.20.77.nro`) = 0.20.76 + whole-milestone Sonnet review
+  fixes (`.superpowers/sdd/m8-review.md`, 0 high / 4 med / 7 low):
+  - MED-1 (Tick vs read-back) and the version mismatch were read mid-edit; already fixed in 0.20.76.
+  - MED-2: CpuClock no longer raises the clock when the current rate cannot be read (nothing to restore).
+  - MED-3: CodeCache patchable sites read up to 16 bytes (CRC sites carry whole instructions, up to 15); Linux hits of
+    such blocks were dropped.
+  - MED-4: SD handle cache: a handle whose operation failed is closed, not kept. Concurrent use is not possible: the
+    disk paths run with the runtime lock held (no release between WithDiskFile and its callers).
+  - LOW: DiskCache FormatVersion 44 -> 45. Other LOW items noted, not changed: 96 MiB cache does not evict when full
+    (stops storing), vDSO multiplier ~6 ppb drift, Linux lookups copy guest bytes.
+  - Host: guest_nro builds without warnings; check-ui, check-guest-procfs, check-guest-file-write pass.
+- **M8 accepted 2026-12-01 on 0.20.77**: Final Pass full 1267/0/12, 17/17 clean (127 s); perf-suite,
+  perf-suite-big (100k names cancelled by the user), perf-workloads; findings `docs/perf/2026-12-01-perf7/findings.md`.
+  Host: guest_nro builds without warnings; every `check-guest-*` and `check-ui` passes. Native Linux: not run.
+  Next: M9 (32-bit guests) plan review with the user (`docs/Milestone9Plan.md`) before any work.
+- 0.20.77 console (bash session, `.superpowers/sdd/console-0.20.77-clock.log`): "1702 MHz requested (was 998 MHz):
+  rc 0, reads 1689 MHz"; no re-set lines; restored 998 MHz. 1702 and 1700 both land on 1689 MHz: the highest real
+  CPU step under the reported 1702 MHz maximum.
+- 0.20.76 = 0.20.75 + that Tick fix.
+- 0.20.75 = 0.20.74 plus:
+  - CPU clock option is "1702 MHz" (user 2026-12-01: the highest step the system allows); a saved "1700" falls back
+    to System default.
+  - `stat_*_miss` root cause (no console run needed): the miss makes no SD call at all (0.20.73 SD sites: no site near
+    the probe's 200 calls); its 1.5 ms is the Detailed failed-syscall log line, written to the SD card under the
+    runtime lock (4201 of 4357 failure lines in that run were newfstatat ENOENT). ENOENT/ENOTDIR of path lookups
+    (open, openat, stat, lstat, newfstatat, statx, access, faccessat(2), readlink(at), execveat) are now routine at
+    Detailed (still logged at Trace). Standard logging was never affected; perf runs at Detailed were.
+  - JIT probe "slowdown" of 0.20.66: second_call (145-402 ns) and indirect_call_same (13-17 ns) are within their
+    spread over earlier runs; first_call +10 % (43-45 -> 49 us) is the cache miss (decode prefix, hash, store), the
+    accepted cost of the exec/startup gains.
+  - M8 code relabelled from EXPERIMENT to its kept role (Perf 0 harness, Perf 5 cache and `.jit-cache` sidecar,
+    Detailed-only Perf 5 diagnostics, validation report).
+  - Host checks: all `check-guest-*` and `check-ui` pass.
+  - Whole-milestone Sonnet review running (`.superpowers/sdd/m8-review.md`).
+- 0.20.74 (staged, archived): Range lists clamp the target into [min, max]; the rate is set only when above the
+  current one (never lowers the clock); logs the list type and entries.
+- 0.20.73 (staged, archived): Perf 6.1, Settings > Performance > CPU clock ("System default" / "1700 MHz";
+  user 2026-12-01: Switch 2 hackers advise clkrst, cap 1702 MHz, 1700 for margin). `launcher/CpuClock.cpp`:
+  with 1700 set, each guest runtime start opens clkrst (CpuBus), sets the highest listed rate <= 1700 MHz,
+  re-sets it every 2 s if the system lowered it, restores the old rate when the runtime ends. Default "System
+  default" never calls clkrst. /sys cpufreq and /proc/cpuinfo show the read-back rate (`CpuClockKHz`).
+  `make check-ui`, `check-guest-procfs` pass. Risk: clkrst is unverified on this firmware by us (a hung
+  service request hangs kaiHEN); only reached with the setting on.
+- 0.20.72 (staged, archived): the decoder records its own choice (`LiteralPatchable.SignExtended`, from
+  `FLAGS_SRC_SEXT`/`FLAGS_SRC_SEXT64BIT`), passed to the JIT as `PatchableGuestDataZeroExtend` in the IR op's
+  `SiteSize`. Expected: jitcheck with 0 validate lines. Native Linux FEXCore not rebuilt (no native tree here).
+- 0.20.71 (staged, archived): EXPERIMENT diagnostic, on a validate mismatch logs the cached entry's packed
+  relocations near the difference ("DiskCache: validate reloc") and 12 instruction words of both copies. Run:
+  jitcheck only.
+- 0.20.70 (staged, archived) = 0.20.69 rebuilt from clean on the updated devkit for kaiHEN 20261201.1: the
+  `[ounce]` pacman repo (pkg.ouncebrew.org, in `/etc/pacman.conf`) now provides libounce 20261127-1, ouncevk
+  20261123.1-1, libkaihen 20261201.1-1 (`pacman -Q`); the 20261115b tarball files were replaced
+  (`--overwrite`), backup `.superpowers/sdd/devkit-backup-20261115b`. No source changes were needed. New in
+  kaiHEN that may matter later: `kaihenMapJitImage` (code and data in one RO mapping), up to 4096 JIT mappings,
+  dynamically linked homebrew (`sdmc:/kaihen/lib`). Run: jitcheck only.
+- 0.20.69 (staged, archived): CPU clock probe removed (code shelved in `.superpowers/sdd/shelved/`). A hung
+  service request also hangs kaihen (single thread, no recovery): no system service call ships until it is
+  verified for HOS 23.0.1 on Switch 2. Perf 6 waits for the user's OC repo. Run: jitcheck only.
+- 0.20.67 console: CPU clock probe hung after its apm line (pcvInitialize: pcv is pre-8.0.0, and sm holds
+  requests for unregistered services). 0.20.68 (staged, archived) drops pcv; the rest as 0.20.67.
+- 0.20.67 (staged, archived): RIP moves keep the full address and truncate on apply
+  (`RelocGuestRIPMoveTruncate32`); Settings > Developer > CPU clock probe (Perf 6.0,
+  `launcher/CpuClockProbe.cpp`: apm, pcv, clkrst rates; sets the highest listed rate and 1702 MHz, reads back,
+  times a loop, restores). `make check-ui` passes (row count 12).
+- 0.20.66 (staged, archived): failure RIP is a `RELOC_GUEST_RIP_MOVE`; patchable data relocations record
+  `ZeroExtend` (`RelocGuestPatchableData`, `BlobSmallRelocation`), and a constant that is neither extension
+  of the site bytes is not made relocatable (its bytes are then hashed). Expected: jitcheck with no or few
+  validate lines.
+- 0.20.65 (staged, archived): link slots are a packed relocation (`RELOC_SWITCH2_LINK_SLOT`, stored as zero,
+  fresh slots on load via `LoadCachedCode(HostBytes, LinkSlotOffsets)`); validation compares without the
+  slot words. Cache stages log as runtime trace checkpoints ("Cache lookup/key/hash match/relocate/load/
+  store") for the next crash. Same checklist as 0.20.64.
+- 0.20.64 (staged, archived) = 0.20.63 built with the real `DiskCache.cpp` (stub removed). Horizon has no
+  pread/pwrite/flock: `FEXCore/Utils/File.h` fails them on Switch 2 (only the cache's files use them; never
+  called in memory-only mode). First run of the real cache code: checklist step 2 (jitcheck, validate) is the
+  correctness gate. Quick check first: Final Pass User only, JIT lines must show hits > 0.
+
+User rule (2026-12-01): bundle changes; one console run for several, measured separately.
+
+- 0.20.62 (staged, archived) = 0.20.60 (shared translation cache) + the two file items below + probes:
+  - `stat` reads a file's size through the cached read-only handle and returns it to the cache
+    (`PathStatUnmounted`); a read-only `open` puts its checking handle into the cache, so the first read
+    does not open the file again.
+  - EXPERIMENT probes (Detailed logging): "Fork of process P into C: T us (memory .. us for .. KiB resident,
+    copied|saved; context .. us; thread .. us)"; "Guest exec <path> (load .. us, switch .. us)".
+  - Host: `guest_nro` built with no warnings. 0.20.61 was never run (superseded).
+- Console checklist for 0.20.62 (Detailed logging): launcher 0.20.62; `final-pass-suite-jitcheck.elf` (all pass,
+  no `DiskCache: validate`); Final Pass User only (671/0/10); `rm ~/.fex-perf-progress`, `perf-suite.elf`,
+  `perf-workloads.elf`. Expected against 0.20.59: `stat_missing` far below 1.87 ms, `stat_etc_passwd` and
+  `open_close_etc_passwd` below 151/132 us, spawn/exec/fork and bash/python startup lower; Fork, Guest exec and
+  "JIT of thread" lines present.
+- Earlier in this bundle, missing-name lookups (0.20.61): answered from the directory name cache.
+  `NativeEntryType` used to return on Horizon's not-found before listing the parent, so the parent never entered
+  `SdNames` through a miss and every miss paid a full Horizon lookup (exFAT scans the directory: `stat_missing`
+  1.87 ms, a found name 151 us). A miss now lists the parent once (64 entries per `fsDirRead`, was 8). Host:
+  `guest_nro` built with no warnings. Console check: `stat_missing` far below 1.87 ms; the fs suite in the Final
+  Pass clean (name cache coherence).
+- apt (open question from 0.20.59): the user may have run apt upgrade; mirrors unchanged. The 0.20.60+ "JIT of
+  thread" lines show whether apt's 53 s of guest time is translation (blocks, compile ms) or guest code.
+
+- 0.20.59 console result: `docs/perf/2026-12-01-perf5a/findings.md`. Perf 4 as kept confirmed (futex round trip
+  10.2 us, pipe 66.6 us, getpid 1454 ns, clocks 195 ns). Open: apt workloads 5x slower than 0.20.53 (guest CPU,
+  apt lists now include Ubuntu, Steam and PPA sources; ask the user whether the RootFS sources changed).
+- 0.20.60 (staged, archived `.superpowers/sdd/fex-switch2-guest-0.20.60.nro`), EXPERIMENT:
+  - Shared translation cache: FEXCore's DiskCache runs in memory only on Switch 2, with one index for every
+    context of the runtime (static members, `DiskCache.h`). Blocks keyed by a hash of their guest bytes
+    (anonymous caching), stored relocatable; a hit needs equal guest bytes. Guest code is read through
+    `GuestMemory` (`DiskCache::ReadGuest`, `ReadLiveGuestBytes` in `CodeCache.cpp`, the store copy in
+    `Core.cpp`). Blocks on pages that need code validation are neither stored nor reused. The key adds TSO
+    emulation and checked memory. 96 MiB cap (`JitCacheBytes`), no eviction.
+  - `<program>.jit-cache` sidecar: `off` or `validate` (compile every hit too and log `DiskCache: validate`
+    on a difference). Staged `final-pass-suite-jitcheck.elf`: the user half under `validate`.
+  - JIT counts per core ("JIT of thread ...: N blocks compiled in X ms, cache H hits / M misses") logged when a
+    core is destroyed (exit, exec), so exec'd programs show up.
+  - Host: `guest_nro` built with no warnings; `make -j8 filesystem-runtime` staged. No host test runs ARM64 JIT
+    code; correctness is the console validate run.
+- Console checklist (Detailed logging):
+  1. Launcher 0.20.60.
+  2. `final-pass-suite-jitcheck.elf` from the games list. Expected: all suites pass, no `DiskCache: validate`
+     lines in the log.
+  3. Final Pass, User only (cache on). Expected: 10/10 clean, 671/0/10.
+  4. `rm ~/.fex-perf-progress`, `perf-suite.elf`, then `perf-workloads.elf`. Expected: `posix_spawn_true_wait`,
+     `vfork_exec_true_wait`, `fork_exit_wait`, `bash_startup_x50`, `python_startup_x10` lower than 0.20.59;
+     "JIT of thread" lines with cache hits for exec'd programs.
+
+### M8 Perf 4 closed, Perf 5 probe (0.20.59, 2026-12-01), console run done
+
+- 0.20.59 (staged, archived `.superpowers/sdd/fex-switch2-guest-0.20.59.nro`): 0.20.58 (Perf 4 as kept) plus the
+  Perf 5.0 probe (EXPERIMENT): with diagnostic logging every thread counts its translation (FEX `ThreadStats`);
+  its end-of-thread line adds "JIT <n> blocks in <ms> ms (publish <ms> ms), <n> lookup-cache misses; program
+  <path>". Switch 2 leaves out FEX's L1-miss lock timing (`LookupCache.h`). Host: `guest_nro` built with no
+  warnings.
+- Console checklist (Detailed logging):
+  1. Launcher 0.20.59.
+  2. `rm ~/.fex-perf-progress`, run `perf-suite.elf`, then `perf-workloads.elf` (both from the launcher); pull
+     the log.
+  3. Expected: Perf 4 numbers as 0.20.55 (futex round trip about 10 us, pipe about 67 us, getpid about 1.46 us,
+     clocks about 0.19 us); "JIT ... blocks" on the thread lines (per exec'd `/bin/true`, bash, python).
+  4. Final Pass not needed (no behavior change besides the counters).
+- Next: Perf 5 plan (`docs/Milestone8Plan.md` Perf 5) reviewed with the user, then Perf 5.1 from the probe.
+
+### M8 Perf 3 done, Perf 4 (part) staged (0.20.58, 2026-12-01)
+
+- 0.20.52 staged in `build/guest/sd` and archived
+  (`.superpowers/sdd/fex-switch2-guest-0.20.52.nro`): everything of 0.20.50
+  (rest of Perf 3, not run on the console yet) plus Perf 4 part 1: guest
+  vDSO and cheaper thread creation (see `docs/Milestone8Plan.md` Perf 4
+  status). 0.20.51 (vDSO only) was never run and is replaced.
+- Host: `make check-guest-vdso` passed; `guest_nro` built with no
+  warnings. No native Linux FEX build tree exists here; the FEXCore edits
+  (`LookupCache.cpp/.h`) are inside `#ifdef __SWITCH2__` apart from a
+  `<cstring>` include.
+- Console checklist (Detailed logging, as the baseline):
+  1. Launcher shows 0.20.52.
+  2. `rm ~/.fex-perf-progress`, run `perf-suite.elf`, then
+     `perf-workloads.elf`; pull the log.
+  3. Expected: syscalls `clock_gettime_monotonic`, `clock_gettime_realtime`
+     and `gettimeofday` far below `clock_gettime_raw_syscall` (about 2 us);
+     `threads.pthread_create_join` below 1.08 ms (Standard value) / the
+     0.20.45 Detailed value; the 0.20.50 fs expectations below; no
+     workload slower.
+  4. In a shell: `grep -E 'vdso|vvar' /proc/self/maps` lists both;
+     `date` shows the right time.
+  5. Final Pass Suite (file handling, JIT lookup cache and clocks changed):
+     no failures.
+- Next: from that log, Perf 4 part 2 (futex/eventfd round trips, fork,
+  exec) and the regressions noted in 0.20.45, then 32-bit Tasks 1-5.
+- Console result (0.20.52, Detailed): Final Pass 1267/0/12; perf-suite in
+  `docs/perf/2026-11-30-perf4/` (findings.md): fs and open/stat gains,
+  `pthread_create_join` 2.70 -> 2.02 ms; workloads not run. The vDSO is
+  mapped but `clock_gettime` still costs a system call (2.14 us). Host
+  harness: glibc accepts and uses the same image. Diagnosis pending:
+  `python3 /mnt/sd/fex/games/vdso-check.py` (staged EXPERIMENT script in
+  `build/guest/sd/fex/games`) and `LD_SHOW_AUXV=1 /bin/true` on the console.
+- Console `vdso-check.py`: glibc had not registered `linux-vdso.so.1`.
+  Reproduced on the host with the RootFS ld.so (Ubuntu glibc 2.39), which
+  rejects the image laid out as an ordinary shared object. 0.20.53 (staged,
+  archived): one read-execute PT_LOAD like Linux (`GuestVdso.lds`, version
+  script now `GuestVdso.map`). Host: `make check-guest-vdso` starts the host
+  ld.so and the RootFS ld.so with the image and checks the clocks through
+  glibc: passed. `vdso-check.py` updated to vvar slot 1768.
+  Console checklist: launcher 0.20.53; `python3
+  /mnt/sd/fex/games/vdso-check.py` prints "dlopen linux-vdso.so.1 ok",
+  version 1, libc clock_gettime far below the raw syscall, libc realtime =
+  python time; then (Detailed) `rm ~/.fex-perf-progress`, `perf-suite.elf`
+  and `perf-workloads.elf`, pull the log: `clock_gettime_*` and
+  `gettimeofday` far below `clock_gettime_raw_syscall`; then Final Pass.
+
+- Console result (0.20.53, Detailed): `vdso-check.py` shows the vDSO
+  registered (`dlopen linux-vdso.so.1 ok`, version 1, realtime correct), but
+  perf-suite `clock_gettime_*`/`gettimeofday` went 2.14 -> 7.45 us. Cause:
+  the vDSO code sat on `SharedPage` pages, so the JIT validated every
+  instruction through a C call (`RequiresCodeValidation`, `DirectCode`).
+  Workloads ran (all faster than the baseline, `rm_extracted` 2.06x).
+  Final Pass not run. Results and analysis:
+  `docs/perf/2026-12-01-perf4b/findings.md`.
+- 0.20.54 (staged, archived `.superpowers/sdd/fex-switch2-guest-0.20.54.nro`):
+  the [vdso] code is a private R+X copy per process
+  (`GuestRuntime::MapVdso`); [vvar] stays shared. Host: `make
+  check-guest-vdso` passed, `guest_nro` built with no warnings.
+  Console checklist (Detailed): launcher 0.20.54; in a shell
+  `/mnt/sd/fex/games/perf-suite.elf -g syscalls,jit,namespace`, pull the
+  log: `clock_gettime_*` and `gettimeofday` well below
+  `clock_gettime_raw_syscall` (about 2.1 us), `jit.second_call` back near
+  215 ns; then Final Pass Suite: no failures.
+
+- Console result (0.20.54, Detailed, perf-suite from a shell):
+  `clock_gettime_*` 2.14 us -> 0.19 us, `gettimeofday` 0.155 us; maps list
+  `[vvar]`/`[vdso]`; `date` right; proc-suite 244/0/6, comm-suite 125/0/1.
+  Open: syscalls 5-7 % and pipe/eventfd/socket/signal round trips 40 %
+  slower than 0.20.52/53 (launcher-game runs); suspect the shell session.
+  `docs/perf/2026-12-01-perf4c/findings.md`. Resolved: the launcher-game
+  run (`docs/perf/2026-12-01-perf4d`) equals 0.20.52 within 1 % on every
+  syscall and round trip; the shell session caused it. vDSO kept.
+  Next: Perf 4 part 2 (pipe/eventfd/socket wakeups about 76 us against
+  futex 11 us, signal 29 us, fork/exec), then 32-bit Tasks 1-5.
+
+- Console result (0.20.57, Detailed): `docs/perf/2026-12-01-perf4f/findings.md`.
+  Final Pass user half 671/0/10 (10/10 clean, picker works). Deferred wakes:
+  pipe round trips -10 % but futex round trip 10.2 -> 24 us: reverted.
+  `clock_gettime` back to 193 ns (0.20.55's 440 ns was run to run, likely
+  L1 lookup-cache aliasing; Perf 5).
+- 0.20.58 (staged, archived): 0.20.57 without the deferred wakes, i.e.
+  0.20.55 + SetAffinity LastCpu fix + Final Pass picker. Host: `guest_nro`
+  built with no warnings. Console checklist (Detailed): launcher 0.20.58;
+  `perf-suite-syscalls.elf`: futex round trip back near 10 us, pipe about
+  67 us, getpid about 1.46 us.
+- Console result (0.20.55, Detailed): `docs/perf/2026-12-01-perf4e/findings.md`.
+  Syscalls 20-22 % faster, round trips 13 % faster, `clock_gettime` 193 ->
+  440 ns (open, suspected L1 lookup-cache aliasing), thread-suite failed
+  `proc_stat_counts_busy_cpu` (LastCpu not moved by sched_setaffinity).
+- 0.20.57 (staged, archived): 0.20.56 plus (a) `SetAffinity` on the caller
+  commits CPU time and moves `LastCpu` into the new mask, (b) `ReleaseRuntime`
+  signals the slots and the service thread it made ready after
+  `UnlockRuntime` (`PendingWakes`), so a woken thread does not find the
+  lock taken. Host: `guest_nro` built with no warnings. Console checklist
+  (Detailed): launcher 0.20.57; `perf-suite-syscalls.elf` from the
+  launcher: round trips below 0.20.55's 65-69 us, syscalls about 1.46 us,
+  note `clock_gettime`; then `thread-suite.elf`, `comm-suite.elf`,
+  `proc-suite.elf`: no failures.
+- 0.20.56 (staged, archived): 0.20.55 plus a Final Pass half picker. Settings >
+  Developer > Final Pass Suite > Run asks "Full (user and root suites)",
+  "User only" or "Root only"; the choice goes to the backend as the action's
+  path and `OpenSession` keeps the matching entries of
+  `final-pass-suite.elf.args` (root = the `-root.elf` ones; thread-suite and
+  the non-PIE suites are user only). Host: `make check-ui` passed (new
+  `TestFinalPassPicker`, `TestFinalPassRow` updated). Console: Run shows the
+  picker; "User only" runs only the non-root suites and the tab title says
+  "(user only)".
+- 0.20.55 (staged, archived `.superpowers/sdd/fex-switch2-guest-0.20.55.nro`),
+  Perf 4 part 2:
+  - Targeted I/O wakeups. Every blocked I/O wait sleeps on the global
+    `IOEpoch`. Each pipe or stream read bumped it, so a pipe ping-pong woke the
+    other side for nothing and it reran its empty read. The 0.20.54 pipe echo
+    thread had 2.75 guest entries per round trip, 25 us CPU and 38 us of
+    runtime-lock wait. Now, as Linux does: a pipe/stream read wakes only if
+    the buffer was full (`StreamSocket::Full`, `was_full`). A pipe write wakes
+    only if the pipe was empty or has been polled (`StreamSocket::Polled`,
+    `poll_usage`); stream writes always wake (MSG_WAITALL/SO_RCVLOWAT
+    readers). An eventfd read wakes only if the counter was not writable, a
+    writer blocked, or it has been polled (`EventCounter::WriterBlocked`,
+    `Polled`).
+  - Two kernel calls fewer per syscall: `svcGetCurrentProcessorNumber` is
+    asked once per dispatch (LastCpu, CoresSeen), not in `CommitCpuTime` and
+    `BeginGuest`.
+  - Host: `make check-guest-eventfd check-guest-pipe check-guest-socket
+    check-guest-vdso` passed; `guest_nro` built with no warnings.
+  - Console checklist (Detailed): launcher 0.20.55; from the launcher
+    `perf-suite-syscalls.elf`, pull the log. Expected against
+    `docs/perf/2026-12-01-perf4d`: pipe/eventfd/unix-socket round trips
+    well below 76-79 us, `getpid` and other plain calls below 1.87 us,
+    clocks still about 0.19 us. Then `comm-suite.elf`, `proc-suite.elf`,
+    `thread-suite.elf`, `kernel-files-suite.elf`: no failures.
+  - Not in Perf 4 (JIT, Perf 5): an exec'd `/bin/true` spends 110 of its
+    127 ms in guest code (cold translation of ld.so and libc; every process
+    gets a fresh FEX context, fork included: the fork child spends 10 ms to
+    reach `_exit`). Sharing or inheriting translations is the fork/exec fix.
+
+### M8 Perf 2 and Perf 3 (part) staged (0.20.45, 2026-11-30), main console run done
+
+- Console (0.20.45, Detailed logging): perf-suite and workloads done, all
+  changes kept; results `docs/perf/2026-11-30-perf2/` (findings.md). Pending:
+  `perf-suite-syscalls.elf` with Standard logging (measures the Perf 1
+  runtime-lock timing skip). The first Standard run's log had no results:
+  Standard logs no guest stdout. 0.20.46 (staged, archived
+  `.superpowers/sdd/fex-switch2-guest-0.20.46.nro`) adds the `.log-output`
+  sidecar (`SessionLaunch::LogOutput`; output logged at every level),
+  staged for the perf programs; otherwise the same as 0.20.45.
+- The 0.20.46 Standard run logged failed-syscall lines, which only
+  Detailed/Trace write, though the user set Standard. The settings code
+  (`SettingsScreen::SelectEnum`, `App::ApplySettings`,
+  `LauncherBackend::ApplySetting`) looks correct; cause unknown. 0.20.47
+  (staged, archived) logs "Log level: <value>" on every change and
+  "Session <program> starts at log level <level>" at each launch.
+- Cause found with 0.20.47 (log: "Log level: detailed" at start, no
+  change; card `/fex/config/ui.json` had `"log_level": "detailed"` from
+  13:25): Settings saved only when left with B, so a level changed and
+  then used through a Developer action lasted until the launcher
+  restarted. 0.20.48 (staged, archived): `SettingsScreen::Press` saves
+  before any action, `App::~App` saves unsaved changes;
+  `check-ui` passed (new ScreensTest case). The native probe left
+  `/fex/perf/scratch/é-form` (Horizon does not list it, so the folder could
+  not be deleted); removed over FTP by DELE + RMD, and `PerfProbe.cpp`
+  now deletes both forms by name.
+- 0.20.48 ran at Standard (logged) but no PERF line reached the log: the
+  `.log-output` check read `Task->Host`, which only the session leader has,
+  and every perf group runs in a forked child. 0.20.49 (staged, archived):
+  `GuestProcess::LogOutput`, set at launch and inherited by fork.
+- 0.20.49 Standard syscalls run done: `docs/perf/2026-11-30-perf2-standard/`
+  (getpid 1.87 -> 1.41 us against Detailed; the runtime-lock timing skip is
+  kept). `PerfReport.py` drops the duplicate records a Standard log holds
+  (`[out]` copy plus the buffered trace).
+- 0.20.50 staged (archived): rest of Perf 3 (see `docs/Milestone8Plan.md`
+  Perf 3 status: direct intent finish, shared SD session, read-only handle
+  cache). Host: check-guest-inode-store, -file-write, -memory, -elf
+  passed; guest_nro built with no warnings. Console checklist: Detailed
+  logging, `rm ~/.fex-perf-progress`, run `perf-suite.elf` and
+  `perf-workloads.elf`, pull the log. Expected: fs `unlink`,
+  `create_write_4k_close`, `mkdir_rmdir`, `rename` faster than 0.20.45
+  (11.4, 13.5, 25.4, 2.3 ms); `stat_hit` below 0.20 ms; `random_read_4k`
+  below 0.43 ms; syscalls `open_close_dev_null` below 48 us; no workload
+  slower; then the Final Pass Suite (file handling changed). Superseded by
+  0.20.52 above.
+
+- Status: staged in `build/guest/sd` (NRO 0.20.45, perf-suite with the
+  `strings` group and fixed AES/PCLMUL/SHA latency loops); archived as
+  `.superpowers/sdd/fex-switch2-guest-0.20.45.nro`. Perf 1 results (0.20.44):
+  `docs/perf/2026-11-30-perf1/findings.md`; all Perf 1 changes kept.
+- Logging: perf runs use Detailed, as the baseline did, so numbers compare.
+  One extra `perf-suite-syscalls.elf` (staged sidecar `-g syscalls`) with Standard logging measures the
+  runtime-lock timing skip (Perf 1), which only acts at Standard.
+- The big suite runs once, at the end of M8 (user decision 2026-11-30).
+- Changes (FEXCore `JIT/MemoryOps.cpp`, `JIT/JITClass.h`, `IR/IR.json`,
+  `OpcodeDispatcher.cpp`, `GuestMemory.h`; runtime `GuestAddressSpace.h`,
+  `CheckedGuestMemory.h`, `GuestRuntime.cpp` BeginGuest): see
+  `docs/Milestone8Plan.md` Perf 2 and Perf 3 "Status 2026-11-30" (Perf 3:
+  direct SD transfers of guest buffers in 4 MiB calls, EXPERIMENT with a
+  logged fallback; folder rename without a full checkpoint; native unlink
+  and rename without copying the name map).
+- Host: `check-guest-memory` (new generation check), `check-guest-arena`,
+  `check-guest-elf`, `check-guest-preempt`, `check-guest-inode-store`,
+  `check-guest-file-write` (4 MiB chunks) and
+  `tools/CheckGuestJITEmission.sh` passed. `perf-suite -g strings` on native
+  Linux: 12/12 `correct`. `guest_nro` built with no warnings.
+- Console checklist (after 0.20.44): stage as above, `rm
+  ~/.fex-perf-progress`, run `perf-suite.elf` and `perf-workloads.elf`.
+  Expected: version 0.20.45; `strings` group all `correct: true`
+  (including `movsb_fault_precise`); `risky` all correct; `memory.rep_movsb`
+  far below 21.8 ns per byte; `libc.memset` far below 55x native;
+  `cpu.lock_add` below 86.7 ns; syscalls below the 0.20.44 values; no
+  workload regressions; log has no "rejected guest memory as an IPC buffer"
+  line; `fs.write_1m`/`fs.read_1m` near native; `perf-suite-big.elf`
+  `namespace` rename flat across sizes. Then the Final Pass Suite as the correctness check
+  (FEXCore memory paths changed).
+
+### M8 Perf 1 built (0.20.44, 2026-11-30), console run pending
+
+- Status: Perf 1 changes built and staged; console before/after pending.
+  Uncommitted (with Perf 0): one commit at the end of M8.
+- Changes:
+  - `ConsoleHostFeatures()` (`GuestRuntime.cpp`): one CPU description for
+    every context. Adds CRC32, AES, PMULL, SHA, FlagM and DotProd (Perf 0
+    executed them). The guest now sees SSE4.2, AES-NI, PCLMULQDQ and SHA in
+    CPUID. `DCacheLineLog2` stays 4 (CTR_EL0 words: 64-byte lines).
+  - Misaligned `lock` operations (was SIGILL). Inside a 16-byte block they
+    run in place (LSE2). Across a block or page, and a misaligned
+    CMPXCHG8B, they run on `CpuStateFrame::AtomicBounce` with the
+    process's other threads held (`BeginSplitAtomic`/`EndSplitAtomic`).
+    The JIT calls `GuestMemory::FinishAtomic` after each locked operation
+    when the frame's bounce slot is in use. A misaligned CMPXCHG16B raises
+    SIGSEGV (SI_KERNEL). FEXCore: `GuestMemory.h`, `CoreState.h`,
+    `JIT/MemoryOps.cpp`, `JIT/AtomicOps.cpp`, `JIT/JITClass.h`.
+  - `LockRuntime` skips its two SVCs (core number, thread CPU time) under
+    standard logging.
+  - `InodeLinkCount` moved to Perf 3 (it is not what scales; see
+    `docs/Milestone8Plan.md` Perf 1).
+  - `perf-suite` `risky` group: new `lock_add_split_two_threads`.
+- Host: `make check-guest-memory` passed (new `CheckLockedOperations`).
+  `tools/CheckGuestJITEmission.sh` passed (its corpus has `lock xadd` and
+  `lock cmpxchg16b`). `perf-suite -g risky` on native Linux: all 5 records
+  `correct`. `guest_nro` built with no warnings; `make filesystem-runtime`
+  staged. NRO archived as `.superpowers/sdd/fex-switch2-guest-0.20.44.nro`.
+- Console checklist: install `build/guest/sd/switch/fex-switch2-guest.nro`
+  and `build/guest/sd/fex/games/perf-suite.elf`. Delete
+  `/home/fex/.fex-perf-progress` first (a terminal tab: `rm
+  ~/.fex-perf-progress`), then run `perf-suite.elf` and
+  `perf-workloads.elf`. Expected: version 0.20.44; `risky` group has no
+  `group_failed`, all lock records `correct: true`, `cmpxchg16b` present;
+  `cpu.cpuid` shows `Sse42`, `Aes`, `Pclmul`, `Sha` true; `syscalls`
+  getpid faster than 2.32 us; workloads complete (exit 0 except the known
+  `gcc_hello`). Then pull the launcher log.
+- Next after the run: `tools/PerfReport.py --name 2026-11-30-perf1`,
+  compare with the baseline, revert any change without a gain, then
+  Perf 2.
+
+### M8 Perf 0 probes built (2026-11-30, launcher unchanged at 0.20.43)
+
+- Status: the probes of `docs/Milestone8Plan.md` "Perf 0" are built and
+  staged; console baseline pending. The M8 plan still needs its review with
+  the user before the implementation tasks start.
+- New (uncommitted): `probes/PerfProbe.cpp` (native NRO, `make perf-probe`,
+  `build/guest/sd/switch/fex-switch2-perfprobe.nro`, results
+  `sdmc:/fex/perf/native.jsonl`, crash-resumable through
+  `sdmc:/fex/perf/native-progress.txt`), `tests/guest/PerfSuite.c`
+  (`perf-suite.elf`, `perf-suite-big.elf`), `tests/guest/PerfWorkloads.sh`
+  (`perf-workloads.elf`), `tools/PerfReport.py`, `docs/perf/README.md`.
+  Makefile, CMakeLists.txt and `tools/StageDebian.py` wire them.
+- Host: `make perf-probe` builds the NRO with no warnings (not executable on
+  the PC). `perf-suite.elf` (Debian link) ran natively: 9 groups, 338
+  records, valid JSON, no group failure; the resume path (a started group
+  recorded as crashed, the rest run) checked with a crafted progress file.
+  `perf-workloads.sh` ran natively: 21 records. `PerfReport.py` wrote a
+  report from those files.
+- Console baseline collected (log `.superpowers/sdd/console-0.20.43-perf.log`,
+  native `.superpowers/sdd/perf-native.jsonl`): `docs/perf/2026-11-30-baseline/`
+  (`findings.md`, `report.md`). Native probe: 336 records, 5 steps ended the
+  app (jit.publish, cntvct, ID registers, JSCVT, FCMA). Guest: 370 records;
+  `risky` group: misaligned `lock add` gets SIGILL (bug). Workloads: 21.
+  The big namespace run took 93 min (remove 29 ms per name at 100,000).
+- M8 plan reviewed with the user (2026-11-30): Perf 1-3, then 32-bit Tasks
+  1-5; Perf 4-5 become their own milestone; Steam moves to M9; each Perf
+  change needs a measured console gain. Perf 1 is above.
 
 ### M7 accepted (0.20.43, 2026-11-30)
 
@@ -3899,7 +4371,8 @@ native Vulkan layer. Steam Big Picture remains the long-term goal.
   registers cannot be read safely from EL0), then use the result for both builds: the compiler flags of the NRO itself
   (`-march`/`-mcpu` for the launcher, runtime and FEXCore host code) and the `HostFeatures` FEXCore generates guest code
   for (today the runtime passes none). Known so far: LSE, RCPC, LRCPC2 present (mtprobe 3).
-- **CPU overclocking (user, 2026-11-28).** The console's CPU cores can run at up to 1.3 GHz (user). Add a launcher
+- **CPU overclocking (user, 2026-11-28).** Now M8 Perf 6 (`docs/Milestone8Plan.md`; user 2026-12-01: cap
+  reportedly 1702 MHz). The console's CPU cores can run at up to 1.3 GHz (user, earlier note). Add a launcher
   setting for the CPU clock while guests run, and restore the default clock on exit. `/sys` cpufreq should then report
   the real clock: today `scaling_cur_freq` and `cpuinfo_max_freq` are the fixed `CpuFreqKHz`.
 - **Launcher review leftovers (0.17.16).** InRelease freshness (no Valid-Until / signature time check: replay of an older

@@ -23,7 +23,7 @@ DEF_OP(CASPair) {
   auto MemSrc = GetReg(Op->Addr);
 
   if (CTX->GuestMemory) {
-    const auto Host = ResolveGuestAtomic(MemSrc, 2 * IR::OpSizeToSize(IROp->ElementSize));
+    const auto Host = ResolveGuestAtomic(MemSrc, 2 * IR::OpSizeToSize(IROp->ElementSize), true);
     sub(ARMEmitter::Size::i64Bit, ARMEmitter::Reg::rsp, ARMEmitter::Reg::rsp, 16);
     str(REG_CALLRET_SP, ARMEmitter::Reg::rsp);
     mov(REG_CALLRET_SP, Host.X());
@@ -98,6 +98,7 @@ DEF_OP(CASPair) {
   if (CTX->GuestMemory) {
     ldr(REG_CALLRET_SP, ARMEmitter::Reg::rsp);
     add(ARMEmitter::Size::i64Bit, ARMEmitter::Reg::rsp, ARMEmitter::Reg::rsp, 16);
+    FinishGuestAtomic();
   }
 }
 
@@ -151,6 +152,9 @@ DEF_OP(CAS) {
     clrex();
     (void)Bind(&LoopExpected);
   }
+  if (CTX->GuestMemory) {
+    FinishGuestAtomic();
+  }
 }
 
 DEF_OP(AtomicSwap) {
@@ -183,6 +187,9 @@ DEF_OP(AtomicSwap) {
     (void)cbnz(EmitSize, TMP4, &LoopTop);
     ubfm(EmitSize, GetReg(Node), TMP2, 0, IR::OpSizeAsBits(OpSize) - 1);
   }
+  if (CTX->GuestMemory) {
+    FinishGuestAtomic();
+  }
 }
 
 DEF_OP(AtomicFetchAdd) {
@@ -206,6 +213,9 @@ DEF_OP(AtomicFetchAdd) {
     stlxr(SubEmitSize, TMP4, TMP3, MemSrc);
     (void)cbnz(EmitSize, TMP4, &LoopTop);
     mov(EmitSize, GetReg(Node), TMP2.R());
+  }
+  if (CTX->GuestMemory) {
+    FinishGuestAtomic();
   }
 }
 
@@ -232,6 +242,9 @@ DEF_OP(AtomicFetchSub) {
     (void)cbnz(EmitSize, TMP4, &LoopTop);
     mov(EmitSize, GetReg(Node), TMP2.R());
   }
+  if (CTX->GuestMemory) {
+    FinishGuestAtomic();
+  }
 }
 
 DEF_OP(AtomicFetchAnd) {
@@ -257,6 +270,9 @@ DEF_OP(AtomicFetchAnd) {
     (void)cbnz(EmitSize, TMP4, &LoopTop);
     mov(EmitSize, GetReg(Node), TMP2.R());
   }
+  if (CTX->GuestMemory) {
+    FinishGuestAtomic();
+  }
 }
 
 DEF_OP(AtomicFetchCLR) {
@@ -280,6 +296,9 @@ DEF_OP(AtomicFetchCLR) {
     stlxr(SubEmitSize, TMP4, TMP3, MemSrc);
     (void)cbnz(EmitSize, TMP4, &LoopTop);
     mov(EmitSize, GetReg(Node), TMP2.R());
+  }
+  if (CTX->GuestMemory) {
+    FinishGuestAtomic();
   }
 }
 
@@ -305,6 +324,9 @@ DEF_OP(AtomicFetchOr) {
     (void)cbnz(EmitSize, TMP4, &LoopTop);
     mov(EmitSize, GetReg(Node), TMP2.R());
   }
+  if (CTX->GuestMemory) {
+    FinishGuestAtomic();
+  }
 }
 
 DEF_OP(AtomicFetchXor) {
@@ -328,6 +350,9 @@ DEF_OP(AtomicFetchXor) {
     stlxr(SubEmitSize, TMP4, TMP3, MemSrc);
     (void)cbnz(EmitSize, TMP4, &LoopTop);
     mov(EmitSize, GetReg(Node), TMP2.R());
+  }
+  if (CTX->GuestMemory) {
+    FinishGuestAtomic();
   }
 }
 
@@ -360,6 +385,9 @@ DEF_OP(AtomicFetchNeg) {
     stlxr(SubEmitSize, TMP4, TMP3, MemSrc);
     (void)cbnz(EmitSize, TMP4, &LoopTop);
     mov(EmitSize, GetReg(Node), TMP2.R());
+  }
+  if (CTX->GuestMemory) {
+    FinishGuestAtomic();
   }
 }
 

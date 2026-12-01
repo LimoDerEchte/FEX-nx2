@@ -19,6 +19,9 @@ $end_info$
 
 namespace FEXCore::CPU {
 
+// Records a failed guest access as the synchronous fault the generated code raises at the instruction. Returns 0.
+static uintptr_t RaiseGuestMemoryFault(Core::CpuStateFrame* Frame, Core::GuestMemory::AccessResult Result, bool Write);
+
 static uintptr_t AccessGuestMemory(Core::CpuStateFrame* Frame, uint64_t Address, uint8_t* Scratch, size_t SizeAndFlags) {
   auto& Memory = *static_cast<Context::ContextImpl*>(Frame->Thread->CTX)->GuestMemory;
   const size_t Size = SizeAndFlags >> 3;
@@ -28,7 +31,8 @@ static uintptr_t AccessGuestMemory(Core::CpuStateFrame* Frame, uint64_t Address,
   uintptr_t Host = 1;
   Core::GuestMemory::AccessResult Result;
   if (Atomic) {
-    const auto Access = Write ? Memory.ResolveAtomic(Address, Size) : Memory.ResolveCacheLine(Address);
+    // For a locked operation the stack bit says CMPXCHG8B/16B.
+    const auto Access = Write ? Memory.ResolveAtomic(Frame, Address, Size, Stack) : Memory.ResolveCacheLine(Address);
     Host = reinterpret_cast<uintptr_t>(Access.Host);
     Result = Access.Result;
   } else {
@@ -51,9 +55,25 @@ static uintptr_t AccessGuestMemory(Core::CpuStateFrame* Frame, uint64_t Address,
       }
     }
   }
-  using Fault = Core::GuestMemory::Fault;
-  if (Result.Status == Fault::None) {
+  if (Result.Status == Core::GuestMemory::Fault::None) {
     return Host;
+  }
+  return RaiseGuestMemoryFault(Frame, Result, Write);
+}
+
+static uintptr_t RaiseGuestMemoryFault(Core::CpuStateFrame* Frame, Core::GuestMemory::AccessResult Result, bool Write) {
+  using Fault = Core::GuestMemory::Fault;
+  if (Result.Status == Fault::GeneralProtection) {
+    // #GP (a misaligned CMPXCHG16B): Linux sends SIGSEGV with SI_KERNEL and no address.
+    Frame->SynchronousFaultData = {
+      .FaultToTopAndGeneratedException = true,
+      .Signal = uint8_t(Core::FAULT_SIGSEGV),
+      .TrapNo = uint8_t(X86State::X86_TRAPNO_GP),
+      .si_code = 0x80,
+      .err_code = 0,
+      .FaultAddress = 0,
+    };
+    return 0;
   }
   const bool Protection = Result.Status == Fault::Protection;
   const bool Unsupported = Result.Status == Fault::Unsupported;
@@ -71,7 +91,8 @@ static uintptr_t AccessGuestMemory(Core::CpuStateFrame* Frame, uint64_t Address,
 
 void Arm64JITCore::EmitGuestMemoryFailure() {
   ResetStack();
-  LoadConstant(ARMEmitter::Size::i64Bit, TMP1, GuestInstructionRIP);
+  // Relocated: a cached block can run at another guest address (anonymous code keyed by its bytes).
+  InsertGuestRIPMove(TMP1, GuestInstructionRIP);
   str(TMP1, STATE, offsetof(Core::CpuStateFrame, State.rip));
   if (CTX->GuestMemory->ReturnSynchronousFaults()) {
     EmitSynchronousFaultExit();
@@ -127,9 +148,161 @@ void Arm64JITCore::EmitGuestMemoryCall(ARMEmitter::Register Address, size_t Size
   BindOrRestart(&Valid);
 }
 
-ARMEmitter::Register Arm64JITCore::ResolveGuestAtomic(ARMEmitter::Register Address, size_t Size) {
-  EmitGuestMemoryCall(Address, Size, true, true);
+// REP MOVS / REP STOS on translated guest memory (IR GuestStringOp). Each pass moves the elements that lie inside one
+// source page and one destination page with a single memmove or fill; RCX, RSI and RDI advance by whole elements, so
+// a fault leaves them at the element that faulted, as on x86. An element that straddles a page, or a page the data
+// cache does not hand out, goes through AccessData, which also reports the fault. Element order is kept where it shows:
+// a pass never covers a destination that overlaps source bytes a later element of the pass still reads.
+static uintptr_t GuestStringOpHelper(Core::CpuStateFrame* Frame, size_t SizeAndCopy) {
+  auto& Memory = *static_cast<Context::ContextImpl*>(Frame->Thread->CTX)->GuestMemory;
+  constexpr uint64_t PageSize = 1U << Core::CpuStateFrame::GuestPageShift;
+  const uint64_t Size = SizeAndCopy >> 1;
+  const bool Copy = SizeAndCopy & 1;
+  auto& Registers = Frame->State.gregs;
+  const bool Backward = static_cast<int8_t>(Frame->State.flags[X86State::RFLAG_DF_RAW_LOC]) < 0;
+  uint8_t Pattern[8];
+  std::memcpy(Pattern, &Registers[X86State::REG_RAX], sizeof(Pattern));
+  // Elements from the one at Address on, in the copy direction, that stay inside its page (0: it straddles a page).
+  const auto Fit = [&](uint64_t Address) -> uint64_t {
+    if (Address / PageSize != (Address + Size - 1) / PageSize) return 0;
+    return Backward ? Address % PageSize / Size + 1 : (PageSize - Address % PageSize) / Size;
+  };
+  while (Registers[X86State::REG_RCX]) {
+    const uint64_t Dst = Registers[X86State::REG_RDI];
+    const uint64_t Src = Registers[X86State::REG_RSI];
+    uint64_t Count = std::min(Registers[X86State::REG_RCX], Fit(Dst));
+    if (Copy) Count = std::min(Count, Fit(Src));
+    uint8_t* DstHost {};
+    const uint8_t* SrcHost {};
+    if (Count) {
+      const auto Page = Memory.LookupDataPage(Dst & ~(PageSize - 1));
+      if (Page.Host && Page.Writable) DstHost = const_cast<uint8_t*>(Page.Host) + Dst % PageSize;
+      else Count = 0;
+    }
+    if (Count && Copy) {
+      const auto Page = Memory.LookupDataPage(Src & ~(PageSize - 1));
+      if (Page.Host && Page.Readable) SrcHost = Page.Host + Src % PageSize;
+      else Count = 0;
+    }
+    if (!Count) {
+      uint8_t Element[8];
+      if (Copy) {
+        const auto Read = Memory.AccessData(Src, {Element, Size}, false);
+        if (Read.Status != Core::GuestMemory::Fault::None) return RaiseGuestMemoryFault(Frame, Read, false);
+      } else {
+        std::memcpy(Element, Pattern, Size);
+      }
+      const auto Written = Memory.AccessData(Dst, {Element, Size}, true);
+      if (Written.Status != Core::GuestMemory::Fault::None) return RaiseGuestMemoryFault(Frame, Written, true);
+      Count = 1;
+    } else if (Copy) {
+      // Forward with the destination above the source (or backward with it below) and closer than the pass: a later
+      // element would read bytes an earlier one wrote.
+      const auto Distance = DstHost > SrcHost ? uint64_t(DstHost - SrcHost) : uint64_t(SrcHost - DstHost);
+      if ((DstHost > SrcHost) != Backward && DstHost != SrcHost && Distance < Count * Size) {
+        Count = std::max<uint64_t>(1, Distance / Size);
+      }
+      const auto Offset = Backward ? (Count - 1) * Size : 0;
+      std::memmove(DstHost - Offset, SrcHost - Offset, Count * Size);
+    } else {
+      auto* Low = DstHost - (Backward ? (Count - 1) * Size : 0);
+      if (Size == 1) {
+        std::memset(Low, Pattern[0], Count);
+      } else {
+        for (uint64_t I = 0; I < Count; ++I) std::memcpy(Low + I * Size, Pattern, Size);
+      }
+    }
+    const uint64_t Bytes = Count * Size;
+    Registers[X86State::REG_RCX] -= Count;
+    Registers[X86State::REG_RDI] = Backward ? Dst - Bytes : Dst + Bytes;
+    if (Copy) Registers[X86State::REG_RSI] = Backward ? Src - Bytes : Src + Bytes;
+  }
+  return 1;
+}
+
+DEF_OP(GuestStringOp) {
+  const auto Op = IROp->C<IR::IROp_GuestStringOp>();
+  constexpr int32_t FlagScratch = 16;
+  stp<ARMEmitter::IndexType::PRE>(REG_PF.X(), REG_AF.X(), ARMEmitter::Reg::rsp, -FlagScratch);
+  PushDynamicRegs(TMP4);
+  SpillStaticRegs(TMP4);
+  mov(ARMEmitter::Size::i64Bit, ARMEmitter::Reg::r0, STATE);
+  LoadConstant(ARMEmitter::Size::i64Bit, ARMEmitter::Reg::r1, (IR::OpSizeToSize(Op->Size) << 1) | (Op->Copy ? 1 : 0));
+  LoadConstant(ARMEmitter::Size::i64Bit, ARMEmitter::Reg::r4, reinterpret_cast<uint64_t>(GuestStringOpHelper));
+  if (!CTX->Config.DisableVixlIndirectCalls) [[unlikely]] {
+    GenerateIndirectRuntimeCall<uintptr_t, Core::CpuStateFrame*, size_t>(ARMEmitter::Reg::r4);
+  } else {
+    blr(ARMEmitter::Reg::r4);
+  }
+  if (!TMP_ABIARGS) {
+    mov(ARMEmitter::Size::i64Bit, TMP1, ARMEmitter::Reg::r0);
+  }
+  FillStaticRegs();
+  PopDynamicRegs();
+  ldp<ARMEmitter::IndexType::POST>(REG_PF.X(), REG_AF.X(), ARMEmitter::Reg::rsp, FlagScratch);
+  ARMEmitter::ForwardLabel Valid;
+  cbnz_OrRestart(ARMEmitter::Size::i64Bit, TMP1, &Valid);
+  EmitGuestMemoryFailure();
+  BindOrRestart(&Valid);
+}
+
+// The host address for a locked operation. A page cache hit with write permission serves operations the host runs in
+// place (naturally aligned, or inside one 16-byte block with UnalignedAtomics and not a pair); the rest, and misses,
+// go through ResolveAtomic. M8 Perf 2: every locked instruction used to call the checked helper with a full spill.
+ARMEmitter::Register Arm64JITCore::ResolveGuestAtomic(ARMEmitter::Register Address, size_t Size, bool Pair) {
+  constexpr auto X = ARMEmitter::Size::i64Bit;
+  ARMEmitter::ForwardLabel Slow, Done;
+  if (CTX->GuestMemory->CacheDataPages()) {
+    const auto Host = LookupGuestPage(Address, Size, true, Slow);
+    if (Size > 1) {
+      auto Temp = TMP3;
+      if (Temp == Address || Temp == Host) Temp = TMP4;
+      if (Temp == Address || Temp == Host) Temp = TMP2;
+      and_(X, Temp, Address, 15);
+      if (Pair || !CTX->GuestMemory->UnalignedAtomics()) {
+        and_(X, Temp, Temp, Size - 1);
+        cbnz_OrRestart(X, Temp, &Slow);
+      } else {
+        add(X, Temp, Temp, Size - 1);
+        tbnz_OrRestart(Temp, 4, &Slow);
+      }
+    }
+    if (Host != TMP1) {
+      mov(X, TMP1, Host);
+    }
+    b_OrRestart(&Done);
+    BindOrRestart(&Slow);
+  }
+  EmitGuestMemoryCall(Address, Size, true, true, 0, 0, Pair);
+  BindOrRestart(&Done);
   return TMP1;
+}
+
+static void FinishGuestAtomicHelper(Core::CpuStateFrame* Frame) {
+  static_cast<Context::ContextImpl*>(Frame->Thread->CTX)->GuestMemory->FinishAtomic(Frame);
+}
+
+// After a locked operation on guest memory: when ResolveGuestAtomic handed out the frame's bounce copy, the guest
+// memory owner writes it back. The common path is one load and a branch.
+void Arm64JITCore::FinishGuestAtomic() {
+  ARMEmitter::ForwardLabel Done;
+  ldr(TMP1, STATE, offsetof(Core::CpuStateFrame, AtomicBounceAddress));
+  cbz_OrRestart(ARMEmitter::Size::i64Bit, TMP1, &Done);
+  constexpr int32_t FlagScratch = 16;
+  stp<ARMEmitter::IndexType::PRE>(REG_PF.X(), REG_AF.X(), ARMEmitter::Reg::rsp, -FlagScratch);
+  PushDynamicRegs(TMP4);
+  SpillStaticRegs(TMP4);
+  mov(ARMEmitter::Size::i64Bit, ARMEmitter::Reg::r0, STATE);
+  LoadConstant(ARMEmitter::Size::i64Bit, ARMEmitter::Reg::r4, reinterpret_cast<uint64_t>(FinishGuestAtomicHelper));
+  if (!CTX->Config.DisableVixlIndirectCalls) [[unlikely]] {
+    GenerateIndirectRuntimeCall<void, Core::CpuStateFrame*>(ARMEmitter::Reg::r4);
+  } else {
+    blr(ARMEmitter::Reg::r4);
+  }
+  FillStaticRegs();
+  PopDynamicRegs();
+  ldp<ARMEmitter::IndexType::POST>(REG_PF.X(), REG_AF.X(), ARMEmitter::Reg::rsp, FlagScratch);
+  BindOrRestart(&Done);
 }
 
 ARMEmitter::Register Arm64JITCore::LookupGuestPage(ARMEmitter::Register Address, size_t Size, bool Write,
@@ -185,7 +358,12 @@ ARMEmitter::Register Arm64JITCore::LookupGuestPage(ARMEmitter::Register Address,
   return Entry;
 }
 
-void Arm64JITCore::GuestLoad(ARMEmitter::Register Address, IR::OpSize Size, ARMEmitter::Register Destination, bool Stack) {
+// Scalar loads and stores on translated guest memory. Plain accesses (no TSO) use ldr/str, like the code without
+// GuestMemory. TSO accesses use the same mapping as FEX's own TSO path: an acquire-PC load (ldapr, RCPC) or a release
+// store (stlr) when aligned, and a plain access with a barrier (dmb ishld after a load, dmb ish before a store) when
+// unaligned or through the checked helper. M8 Perf 2: every access used to be ldar/stlr, and TSO ones added a barrier
+// on top.
+void Arm64JITCore::GuestLoad(ARMEmitter::Register Address, IR::OpSize Size, ARMEmitter::Register Destination, bool Stack, bool Ordered) {
   using namespace ARMEmitter;
   constexpr auto X = ARMEmitter::Size::i64Bit;
   const auto Bytes = IR::OpSizeToSize(Size);
@@ -207,18 +385,32 @@ void Arm64JITCore::GuestLoad(ARMEmitter::Register Address, IR::OpSize Size, ARME
       and_(X, Temp, Host, Bytes - 1);
       cbnz_OrRestart(X, Temp, &Unaligned);
     }
-    // Match the checked helper's acquire load for naturally aligned scalars.
-    switch (Size) {
-    case IR::OpSize::i8Bit: ldarb(Destination.W(), Host); break;
-    case IR::OpSize::i16Bit: ldarh(Destination.W(), Host); break;
-    case IR::OpSize::i32Bit: ldar(Destination.W(), Host); break;
-    case IR::OpSize::i64Bit: ldar(Destination.X(), Host); break;
-    default: FEX_UNREACHABLE;
+    if (!Ordered) {
+      Load(Host);
+    } else if (CTX->HostFeatures.SupportsRCPC) {
+      switch (Size) {
+      case IR::OpSize::i8Bit: ldaprb(Destination.W(), Host); break;
+      case IR::OpSize::i16Bit: ldaprh(Destination.W(), Host); break;
+      case IR::OpSize::i32Bit: ldapr(Destination.W(), Host); break;
+      case IR::OpSize::i64Bit: ldapr(Destination.X(), Host); break;
+      default: FEX_UNREACHABLE;
+      }
+    } else {
+      switch (Size) {
+      case IR::OpSize::i8Bit: ldarb(Destination.W(), Host); break;
+      case IR::OpSize::i16Bit: ldarh(Destination.W(), Host); break;
+      case IR::OpSize::i32Bit: ldar(Destination.W(), Host); break;
+      case IR::OpSize::i64Bit: ldar(Destination.X(), Host); break;
+      default: FEX_UNREACHABLE;
+      }
     }
     b_OrRestart(&Done);
     if (!Stack && Bytes > 1) {
       BindOrRestart(&Unaligned);
       Load(Host);
+      if (Ordered) {
+        dmb(ARMEmitter::BarrierScope::ISHLD);
+      }
       b_OrRestart(&Done);
     }
     BindOrRestart(&Slow);
@@ -227,10 +419,13 @@ void Arm64JITCore::GuestLoad(ARMEmitter::Register Address, IR::OpSize Size, ARME
   EmitGuestMemoryCall(Address, Bytes, false, false, 32, 0, Stack);
   Load(Reg::rsp);
   add(X, Reg::rsp, Reg::rsp, 32);
+  if (Ordered) {
+    dmb(ARMEmitter::BarrierScope::ISHLD);
+  }
   BindOrRestart(&Done);
 }
 
-void Arm64JITCore::GuestStore(ARMEmitter::Register Address, IR::OpSize Size, ARMEmitter::Register Source, bool Stack) {
+void Arm64JITCore::GuestStore(ARMEmitter::Register Address, IR::OpSize Size, ARMEmitter::Register Source, bool Stack, bool Ordered) {
   using namespace ARMEmitter;
   constexpr auto X = ARMEmitter::Size::i64Bit;
   const auto Bytes = IR::OpSizeToSize(Size);
@@ -243,16 +438,29 @@ void Arm64JITCore::GuestStore(ARMEmitter::Register Address, IR::OpSize Size, ARM
       and_(X, Temp, Host, Bytes - 1);
       cbnz_OrRestart(X, Temp, &Unaligned);
     }
-    switch (Size) {
-    case IR::OpSize::i8Bit: stlrb(Source.W(), Host); break;
-    case IR::OpSize::i16Bit: stlrh(Source.W(), Host); break;
-    case IR::OpSize::i32Bit: stlr(Source.W(), Host); break;
-    case IR::OpSize::i64Bit: stlr(Source.X(), Host); break;
-    default: FEX_UNREACHABLE;
+    if (Ordered) {
+      switch (Size) {
+      case IR::OpSize::i8Bit: stlrb(Source.W(), Host); break;
+      case IR::OpSize::i16Bit: stlrh(Source.W(), Host); break;
+      case IR::OpSize::i32Bit: stlr(Source.W(), Host); break;
+      case IR::OpSize::i64Bit: stlr(Source.X(), Host); break;
+      default: FEX_UNREACHABLE;
+      }
+    } else {
+      switch (Size) {
+      case IR::OpSize::i8Bit: strb(Source.W(), Host); break;
+      case IR::OpSize::i16Bit: strh(Source.W(), Host); break;
+      case IR::OpSize::i32Bit: str(Source.W(), Host); break;
+      case IR::OpSize::i64Bit: str(Source.X(), Host); break;
+      default: FEX_UNREACHABLE;
+      }
     }
     b_OrRestart(&Done);
     if (!Stack && Bytes > 1) {
       BindOrRestart(&Unaligned);
+      if (Ordered) {
+        dmb(ARMEmitter::BarrierScope::ISH);
+      }
       switch (Size) {
       case IR::OpSize::i16Bit: strh(Source.W(), Host); break;
       case IR::OpSize::i32Bit: str(Source.W(), Host); break;
@@ -262,6 +470,9 @@ void Arm64JITCore::GuestStore(ARMEmitter::Register Address, IR::OpSize Size, ARM
       b_OrRestart(&Done);
     }
     BindOrRestart(&Slow);
+  }
+  if (Ordered) {
+    dmb(ARMEmitter::BarrierScope::ISH);
   }
   sub(X, Reg::rsp, Reg::rsp, 32);
   str(Source.X(), Reg::rsp);
@@ -286,7 +497,8 @@ void Arm64JITCore::GuestLoad(ARMEmitter::Register Address, IR::OpSize Size, ARME
     }
   };
   ForwardLabel Slow, Done;
-  if (Bytes >= 16 && CTX->GuestMemory->CacheDataPages()) {
+  // Every size (M8 Perf 2; movss/movsd/movq took the checked helper's register spill).
+  if (CTX->GuestMemory->CacheDataPages()) {
     Load(LookupGuestPage(Address, Bytes, false, Slow));
     b_OrRestart(&Done);
     BindOrRestart(&Slow);
@@ -302,15 +514,20 @@ void Arm64JITCore::GuestStore(ARMEmitter::Register Address, IR::OpSize Size, ARM
   using namespace ARMEmitter;
   constexpr auto X = ARMEmitter::Size::i64Bit;
   const auto Bytes = IR::OpSizeToSize(Size);
+  // Exactly Bytes: the fast path writes guest memory directly.
   const auto Store = [&](Register Base) {
-    if (Size == IR::OpSize::i256Bit) {
-      st1b<SubRegSize::i8Bit>(Source.Z(), PRED_TMP_32B, Base);
-    } else {
-      str(Source.Q(), Base);
+    switch (Size) {
+    case IR::OpSize::i8Bit: strb(Source, Base); break;
+    case IR::OpSize::i16Bit: strh(Source, Base); break;
+    case IR::OpSize::i32Bit: str(Source.S(), Base); break;
+    case IR::OpSize::i64Bit: str(Source.D(), Base); break;
+    case IR::OpSize::i128Bit: str(Source.Q(), Base); break;
+    case IR::OpSize::i256Bit: st1b<SubRegSize::i8Bit>(Source.Z(), PRED_TMP_32B, Base); break;
+    default: FEX_UNREACHABLE;
     }
   };
   ForwardLabel Slow, Done;
-  if (Bytes >= 16 && CTX->GuestMemory->CacheDataPages()) {
+  if (CTX->GuestMemory->CacheDataPages()) {
     Store(LookupGuestPage(Address, Bytes, true, Slow));
     b_OrRestart(&Done);
     BindOrRestart(&Slow);
@@ -1114,11 +1331,11 @@ DEF_OP(LoadMemTSO) {
   if (CTX->GuestMemory) {
     const auto Address = ApplyMemOperand(OpSize, MemReg, TMP2, Op->Offset, Op->OffsetType, Op->OffsetScale);
     if (Op->Class == IR::RegClass::GPR) {
-      GuestLoad(Address, OpSize, GetReg(Node));
+      GuestLoad(Address, OpSize, GetReg(Node), false, true);
     } else {
       GuestLoad(Address, OpSize, GetVReg(Node));
+      dmb(ARMEmitter::BarrierScope::ISHLD);
     }
-    dmb(ARMEmitter::BarrierScope::ISHLD);
     return;
   }
 
@@ -1848,20 +2065,31 @@ DEF_OP(VLoadVectorElement) {
 
   if (CTX->GuestMemory) {
     const auto SP = ARMEmitter::Reg::rsp;
+    const auto Load = [&](ARMEmitter::Register Base) {
+      if (ElementSize != IR::OpSize::i128Bit) {
+        mov(Dst.Q(), DstSrc.Q());
+      }
+      switch (ElementSize) {
+      case IR::OpSize::i8Bit: ld1<ARMEmitter::SubRegSize::i8Bit>(Dst.Q(), Op->Index, Base); break;
+      case IR::OpSize::i16Bit: ld1<ARMEmitter::SubRegSize::i16Bit>(Dst.Q(), Op->Index, Base); break;
+      case IR::OpSize::i32Bit: ld1<ARMEmitter::SubRegSize::i32Bit>(Dst.Q(), Op->Index, Base); break;
+      case IR::OpSize::i64Bit: ld1<ARMEmitter::SubRegSize::i64Bit>(Dst.Q(), Op->Index, Base); break;
+      case IR::OpSize::i128Bit: ldr(Dst.Q(), Base); break;
+      default: FEX_UNREACHABLE;
+      }
+    };
+    // M8 Perf 2: the page cache serves hits without the checked helper's register spill.
+    ARMEmitter::ForwardLabel Slow, Done;
+    if (CTX->GuestMemory->CacheDataPages()) {
+      Load(LookupGuestPage(MemReg, IR::OpSizeToSize(ElementSize), false, Slow));
+      b_OrRestart(&Done);
+      BindOrRestart(&Slow);
+    }
     sub(ARMEmitter::Size::i64Bit, SP, SP, 32);
     EmitGuestMemoryCall(MemReg, IR::OpSizeToSize(ElementSize), false);
-    if (ElementSize != IR::OpSize::i128Bit) {
-      mov(Dst.Q(), DstSrc.Q());
-    }
-    switch (ElementSize) {
-    case IR::OpSize::i8Bit: ld1<ARMEmitter::SubRegSize::i8Bit>(Dst.Q(), Op->Index, SP); break;
-    case IR::OpSize::i16Bit: ld1<ARMEmitter::SubRegSize::i16Bit>(Dst.Q(), Op->Index, SP); break;
-    case IR::OpSize::i32Bit: ld1<ARMEmitter::SubRegSize::i32Bit>(Dst.Q(), Op->Index, SP); break;
-    case IR::OpSize::i64Bit: ld1<ARMEmitter::SubRegSize::i64Bit>(Dst.Q(), Op->Index, SP); break;
-    case IR::OpSize::i128Bit: ldr(Dst.Q(), SP); break;
-    default: FEX_UNREACHABLE;
-    }
+    Load(SP);
     add(ARMEmitter::Size::i64Bit, SP, SP, 32);
+    BindOrRestart(&Done);
     if (CTX->IsVectorAtomicTSOEnabled()) {
       dmb(ARMEmitter::BarrierScope::ISHLD);
     }
@@ -1912,17 +2140,27 @@ DEF_OP(VStoreVectorElement) {
 
   if (CTX->GuestMemory) {
     const auto SP = ARMEmitter::Reg::rsp;
-    sub(ARMEmitter::Size::i64Bit, SP, SP, 32);
-    switch (ElementSize) {
-    case IR::OpSize::i8Bit: st1<ARMEmitter::SubRegSize::i8Bit>(Value.Q(), Op->Index, SP); break;
-    case IR::OpSize::i16Bit: st1<ARMEmitter::SubRegSize::i16Bit>(Value.Q(), Op->Index, SP); break;
-    case IR::OpSize::i32Bit: st1<ARMEmitter::SubRegSize::i32Bit>(Value.Q(), Op->Index, SP); break;
-    case IR::OpSize::i64Bit: st1<ARMEmitter::SubRegSize::i64Bit>(Value.Q(), Op->Index, SP); break;
-    case IR::OpSize::i128Bit: str(Value.Q(), SP); break;
-    default: FEX_UNREACHABLE;
+    const auto Store = [&](ARMEmitter::Register Base) {
+      switch (ElementSize) {
+      case IR::OpSize::i8Bit: st1<ARMEmitter::SubRegSize::i8Bit>(Value.Q(), Op->Index, Base); break;
+      case IR::OpSize::i16Bit: st1<ARMEmitter::SubRegSize::i16Bit>(Value.Q(), Op->Index, Base); break;
+      case IR::OpSize::i32Bit: st1<ARMEmitter::SubRegSize::i32Bit>(Value.Q(), Op->Index, Base); break;
+      case IR::OpSize::i64Bit: st1<ARMEmitter::SubRegSize::i64Bit>(Value.Q(), Op->Index, Base); break;
+      case IR::OpSize::i128Bit: str(Value.Q(), Base); break;
+      default: FEX_UNREACHABLE;
+      }
+    };
+    ARMEmitter::ForwardLabel Slow, Done;
+    if (CTX->GuestMemory->CacheDataPages()) {
+      Store(LookupGuestPage(MemReg, IR::OpSizeToSize(ElementSize), true, Slow));
+      b_OrRestart(&Done);
+      BindOrRestart(&Slow);
     }
+    sub(ARMEmitter::Size::i64Bit, SP, SP, 32);
+    Store(SP);
     EmitGuestMemoryCall(MemReg, IR::OpSizeToSize(ElementSize), true);
     add(ARMEmitter::Size::i64Bit, SP, SP, 32);
+    BindOrRestart(&Done);
     return;
   }
 
@@ -1958,26 +2196,36 @@ DEF_OP(VBroadcastFromMem) {
 
   if (CTX->GuestMemory) {
     const auto SP = ARMEmitter::Reg::rsp;
-    sub(ARMEmitter::Size::i64Bit, SP, SP, 32);
-    EmitGuestMemoryCall(MemReg, IR::OpSizeToSize(ElementSize), false);
-    if (Is256Bit) {
-      switch (ElementSize) {
-      case IR::OpSize::i8Bit: ld1rb(ARMEmitter::SubRegSize::i8Bit, Dst.Z(), PRED_TMP_32B.Zeroing(), SP); break;
-      case IR::OpSize::i16Bit: ld1rh(ARMEmitter::SubRegSize::i16Bit, Dst.Z(), PRED_TMP_32B.Zeroing(), SP); break;
-      case IR::OpSize::i32Bit: ld1rw(ARMEmitter::SubRegSize::i32Bit, Dst.Z(), PRED_TMP_32B.Zeroing(), SP); break;
-      case IR::OpSize::i64Bit: ld1rd(Dst.Z(), PRED_TMP_32B.Zeroing(), SP); break;
-      case IR::OpSize::i128Bit: ld1rqb(Dst.Z(), PRED_TMP_32B.Zeroing(), SP); break;
+    const auto Load = [&](ARMEmitter::Register Base) {
+      if (Is256Bit) {
+        switch (ElementSize) {
+        case IR::OpSize::i8Bit: ld1rb(ARMEmitter::SubRegSize::i8Bit, Dst.Z(), PRED_TMP_32B.Zeroing(), Base); break;
+        case IR::OpSize::i16Bit: ld1rh(ARMEmitter::SubRegSize::i16Bit, Dst.Z(), PRED_TMP_32B.Zeroing(), Base); break;
+        case IR::OpSize::i32Bit: ld1rw(ARMEmitter::SubRegSize::i32Bit, Dst.Z(), PRED_TMP_32B.Zeroing(), Base); break;
+        case IR::OpSize::i64Bit: ld1rd(Dst.Z(), PRED_TMP_32B.Zeroing(), Base); break;
+        case IR::OpSize::i128Bit: ld1rqb(Dst.Z(), PRED_TMP_32B.Zeroing(), Base); break;
+        default: FEX_UNREACHABLE;
+        }
+      } else switch (ElementSize) {
+      case IR::OpSize::i8Bit: ld1r<ARMEmitter::SubRegSize::i8Bit>(Dst.Q(), Base); break;
+      case IR::OpSize::i16Bit: ld1r<ARMEmitter::SubRegSize::i16Bit>(Dst.Q(), Base); break;
+      case IR::OpSize::i32Bit: ld1r<ARMEmitter::SubRegSize::i32Bit>(Dst.Q(), Base); break;
+      case IR::OpSize::i64Bit: ld1r<ARMEmitter::SubRegSize::i64Bit>(Dst.Q(), Base); break;
+      case IR::OpSize::i128Bit: ldr(Dst.Q(), Base); break;
       default: FEX_UNREACHABLE;
       }
-    } else switch (ElementSize) {
-    case IR::OpSize::i8Bit: ld1r<ARMEmitter::SubRegSize::i8Bit>(Dst.Q(), SP); break;
-    case IR::OpSize::i16Bit: ld1r<ARMEmitter::SubRegSize::i16Bit>(Dst.Q(), SP); break;
-    case IR::OpSize::i32Bit: ld1r<ARMEmitter::SubRegSize::i32Bit>(Dst.Q(), SP); break;
-    case IR::OpSize::i64Bit: ld1r<ARMEmitter::SubRegSize::i64Bit>(Dst.Q(), SP); break;
-    case IR::OpSize::i128Bit: ldr(Dst.Q(), SP); break;
-    default: FEX_UNREACHABLE;
+    };
+    ARMEmitter::ForwardLabel Slow, Done;
+    if (CTX->GuestMemory->CacheDataPages()) {
+      Load(LookupGuestPage(MemReg, IR::OpSizeToSize(ElementSize), false, Slow));
+      b_OrRestart(&Done);
+      BindOrRestart(&Slow);
     }
+    sub(ARMEmitter::Size::i64Bit, SP, SP, 32);
+    EmitGuestMemoryCall(MemReg, IR::OpSizeToSize(ElementSize), false);
+    Load(SP);
     add(ARMEmitter::Size::i64Bit, SP, SP, 32);
+    BindOrRestart(&Done);
     if (CTX->IsVectorAtomicTSOEnabled()) {
       dmb(ARMEmitter::BarrierScope::ISHLD);
     }
@@ -2399,10 +2647,10 @@ DEF_OP(StoreMemTSO) {
   const auto MemReg = GetReg(Op->Addr);
   if (CTX->GuestMemory) {
     const auto Address = ApplyMemOperand(OpSize, MemReg, TMP2, Op->Offset, Op->OffsetType, Op->OffsetScale);
-    dmb(ARMEmitter::BarrierScope::ISH);
     if (Op->Class == IR::RegClass::GPR) {
-      GuestStore(Address, OpSize, GetZeroableReg(Op->Value));
+      GuestStore(Address, OpSize, GetZeroableReg(Op->Value), false, true);
     } else {
+      dmb(ARMEmitter::BarrierScope::ISH);
       GuestStore(Address, OpSize, GetVReg(Op->Value));
     }
     return;

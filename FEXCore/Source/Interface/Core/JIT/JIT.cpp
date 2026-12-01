@@ -1302,13 +1302,22 @@ CPUBackend::CompiledCode Arm64JITCore::EmitJITCode(uint64_t Entry, uint64_t Size
   return std::move(CodeData);
 }
 
+#ifdef __SWITCH2__
+CPUBackend::CompiledCode Arm64JITCore::LoadCachedCode(std::span<const uint8_t> HostBytes, std::span<const size_t> LinkSlotOffsets) {
+#else
 CPUBackend::CompiledCode Arm64JITCore::LoadCachedCode(std::span<const uint8_t> HostBytes) {
+#endif
   // we stored it aligned, better still be?
   LOGMAN_THROW_A_FMT(HostBytes.size() % 16 == 0, "Needs to be 16B aligned!");
   auto AllocatedInfo = AllocateCodeBufferInSharedCache(HostBytes.size());
 
   uint8_t* Dest = AllocatedInfo.BufferAllocationOffset;
+#ifdef __SWITCH2__
+  // Each exit gets a slot of this code buffer; the cached bytes hold zeros there (DiskCache::Store).
+  CurrentCodeBuffer->StoreCode(Dest, HostBytes.data(), HostBytes.size(), HostBytes.size(), LinkSlotOffsets);
+#else
   CurrentCodeBuffer->StoreCode(Dest, HostBytes.data(), HostBytes.size(), HostBytes.size());
+#endif
 
   CPUBackend::CompiledCode Result;
   Result.BlockBegin = Dest;

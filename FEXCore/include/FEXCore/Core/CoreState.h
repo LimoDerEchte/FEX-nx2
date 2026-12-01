@@ -502,6 +502,12 @@ struct CpuStateFrame {
     LastStackPage = {};
     std::memset(GuestPageCache, 0, sizeof(GuestPageCache));
   }
+
+  // A locked guest operation the host cannot do on the guest bytes themselves works on this aligned copy
+  // (GuestMemory::ResolveAtomic). A nonzero AtomicBounceAddress makes the JIT call GuestMemory::FinishAtomic after it.
+  alignas(16) uint8_t AtomicBounce[16] {};
+  uint64_t AtomicBounceAddress {};
+  uint64_t AtomicBounceSize {};
 };
 static_assert(offsetof(CpuStateFrame, State) == 0, "CPUState must be first member in CpuStateFrame");
 static_assert(offsetof(CpuStateFrame, Pointers) % 8 == 0, "JITPointers need to be aligned to 8 bytes");
@@ -509,6 +515,7 @@ static_assert(offsetof(CpuStateFrame, Pointers) + sizeof(CpuStateFrame::Pointers
                                                                                             "than architecture maximum 32768");
 
 static_assert(std::is_standard_layout<CpuStateFrame>::value, "This needs to be standard layout");
+static_assert(offsetof(CpuStateFrame, AtomicBounceAddress) <= 32760, "AtomicBounceAddress must be reachable by a scaled ldr");
 static_assert(sizeof(CpuStateFrame::SynchronousFaultData) == 16, "This needs to be 16 bytes");
 static_assert(alignof(CpuStateFrame::SynchronousFaultDataStruct) == 8, "This needs to be 8 bytes");
 static_assert(offsetof(CpuStateFrame, SynchronousFaultData) % 8 == 0, "This needs to be aligned");

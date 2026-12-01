@@ -31,9 +31,13 @@ struct SessionLaunch {
   std::string Folder;                     // the launch folder (host side, as RunGuest took it)
   std::string WorkingDirectory;           // the initial working directory
   bool SingleThread {};                   // <program>.single-thread: the process's threads run one at a time
+  bool LogOutput {};                      // <program>.log-output: its output reaches the log at every log level
   bool Profile {};                        // EXPERIMENT <program>.profile: sample where guest code spends its time
   uint32_t MaxInst {64};                   // optional per-profile instruction cap
   bool NoTso {};                          // EXPERIMENT <program>.no-tso: FEX translates without x86 memory ordering
+  // M8 Perf 5 <program>.jit-cache: "off" translates every process from scratch; "validate" also compiles
+  // every cache hit and logs where the cached code differs. Default: shared translation cache on.
+  enum class JitCacheMode : uint8_t { On, Off, Validate } JitCache {};
   bool DirectMemoryBench {};              // EXPERIMENT: direct memory for the single-threaded op-bench PIE
   uint64_t DesktopOwner {};                // input and compositor owner for a desktop program
   bool WaylandProbe {};                   // enables the scoped Wayland endpoint for this run

@@ -268,8 +268,14 @@ public:
     bool Packet {};
   };
   bool Pipe {};
+  // poll, select or epoll looked at this pipe buffer: every write wakes waiters from then on (Linux poll_usage).
+  bool Polled {};
   std::deque<PipeBuffer> PipeBuffers;
   size_t UsedCapacity() const { return Pipe ? PipeBuffers.size() * PipePage : Input.size(); }
+  // No room for a writer: the only state in which a pipe or stream writer blocks (WriteSocket waits for no space,
+  // or for PipePage bytes, which a free page always has) and POLLOUT is clear (Poll). A read that leaves a buffer
+  // that was not full changes nothing a writer waits for, as Linux pipe_read wakes writers only when was_full.
+  bool Full() const { return UsedCapacity() >= InputCapacity; }
   struct RightsMessage {
     size_t Offset;
     size_t End; // where the bytes of the sending call end (its skb)

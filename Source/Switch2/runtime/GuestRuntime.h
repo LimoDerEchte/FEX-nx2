@@ -21,6 +21,9 @@
 namespace Switch2Guest {
 enum class LogLevel { Standard, Detailed, Trace };
 extern std::atomic<LogLevel> Logging;
+// The CPU clock the guest sees in /sys cpufreq and /proc/cpuinfo, in kHz: the launcher's CpuClock sets the rate it
+// read back after setting one, and the fixed Sysfs::CpuFreqKHz otherwise (the system clock is not read).
+extern std::atomic<uint32_t> CpuClockKHz;
 extern bool GraphicsActive;
 
 void WriteLog(const char* Text);

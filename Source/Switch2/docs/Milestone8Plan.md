@@ -1,172 +1,22 @@
-# Milestone 8: 32-bit guests
+# Milestone 8: performance
 
-Status: renumbered from M9 to M8 on 2026-11-30 (user decision: 32-bit runs before graphics
-acceleration, together with performance work). This plan predates M6 checked guest memory
-and the M7 desktop. Refresh it with the user before Task 1.
+Status: M8 was "32-bit guests with a performance track" (renumbered from M9 on 2026-11-30, plan
+reviewed with the user that day against the Perf 0 baseline `docs/perf/2026-11-30-baseline/findings.md`).
+User decision 2026-12-01: M8 is the performance work only, Perf 0-5, committed once after its final
+pass; the 32-bit tasks move to `Milestone9Plan.md` (M9) and graphics acceleration becomes M10
+(`Milestone10Plan.md`).
 
-Goal: run 32-bit x86 Linux programs (i386 Debian binaries, 32-bit games,
-Proton's and Wine's 32-bit processes) next to 64-bit ones. This needs
-32-bit process start, the separate 32-bit syscall table with its
-structure layouts, and the descriptor-table calls `modify_ldt`,
-`set_thread_area` and `get_thread_area`. Task 0 (one host thread per
-guest thread) is done by the multithreading milestone (b588df4c3).
-Graphics is out of scope.
+Decisions (2026-11-30, still valid):
 
-Today the runtime forces 64-bit mode (`GuestRuntime.cpp`:
-`Features.ProcessFeatures.Is64BitMode = true`,
-`CONFIG_IS64BIT_MODE "1"`) and loads ELF64 only.
+1. Performance gate: every change shows a console gain over the 2026-11-30 baseline on the same
+   probe, with all correctness suites passing. A change without a measured gain is reverted. No
+   fixed targets.
+2. The Steam client check moves to the graphics milestone (M10).
+3. The big suite (`perf-suite-big.elf`) runs once, at the end of M8.
 
-## Process
+Order: Perf 0-3 (done), Perf 4 (closing), Perf 5, then the final pass and the commit.
 
-1. The tasks below run **one after another**, each implemented by **one
-   Sonnet agent**. Never run two tasks at once. Each agent gets the
-   "Global constraints" and its task text as a brief file in
-   `.superpowers/sdd/`, writes its report next to it and returns status,
-   a one-line test summary and concerns.
-2. After the last task, **one Sonnet agent reviews the whole milestone**
-   and writes one findings file, ranked by severity.
-3. The **Opus orchestrator** fixes the findings, writes the test suite,
-   makes it pass natively (an i386 build of the same suite on Linux), builds
-   the console NRO, hands the user console runs to debug until acceptance
-   passes, reconciles the inventory and checkpoint and commits once on
-   `nx2`.
-
-## Global constraints
-
-- Follow `AGENTS.md` (real semantics, root causes, no commits by task
-  agents, separate host, native and console evidence).
-- Until Task 0 lands, one host thread runs all guest threads
-  cooperatively; never block it. After Task 0, each guest thread runs on
-  its own host thread (Task 0 rules). Validate every guest memory access.
-- A 32-bit process's memory lies below 4 GiB of guest address space and
-  must come from the guest arena (`GuestArena.h`); 64-bit processes are
-  unchanged.
-- 32-bit syscalls share the 64-bit handlers wherever the semantics match.
-  Translation lives in one place (a new `GuestCompat32.h`), not copied
-  into each handler.
-- Each task adds host tests with a `make check-guest-*` target, keeps all
-  existing checks and `guest_nro` passing with 0 warnings and updates a new
-  `Source/Switch2/Compat32Inventory.md` (one row per i386 syscall number:
-  name, shared handler or own, Routed/Partial/Unrouted, differences).
-- Do not bump the launcher version.
-
-## Tasks
-
-### Task 0: a host thread per guest thread (added 2026-11-25, user request)
-
-Superseded 2026-11-26 by the full plan [MultithreadingPlan.md](MultithreadingPlan.md) (its own milestone, completed in b588df4c3, before the 32-bit
-tasks). The sketch below is kept for history.
-
-Today `GuestSyscalls::RunThreads` runs every guest thread of every process
-on one host thread (ProcessInventory.md "Process model"), so a
-multithreaded program uses one CPU core and a blocking call stalls all
-guests. Goal: each guest thread (clone with CLONE_THREAD, and each
-process's main thread) runs its FEX core on its own host thread
-(`threadCreate`, guest stack size from the clone, preferred core left to
-the host scheduler), with Linux semantics unchanged.
-
-- **Feasibility first** (report before the rest; stop and report if a
-  blocker shows): how many host threads a homebrew process may create
-  and their stack/TLS cost on the console; how a thread blocked in the
-  JIT or in a host wait is interrupted for signal delivery without fault
-  catching (Milestone3Sdk.md: no resumable faults), e.g. FEX's
-  safe-point checks, `svcSetThreadActivity`, or event waits; FEXCore
-  multi-thread state (one `FEXCore::Context`, per-thread
-  `InternalThreadState`, `CodeInvalidationMutex`, block cache).
-- **Memory model:** x86 TSO on ARM needs FEX's TSO emulation once guest
-  threads run in parallel (FEX `TSOEnabled` and its options, measured
-  cost); single-threaded processes keep the fast path where FEX allows.
-- **Runtime locking:** syscall handlers that touch shared state (process
-  and thread tables, descriptor tables, inode store and journal, mounts,
-  namespaces, futex and wait queues, timers, signals, ptys, FTP service
-  hooks) take a lock; start with one runtime lock held only inside the
-  handler (never across a blocking wait or guest code), then split hot
-  paths where measurements show contention. SD calls (`SdRetry`) and the
-  `SdDirectories` cache are covered by it.
-- **Blocking calls become real waits:** futex, wait4, read/poll/epoll on
-  pipes, sockets and ptys, nanosleep and clock_nanosleep block their own
-  host thread (condition variables or Horizon events) instead of yielding
-  to the cooperative scheduler; they wake on the Linux events and on
-  signal delivery (EINTR / restart rules unchanged).
-- **Signals and exit:** thread-directed and process-directed signals reach
-  a running or blocked thread promptly; `exit_group`, `execve` and fatal
-  signals stop all of a process's threads (each host thread joins);
-  `fork` from a multithreaded process copies only the calling thread.
-- **Scheduler calls:** `sched_setaffinity` is enforced through the host
-  core mask where Horizon allows it; `sched_yield`, `getcpu` and nice
-  report real values. Update ProcessInventory.md and ContainerInventory.md
-  rows that say "cooperative" or "one host thread".
-- **Tests:** a threads suite (`tests/guest/ThreadSuite.c`, native Linux
-  first): N threads spinning in parallel finish in about 1/N of the
-  single-thread time up to the core count; futex ping-pong; mutex/condvar
-  stress with TSO-sensitive message passing (fails without TSO);
-  signal to a thread blocked in futex, read and nanosleep; exit_group with
-  threads blocked; fork and execve from a threaded process; pthread_cancel.
-  All existing suites (process, comm, filesystem, container) pass again.
-
-### Task 1: feasibility and 32-bit process start
-
-- Establish what this FEXCore checkout supports for 32-bit guests: a
-  context with `Is64BitMode` false, 32-bit decoding and the syscall entry
-  paths (`int 0x80`, `sysenter`, `syscall` in compatibility mode), and
-  whether 32-bit and 64-bit code can share one process (far jumps between
-  code segments 0x23 and 0x33, which Wine's new WoW64 mode uses). Write
-  the findings into the plan before changing code; if mixed-mode is not
-  supported, record it as a deliberate difference.
-- ELF32 loading (`GuestElf.cpp`): `ld-linux.so.2` interpreter, PT_LOAD
-  below 4 GiB, 32-bit auxv, stack layout and the 32-bit vDSO entry or
-  AT_SYSINFO handling.
-- `execve` picks the mode from the ELF class; fork keeps it.
-- `personality(PER_LINUX32)` and `uname` machine (`i686` for 32-bit
-  callers with `PER_LINUX32`, else `x86_64`).
-
-### Task 2: the 32-bit syscall table, core calls
-
-- The i386 number map to the shared handlers, with 32-bit argument
-  widening (sign versus zero extension per argument) and 64-bit values
-  split across register pairs (`pread64`, `ftruncate64`, `fadvise64_64`,
-  `sync_file_range`, `fallocate`).
-- Structure translation for files and memory: `stat64`, `statfs64`,
-  `old_*` variants that i386 still has, `iovec`, `dirent`/`getdents`,
-  `rlimit`, `rusage`, `timeval`/`timespec` in both 32-bit and `time64`
-  forms (the `*_time64` syscalls 403–423), `mmap2` (page offset),
-  `old_mmap`, `select`/`_newselect`, `old_readdir`.
-- Process and credential calls including the 16-bit uid/gid variants.
-
-### Task 3: signals, sockets, IPC and threads
-
-- 32-bit signal frames (`sigaction`, `rt_sigaction`, `sigreturn`,
-  `rt_sigreturn`, `siginfo`, `ucontext`, `sigaltstack`, FPU and XSAVE
-  state layout), signal delivery and return.
-- `socketcall` and `ipc` multiplexers plus the direct socket numbers;
-  `msghdr`, `cmsghdr` (SCM_RIGHTS, SCM_CREDENTIALS), `mmsghdr`, socket
-  options with 32-bit `timeval`.
-- `epoll_event` (packed on x86-64 and i386 alike), `sigset` sizes,
-  `futex` with 32-bit `robust_list`, `set_robust_list`, `clone` argument
-  order for i386 and the TLS argument as a `user_desc`.
-- Terminal and generic `ioctl` compatibility (same numbers, 32-bit
-  pointer arguments).
-
-### Task 4: descriptor tables
-
-- `set_thread_area` and `get_thread_area` (GDT TLS entries 12–14,
-  `entry_number = -1` allocation), `modify_ldt` (read, write, write_old,
-  read_default; per-process LDT inherited by fork) for 32-bit and 64-bit
-  callers.
-- Segment register loads (`mov %gs`, `%fs`) resolving bases from GDT and
-  LDT entries through FEXCore.
-- `arch_prctl` (64-bit) unchanged; `ARCH_GET_CPUID`/`ARCH_SET_CPUID` as
-  Linux.
-
-### Task 5: i386 rootfs
-
-- `FetchDebian.py`, `StageDebian.py` and the console rootfs setup
-  (`GuestRootfsSetup.h`) add the i386 architecture (dpkg
-  `--add-architecture i386` state) and install `libc6:i386` and the i386
-  packages the test suite needs, alongside the 64-bit ones.
-- `make check-rootfs-setup` covers the i386 packages.
-
-## Performance track (added 2026-11-30, draft for review with the user)
+## Performance track (added 2026-11-30, reviewed with the user)
 
 Sources: the M6/M7 review of 2026-11-30 (`NextMilestone.md`, review section)
 and the user's roadmap `FEX-nx2-performance-roadmap.md` (2026-11-30, kept
@@ -174,7 +24,7 @@ outside the repository; its IDs P0-P13 are used below). Every item needs a
 console before/after measurement on the same build settings. Each change
 keeps a reference mode until the measurement and correctness suites pass.
 No global correctness switch-offs (TSO, durability, isolation).
-Graphics, presentation and audio (roadmap P8) stay in M9.
+Graphics, presentation and audio (roadmap P8) stay with graphics (M10).
 
 ### Perf 0: probe harness and baseline (roadmap P0, first)
 
@@ -195,16 +45,31 @@ Graphics, presentation and audio (roadmap P8) stay in M9.
 ### Perf 1: quick wins (roadmap P1, P3, P4.2)
 
 - One verified `HostFeatures` provider for every context (exec, fork,
-  probes), fed by Perf 0. Re-check `DCacheLineLog2` against the backend.
-- Release builds skip lock and SD-site instrumentation (`LockRuntime`
-  ticks, core queries, `SdRetry` site tables, `LogPerfStats`). Keep that
-  instrumentation in a profile mode.
-- `InodeLinkCount` becomes an O(1) derived count, with a debug cross-check
-  against the slow scan.
+  probes), fed by Perf 0: CRC32, AES, PMULL (128-bit), SHA, LSE, RCPC,
+  LRCPC2 (TSOImm9), LSE2, FlagM and DC ZVA executed on the console; FCMA,
+  JSCVT and AFP are absent; FlagM2, FRINTTS, SVE, MOPS and the rest stay off
+  until proven. `DCacheLineLog2` stays 4: it is CTR_EL0.DminLine (log2 of
+  4-byte words), so 4 means the console's 64-byte lines.
+- Correctness: a guest `lock` operation on a misaligned address gets SIGILL
+  (Perf 0 `risky` group) although the CPU has LSE2. Fix it with x86
+  semantics, including split cache lines, and keep a probe for it.
+- Standard logging skips the lock-hold timing in `LockRuntime` (two SVCs
+  per lock: core number and thread CPU time); diagnostic logging keeps it.
+  The `SdRetry` site table and `LogPerfStats` stay: a few tick reads per
+  SD call of 50 us or more cannot show a gain.
+- `InodeLinkCount` moved to Perf 3 (finding 2026-11-30): it scans every
+  name only between a folder rename and the next save; otherwise it walks
+  the names changed since the last save. The growth in the namespace
+  datasets comes from the inode-store checkpoint, which rewrites the whole
+  store every `JournalCheckpointBytes`, and from a folder rename rebuilding
+  the whole name map and forcing a checkpoint.
 
 ### Perf 2: checked-memory fast paths (roadmap P2, P6; review findings)
 
-In order of expected gain:
+In order of expected gain (Perf 0: `rep movsb` 21.8 ns per byte, 200-340x
+native; glibc's memset uses `rep stosb` because CPUID offers ERMS/FSRM):
+0. Bulk `rep movs`/`rep stos`: page-at-a-time copies with precise
+   faulting, instead of one element per loop pass (was item 5).
 1. Plain `ldr`/`str` on the fast path when the process runs without TSO.
    Today the checked fast path always emits `ldar`/`stlr`, which loses
    M5's TSO-on-demand for single-threaded programs.
@@ -218,8 +83,6 @@ In order of expected gain:
 4. Page lookup in `GuestAddressSpace` becomes a sorted or radix structure
    instead of the linear `TopIndex` scan. The same applies to
    `RequiresCodeValidation` and `ReadCode`.
-5. Bulk `rep movs`/`rep stos`: page-at-a-time copies with precise
-   faulting, instead of one element per loop pass.
 6. Re-enable push/pop pairing and the disk code cache under checked
    memory once their correctness is shown. The cache key includes the
    memory mode and TSO policy.
@@ -227,6 +90,21 @@ In order of expected gain:
    (Wine, JITs).
 Invariants follow roadmap 8.2: no stale entries after unmap, mprotect,
 exec or fork; precise faults; SMC tracking unchanged.
+
+Status 2026-11-30 (0.20.45, console run done: `docs/perf/2026-11-30-perf2/findings.md`, all items kept):
+- Done: item 0 (IR `GuestStringOp`: REP MOVS/STOS with 64-bit addresses and
+  no FS/GS base run page by page in one runtime call, element-precise on a
+  fault; the rest keeps the IR loop). Item 1 (`LoadMem`/`StoreMem` use
+  ldr/str; TSO ones ldapr/stlr when aligned, a barrier otherwise; the
+  double barrier is gone). Item 2 in part: page cache fast paths for vector
+  loads and stores of every size (they covered only 16 and 32 bytes),
+  `VLoadVectorElement`, `VStoreVectorElement`, `VBroadcastFromMem` and
+  locked operations (`ResolveGuestAtomic`). `LoadMemPair`/`StoreMemPair`
+  stay on the helper: only AVX (off) and FXSAVE emit them. Item 3
+  (`GuestAddressSpace::MappingGeneration`, bumped by every address space
+  change; `BeginGuest` clears a thread's page cache only when it moved).
+- Deferred until a console profile shows them: item 4 (`TopIndex` scan; with
+  item 3 it runs only on cache misses), item 6, item 7.
 
 ### Perf 3: storage (roadmap P4.3-P4.6, P5)
 
@@ -236,42 +114,170 @@ handles per open file description (bounded, generation-keyed). Bounce
 buffer size chosen from the Perf 0 sweep. A multi-file read cache with
 readahead. Durability semantics stay unchanged.
 
+Inode store: the checkpoint rewrites every name and record every
+`JournalCheckpointBytes` of journal (O(names) per checkpoint), and a folder
+rename rebuilds the whole name map and forces a checkpoint (rename of a
+100-name folder 20 ms at 1,000 names, 42 ms at 100,000).
+
+Perf 0 numbers to beat: guest 1 MiB writes 5.6x and reads 2x native (the
+64 KiB bounce buffer; native writes reach 266 MB/s at 1 MiB against
+57 MB/s at 64 KiB); unlink 21.6 ms (native 1.15 ms); create 13.4 ms; stat
+of an existing native name 0.34 ms at 1,000 names and 3.5 ms at 100,000.
+First check whether real arena pages work as fs IPC buffers (the probe's
+alias-region memory did, contrary to the `SdBounceBytes` comment); if so,
+transfer without copying. Handle limits: 639 open files and 32 open
+directories per process, shared with everything else the launcher opens.
+
+Status 2026-11-30 (0.20.45, console run done: `docs/perf/2026-11-30-perf2/findings.md`, all items kept):
+- `SdDirectGuestBuffers` (GuestRuntime.cpp; no longer an experiment after the console run): guest buffers go to
+  `fsFileRead`/`fsFileWrite` directly; the first kernel InvalidMemoryState
+  turns that off for the session (logged) and the 64 KiB bounce buffer takes
+  over. Guest reads and writes reach the SD in 4 MiB calls
+  (`WriteChunkBytes` in GuestFileWrite.h, the read loop in `ReadDiskData`)
+  instead of 64 KiB. Keep only if the console log shows no fallback line and
+  `fs.write_1m`/`fs.read_1m` improve.
+- Folder rename (`RenameStoreEntries`) moves only the names at and below
+  the two paths as tracked edits, so the save writes a journal frame instead
+  of a checkpoint. Expected: `namespace.rename_folder` flat across dataset
+  sizes.
+- Native unlink, rename and directory replace (`MoveNativeEntry`, the
+  directory rename) keep only the names they drop for a rollback instead of
+  a copy of the whole name map. Expected: `namespace` remove no longer
+  rising with the dataset size.
+- 0.20.50 (console pending), from the 0.20.45/0.20.49 SD site counters:
+  - Native unlink, rename and create finish their intent directly when the
+    move and the metadata save succeeded (the plan recovery would choose is
+    known), instead of re-reading the intent and probing the paths: about 5
+    fewer SD calls each. Crash ordering unchanged.
+  - One shared SD card session (`OpenSdSession`) instead of one per path
+    system call (31 us for the open alone; every `openat`, even of
+    `/dev/null`, paid it).
+  - Up to 16 read-only file handles stay open between system calls
+    (`WithDiskFile`): reads skip `fsFsOpenFile` (52 us) and the close. Every
+    SD call not known to keep the namespace and contents (`SdCallKeepsFiles`)
+    closes them first, as does the end of the guest runtime.
+- Left out, with the evidence: the checkpoint (one per 4 MiB of journal,
+  172 ms, 134 ms of it encoding: negligible per operation); the
+  per-directory index, unified lookups and a readahead cache wait for a
+  console profile that shows them.
+
 ### Perf 4: syscalls, scheduling and time (roadmap P7, P9)
+
+User decision 2026-11-30 (later the same day): Perf 4 is worked on in M8 after Perf 3.
+
+Perf 0 adds: thread creation 2.8 ms (75x native), fork 16 ms, exec about
+155 ms (Python starts in 2.6 s), the cheapest system call 2.3 us.
 
 A guest vDSO `clock_gettime`/`gettimeofday`/`time`/`getcpu` fast path
 without the runtime lock. Ready queues instead of full thread sweeps.
 Split the runtime lock by subsystem gradually, with a defined lock order.
 Fast paths for futex, eventfd and epoll, which Wine needs.
 
+Status 2026-12-01 (0.20.55 staged, console run pending):
+
+- Guest vDSO (`runtime/vdso/GuestVdso.c`, data page `GuestVdsoData.h`,
+  built by `tools/MakeVdso.py` with the build machine's x86-64 compiler
+  into a generated header, never committed). Each new program image gets a
+  read-only `[vvar]` page (one per runtime, shared storage), a private
+  read-execute `[vdso]` copy (code on shared pages is validated per
+  instruction by the JIT, which made 0.20.53's vDSO calls 7.4 us) and
+  `AT_SYSINFO_EHDR`. The image is linked like Linux's (one R+X PT_LOAD,
+  `GuestVdso.lds`); Ubuntu glibc 2.39 ignores a vDSO laid out as an
+  ordinary shared object. `clock_gettime` (REALTIME,
+  MONOTONIC, MONOTONIC_RAW, the COARSE clocks, BOOTTIME, TAI),
+  `gettimeofday` without a timezone, and `time` read guest `rdtsc` (the
+  host counter, scaled by FEXCore TSCScale) and the realtime base under a
+  sequence count; everything else is the system call. The runtime
+  republishes the base on clock_settime, settimeofday and adjtimex.
+  `getcpu` is not served (no per-CPU data in the page). Host:
+  `make check-guest-vdso` starts the host and the RootFS ld.so with the
+  image as the vDSO and checks every clock through glibc (passed); the object has no
+  relocations and no writable segment.
+- Thread creation: no 4 MiB JIT call-return stack per thread (the Switch 2
+  JIT does not use one, `UseCallRetStack`), and the FEXCore lookup cache
+  (5.5 MiB per thread) is no longer zeroed up front on Switch 2: the page
+  table and the L1 entries in use are zeroed, page backing as it is handed
+  out, L1 as it grows (`LookupCache.cpp/.h`, `host/HostMemory.cpp`
+  `VirtualAlloc` with Commit false). Both used to be memset per thread and
+  again on every code-cache clear.
+- Vdso console result (0.20.54): `clock_gettime` 2.14 -> 0.19 us,
+  `gettimeofday` 0.16 us (`docs/perf/2026-12-01-perf4d`).
+- Targeted I/O wakeups (0.20.55): reads and writes of pipes, unix streams
+  and eventfds bump the global I/O epoch only when a waiter can exist
+  (Linux `was_full`, `was_empty`, `poll_usage`, a blocked eventfd writer).
+  Before, every read woke every blocked I/O thread: pipe ping-pong 76 us
+  against 11 us through a futex. Two `svcGetCurrentProcessorNumber` calls
+  per syscall dropped (once per dispatch now). Console run pending.
+- Console (0.20.55/0.20.57): syscalls 20-22 % faster (getpid 1870 -> 1457
+  ns), pipe/eventfd/unix round trips 13 % faster; kept. Signalling wakes
+  after the unlock (0.20.57) cost futex round trips 2.4x: reverted.
+  What is left of a pipe round trip (about 67 us) is the one runtime lock:
+  each echo thread waits about 30 us per round trip for it.
+- Not started: ready queues (per-object wait queues instead of the global
+  epoch), the lock split. Fork and exec are dominated by cold JIT
+  translation in each new process (exec of `/bin/true`: 110 of 127 ms in
+  guest code), which is Perf 5 work (shared or inherited translations).
+
 ### Perf 5: JIT and libraries (roadmap P10, P11, P12)
 
-Profile block size (`MaxInst`), linking, invalidation and code-cache size.
-Persistent cache per above. JIT intrinsics or native fast paths for
-`memcpy`/`memset`/`memcmp`/`strlen` only after Perf 0 shows them hot.
-Toolchain: `-mcpu` from Perf 0, LTO/PGO trials, the cost of
-`-femulated-tls`.
+Draft 2026-12-01, to review with the user before Perf 5.1 starts.
+
+Why: after Perf 1-4 the largest costs left are translation. Each process gets a fresh FEX context with an
+empty code cache, fork included, so a fork child and every exec'd program translate ld.so and libc again
+(0.20.54: exec of `/bin/true` 146 ms, 110 ms of it in guest code; fork + `_exit` 16 ms; `bash_startup_x50`
+20.7 s, about 0.4 s per bash). The direct-mapped L1 lookup cache (low guest address bits) is suspected of
+run-to-run aliasing (`clock_gettime` 193 or 440 ns with no change on its path).
+
+- **Perf 5.0, probe (0.20.59, EXPERIMENT).** With diagnostic logging every thread counts its translation (FEX
+  `ThreadStats`): the thread line at its end adds "JIT <blocks> blocks in <ms> ms (publish <ms> ms),
+  <n> lookup-cache misses; program <path>". The L1-miss lock timing is left out on Switch 2 (two `isb` per
+  miss). Baseline: perf-suite and perf-workloads at Detailed logging; per program, how much of its life is
+  translation, and the miss rate of the hot loops.
+- **Perf 5.1, fork keeps translations.** A fork child starts with its parent's translations instead of an
+  empty context (same guest addresses, same code), as FEX on Linux gets for free from fork. Measure:
+  `fork_exit_wait`, `bash_startup_x50`, shell pipelines.
+- **Status 2026-12-01:** 5.2 implemented first, as it also covers fork: 0.20.60 (EXPERIMENT, console run
+  pending), see `NextMilestone.md`. 5.1 is needed only if 5.2 leaves fork children slow.
+- **Perf 5.2, translations shared across exec.** FEXCore's WIP code cache (`EnableCodeCachingWIP`,
+  `Core/CodeCache.cpp`, `DiskCache`) keys relocatable translations by the mapped file. Back it with memory
+  shared by every process of the runtime first, the SD card later (persistent cache). Measure:
+  `vfork_exec_true_wait`, `posix_spawn_true_wait`, `python_startup_x10`, `apt_*`.
+- **Perf 5.3, lookup cache.** If the probe confirms L1 aliasing: a hashed or two-way L1 index (the JIT's
+  inline lookup and the dispatcher change together). Measure: `jit.indirect_call_*`, the clock probes over
+  several runs.
+- **Perf 5.4, block size and linking.** Profile `MaxInst`, block linking and invalidation on the workloads.
+- Later, only when the probes show them hot: JIT intrinsics or native fast paths for
+  `memcpy`/`memset`/`memcmp`/`strlen`; toolchain trials (`-mcpu`, LTO/PGO, the cost of `-femulated-tls`).
+
+### Perf 6: CPU clock (added 2026-12-01, user request)
+
+Today the runtime never sets the CPU clock; guests run at the system default. The user reports 1702 MHz as
+the highest CPU clock an application may request (unverified; an older note said 1.3 GHz).
+
+- **Status:** the 0.20.67 probe hung the console in `pcvInitialize` (pcv is pre-8.0.0; a hung service request
+  also hangs kaihen, with no recovery). Removed in 0.20.69. Perf 6 continues only from a known-working
+  implementation for HOS 23.0.1 (user to supply the OC repo); every service it calls is checked first.
+  Update 2026-12-01: Switch 2 homebrew developers (via the user) advise clkrst with a cap of 1702 MHz; 6.1
+  implemented in 0.20.73 at 1700 MHz, opt-in, without a separate probe.
+- **Perf 6.0, probe.** From the NRO on HOS (no Atmosphère): which clock service and session the
+  application may open (`clkrst` / `pcv` CPU module, `apm` performance mode), the current and the allowed
+  CPU rates, and whether a set rate holds under load (reads back, `perf-suite` loop timings scale).
+- **Perf 6.1, setting.** Launcher setting "CPU clock" (default: system), applied while a guest session runs
+  and restored on exit, crash and suspend. `/sys` cpufreq reports the real clock (`scaling_cur_freq`,
+  `cpuinfo_max_freq`; today the fixed `CpuFreqKHz`). Measure: perf-suite CPU probes and perf-workloads at
+  default and at the cap; note battery and thermal behaviour.
 
 ### Steam ladder (roadmap P13)
 
-32-bit support unlocks the Steam client (`ubuntu12_32`). Acceptance adds
-roadmap ladder levels B, D and E (shell and package workloads, Steam
-start/login/library, a download/verify) with cold and warm timings.
+32-bit support unlocks the Steam client (`ubuntu12_32`). Moved to the
+graphics milestone (M10, user decision 2026-11-30). M8 keeps ladder level B
+(shell and package workloads, `perf-workloads.elf`) with cold and warm
+timings.
 
-Ordering proposal: Perf 0 first, then Perf 1 and Perf 2 interleaved with
-32-bit Tasks 1-3. 32-bit Task 1 needs the checked-memory model for the
-low 4 GiB window anyway. Perf 3-5 follow 32-bit Task 4/5 or move to their
-own milestone if M8 grows too large.
+Order: see the top of this plan (user decision 2026-12-01).
 
-## Test suite and acceptance (orchestrator)
+## Acceptance (orchestrator)
 
-- Build ProcSuite, CommSuite and the filesystem suite for i386 (`-m32`)
-  where their cases apply, plus `Compat32Suite.c` for the i386-only paths
-  (socketcall, ipc, time64 calls, LDT, signal frames).
-- Tools: i386 `bash`, `coreutils` and `xz` from Debian.
-- `compat32-acceptance.elf` printing `Compat32 acceptance results: suite
-  42, tools 42`. Native: an i386 run on Linux, as uid 1000 and namespace
-  root. Console: that line plus the 64-bit acceptance programs as
-  regressions.
-- Added by the Milestone 7 plan (decision 4): the Steam client is 32-bit, so its desktop check moves here. Steam opens under
-  XWayland in the M7 desktop session with server-side decorations and its real icon, and can be moved, resized, maximized,
-  minimized and closed.
+- The Perf 0 probes, `perf-workloads.elf` and, once, `perf-suite-big.elf` rerun on the console;
+  every kept change shows a gain over `docs/perf/2026-11-30-baseline`.
+- Final Pass Suite (full): no failures.

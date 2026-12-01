@@ -112,6 +112,7 @@ private:
   LicenseModal LicM;
   FullTextView TextM;
   RowInfo* PickerRow = nullptr;
+  bool FinalPassPicker = false;  // PickerM chooses the Final Pass Suite's half instead of an enum value
   Widget* PrevFocus = nullptr;
   int Sel = 0;
   bool AboutPane = false;

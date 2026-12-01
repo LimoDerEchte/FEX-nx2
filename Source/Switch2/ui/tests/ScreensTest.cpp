@@ -280,9 +280,9 @@ const std::vector<SettingDef>& RichSchema() {
 void TestSchema() {
   const auto& S = DefaultSchema();
   const auto Sec = SectionNames(S);
-  const char* WantSec[] = {"Paths", "Appearance", "Logging", "Developer"};
-  CHECK(Sec.size() == 4);
-  for (size_t I = 0; I < Sec.size() && I < 4; ++I)
+  const char* WantSec[] = {"Paths", "Appearance", "Performance", "Logging", "Developer"};
+  CHECK(Sec.size() == 5);
+  for (size_t I = 0; I < Sec.size() && I < 5; ++I)
     CHECK(Sec[I] == WantSec[I]);
   std::vector<std::string> Keys;
   for (const SettingDef& D : S) {
@@ -307,7 +307,7 @@ void TestSchema() {
   for (const SettingDef& D : S)
     if (M.Enabled(D))
       ++Enabled;
-  CHECK(Enabled == 11 && S.size() == 11);
+  CHECK(Enabled == 12 && S.size() == 12);
   CHECK(M.Get("log_level") == "standard" && M.Get("start_folder") == "/fex/games");
   const SettingDef* Sf = M.Find("start_folder");
   CHECK(Sf && Sf->Type == RowType::Path && Sf->Folder && Sf->Store == StoreKind::App);
@@ -667,10 +667,39 @@ struct SetRig : ScreenRig<SettingsScreen> {
   void Focus(Widget* W) { S->Input().SetFocus(W->Id, Now); Step(); }
 };
 
+// Final Pass Suite: Run opens a picker for the half; the choice goes out as the developer action's path.
+void TestFinalPassPicker() {
+  const char* const Want[] = {"full", "user", "root"};
+  for (int Choice = 0; Choice < 3; ++Choice) {
+    std::vector<SettingDef> Schema;
+    for (const SettingDef& D : DefaultSchema()) {
+      if (D.Key != "final_pass")
+        continue;
+      SettingDef Row = D;
+      Row.ShownWhenFile.clear();  // the rig's storage has no final-pass-suite.elf
+      Schema.push_back(Row);
+    }
+    CHECK(Schema.size() == 1);
+    SetRig G(&Schema);
+    SettingsScreen& S = *G.S;
+    G.Run(200);
+    G.Focus(G.Row("final_pass"));
+    G.Press(Button::A);
+    CHECK(S.Modals().Top() == &S.Picker() && S.Picker().Options.size() == 3 && S.Picker().Options[1] == "User only");
+    for (int I = 0; I < Choice; ++I)
+      G.Press(Button::Down);
+    G.Press(Button::A);
+    G.Run(200);
+    CHECK(!S.Modals().IsOpen());
+    CHECK(G.Sent.size() == 1 && G.Sent[0].K == Request::Kind::DevAction && G.Sent[0].Action == "final_pass" &&
+          G.Sent[0].Path == Want[Choice]);
+  }
+}
+
 void TestSettingsRows() {
   SetRig G;
   SettingsScreen& S = *G.S;
-  CHECK(S.SectionCount() == 4 && S.Item(0).Text == "Paths" && S.Item(1).Text == "Appearance" && S.Item(2).Text == "Logging" && S.Item(3).Text == "Developer" && S.Item(4).Text == "About" && S.Item(4).HasIcon);
+  CHECK(S.SectionCount() == 5 && S.Item(0).Text == "Paths" && S.Item(1).Text == "Appearance" && S.Item(2).Text == "Performance" && S.Item(3).Text == "Logging" && S.Item(4).Text == "Developer" && S.Item(5).Text == "About" && S.Item(5).HasIcon);
   // One row per schema entry, laid out in order inside each section with 74 du rows and no row-specific layout code.
   const auto& Schema = DefaultSchema();
   float Prev = -1;
@@ -743,17 +772,17 @@ void TestSettingsNav() {
   CHECK(S.Selected() == 0);
   S.Scrolling().To(S.Scrolling().MaxOffset(), G.Now, 0);
   G.Step();
-  CHECK(S.Selected() == 3);
+  CHECK(S.Selected() == 4);
   // L / R: previous / next section; ZL / ZR: page.
   G.Press(Button::L);
-  CHECK(S.Selected() == 2);
+  CHECK(S.Selected() == 3);
   G.Press(Button::R);
   G.Press(Button::R);
-  CHECK(S.Selected() == 4 && S.InAbout());  // R on the last settings section reaches About
+  CHECK(S.Selected() == 5 && S.InAbout());  // R on the last settings section reaches About
   G.Press(Button::R);
-  CHECK(S.Selected() == 4);
+  CHECK(S.Selected() == 5);
   G.Press(Button::L);
-  CHECK(S.Selected() == 3 && !S.InAbout());
+  CHECK(S.Selected() == 4 && !S.InAbout());
   S.SelectSection(0, G.Now, true);
   G.Run(300);
   const float Page = 568 - 48;
@@ -893,6 +922,15 @@ void TestSettingsPathAndSave() {
   CHECK(F.Sent.empty() && F.S->StatusText().find("Could not save settings") != std::string::npos && F.S->SaveFailed());
   F.Press(Button::B);
   CHECK(F.Sent.size() == 1 && F.Sent[0].K == Request::Kind::Back);
+  // An action that opens another screen or runs a program saves first: a log level changed just before it stays.
+  SetRig A;
+  A.Model.Set("log_level", "trace");
+  A.Step();
+  A.Focus(A.Row("reinstall_rootfs"));
+  A.Press(Button::A);
+  CHECK(A.Sent.size() == 1 && A.Sent[0].K == Request::Kind::OpenRootfsSetup);
+  std::string AT;
+  CHECK(A.Be.GetStorage().ReadFile("sdmc:/fex/config/ui.json", AT) && AT.find("\"log_level\": \"trace\"") != std::string::npos);
   // Nothing changed: leaving writes nothing.
   SetRig N;
   N.Be.Fs().Ops.clear();
@@ -906,7 +944,7 @@ void TestAbout() {
   const auto& L = EmbeddedLicenses();
   S.SelectSection(S.SectionCount(), G.Now, false);
   G.Step();
-  CHECK(S.InAbout() && S.Item(4).Selected && S.LicenseRowCount() == int(L.size()));
+  CHECK(S.InAbout() && S.Item(5).Selected && S.LicenseRowCount() == int(L.size()));
   // Bundled first, then runtime downloads; rows are 60 high with the spec's order.
   float Y = 0;
   bool SawRuntime = false, OrderOk = true;
@@ -923,7 +961,7 @@ void TestAbout() {
   CHECK(OrderOk && SawRuntime);
   CHECK(S.ContentHeight() > 568);
   // Right from the sidebar: the first license row; A opens the modal with Close focused; Read license text opens the full view.
-  G.Focus(&S.Item(4));
+  G.Focus(&S.Item(5));
   G.Press(Button::Right);
   CHECK(G.Focused() == S.LicRow(0));
   G.Press(Button::Down);  // FreeType
@@ -963,9 +1001,9 @@ void TestAbout() {
   G.Run(300);
   G.Focus(S.LicRow(1));
   G.Press(Button::Left);
-  CHECK(G.Focused() == &S.Item(4));
+  CHECK(G.Focused() == &S.Item(5));
   G.Press(Button::Up);
-  CHECK(!S.InAbout() && S.Selected() == 3);
+  CHECK(!S.InAbout() && S.Selected() == 4);
   // The footnote and the trademark line exist after a draw (wrapped text) and the UI never says Konsole.
   S.SelectSection(S.SectionCount(), G.Now, false);
   G.Step();
@@ -1491,6 +1529,7 @@ int main() {
   TestDesktop();
   TestDesktopSession();
   TestSettingsRows();
+  TestFinalPassPicker();
   TestSettingsNav();
   TestSettingsControls();
   TestSettingsPathAndSave();

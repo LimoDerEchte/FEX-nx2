@@ -55,7 +55,14 @@ public:
                                        FEXCore::Core::DebugData* DebugData, bool CheckTF) override;
 
   [[nodiscard]]
+#ifdef __SWITCH2__
+  CPUBackend::CompiledCode LoadCachedCode(std::span<const uint8_t> HostBytes, std::span<const size_t> LinkSlotOffsets) override;
+  std::span<const size_t> LastLinkSlotOffsets() const override {
+    return LinkSlotOffsets;
+  }
+#else
   CPUBackend::CompiledCode LoadCachedCode(std::span<const uint8_t> HostBytes) override;
+#endif
 
   void ClearCache() override;
 
@@ -96,11 +103,13 @@ private:
   void EmitSynchronousFaultExit();
   void EmitGuestMemoryCall(ARMEmitter::Register Address, size_t Size, bool Write, bool Atomic = false, size_t ScratchSize = 32, size_t ScratchOffset = 0,
                            bool Stack = false);
-  ARMEmitter::Register ResolveGuestAtomic(ARMEmitter::Register Address, size_t Size);
+  ARMEmitter::Register ResolveGuestAtomic(ARMEmitter::Register Address, size_t Size, bool Pair = false);
+  void FinishGuestAtomic();
   ARMEmitter::Register LookupGuestPage(ARMEmitter::Register Address, size_t Size, bool Write, ARMEmitter::ForwardLabel& Miss,
                                        bool Stack = false);
-  void GuestLoad(ARMEmitter::Register Address, IR::OpSize Size, ARMEmitter::Register Destination, bool Stack = false);
-  void GuestStore(ARMEmitter::Register Address, IR::OpSize Size, ARMEmitter::Register Source, bool Stack = false);
+  // Ordered: an x86 TSO access (LoadMemTSO/StoreMemTSO). Others are plain loads and stores, as without GuestMemory.
+  void GuestLoad(ARMEmitter::Register Address, IR::OpSize Size, ARMEmitter::Register Destination, bool Stack = false, bool Ordered = false);
+  void GuestStore(ARMEmitter::Register Address, IR::OpSize Size, ARMEmitter::Register Source, bool Stack = false, bool Ordered = false);
   void SaveGuestVector(ARMEmitter::VRegister Value, IR::OpSize Size, size_t Offset);
   void LoadGuestVector(ARMEmitter::VRegister Value, IR::OpSize Size, size_t Offset);
   void GuestMaskedAccess(ARMEmitter::Register Base, ARMEmitter::VRegister Mask, ARMEmitter::VRegister Data, IR::OpSize Size,
@@ -586,10 +595,12 @@ private:
    * @param Reg - The GPR to move the guest RIP in to
    * @param Constant - The guest RIP that will be relocated
    */
-  void InsertGuestRIPMove(ARMEmitter::Register Reg, uint64_t Constant);
+  // Truncate32: the register gets the low 32 bits of the address (a 32-bit EntrypointOffset).
+  void InsertGuestRIPMove(ARMEmitter::Register Reg, uint64_t Constant, bool Truncate32 = false);
 
+  // ZeroExtend: RELOC_GUEST_PATCHABLE_DATA_MOVE only, the decoder zero-extended the guest field.
   void InsertGuestPatchableMove(FEXCore::CPU::RelocationTypes Type, ARMEmitter::Register Reg, uint64_t Value, uint64_t SiteAddress,
-                                uint8_t ValueSize);
+                                uint8_t ValueSize, bool ZeroExtend = false);
 
   /**
    * @brief Inserts a named symbol as a literal in memory

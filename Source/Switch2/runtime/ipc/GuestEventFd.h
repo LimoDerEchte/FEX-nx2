@@ -10,6 +10,10 @@ struct EventCounter {
   uint64_t Value {};
   bool Semaphore {};
   uint64_t Changes {}; // counts reads and writes, for edge-triggered epoll
+  // Who a read must wake (Linux eventfd_read wakes the wait queue when it is not empty): a writer that blocked for
+  // room, and, once poll, select or epoll looked at the counter, its pollers.
+  bool WriterBlocked {};
+  bool Polled {};
 
   // Returns 0 and stores the value read in Out, or -EAGAIN when Value == 0 (caller decides whether to block).
   // Semaphore mode returns 1 and decrements; otherwise returns Value and zeroes it.

@@ -107,9 +107,19 @@ else()
   set(FEX_BUILD_NUMBER "unknown")
 endif()
 
-add_executable(fex-switch2-guest launcher/GuestProbe.cpp launcher/LauncherBackend.cpp runtime/GuestRuntime.cpp runtime/GuestElf.cpp host/HostArena.cpp host/HostNet.cpp
+# The guest x86-64 vDSO (runtime/vdso), built with the build machine's compiler into a generated header (M8 Perf 4).
+find_package(Python3 REQUIRED COMPONENTS Interpreter)
+set(VDSO_GEN "${CMAKE_BINARY_DIR}/vdso-gen")
+add_custom_command(OUTPUT "${VDSO_GEN}/GuestVdsoImage.h"
+  COMMAND "${Python3_EXECUTABLE}" -I "${CMAKE_CURRENT_SOURCE_DIR}/tools/MakeVdso.py"
+    "${CMAKE_CURRENT_SOURCE_DIR}/runtime/vdso" "${VDSO_GEN}" "${VDSO_GEN}/GuestVdsoImage.h"
+  DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/runtime/vdso/GuestVdso.c" "${CMAKE_CURRENT_SOURCE_DIR}/runtime/vdso/GuestVdsoData.h"
+    "${CMAKE_CURRENT_SOURCE_DIR}/runtime/vdso/GuestVdso.lds" "${CMAKE_CURRENT_SOURCE_DIR}/runtime/vdso/GuestVdso.map" "${CMAKE_CURRENT_SOURCE_DIR}/tools/MakeVdso.py"
+  VERBATIM)
+
+add_executable(fex-switch2-guest launcher/GuestProbe.cpp launcher/LauncherBackend.cpp launcher/CpuClock.cpp runtime/GuestRuntime.cpp runtime/GuestElf.cpp host/HostArena.cpp host/HostNet.cpp
   launcher/RootfsInstallHost.cpp runtime/memory/GuestMemoryView.cpp ${UI_SOURCES} "${ZSTD_DECODER}" ${UI_SHADER_HEADERS}
-  $<TARGET_OBJECTS:xz_embedded>)
+  $<TARGET_OBJECTS:xz_embedded> "${VDSO_GEN}/GuestVdsoImage.h")
 set_source_files_properties(ui/assets/IndexAsset.cpp ui/RootfsIndex.cpp PROPERTIES COMPILE_DEFINITIONS "UI_ASSET_DIR=\"${CMAKE_CURRENT_SOURCE_DIR}/ui/assets\"")
 set_source_files_properties(ui/assets/IndexAsset.cpp ui/assets/Assets.cpp PROPERTIES COMPILE_DEFINITIONS "UI_ASSET_DIR=\"${CMAKE_CURRENT_SOURCE_DIR}/ui/assets\"")
 set_source_files_properties(ui/assets/IndexAsset.cpp ui/assets/Assets.cpp PROPERTIES OBJECT_DEPENDS "${UI_ASSET_FILES}")
@@ -117,9 +127,10 @@ target_compile_definitions(fex-switch2-guest PRIVATE FEX_SWITCH2_FEX_BUILD="${FE
 target_compile_definitions(fex-switch2-guest PRIVATE XZ_USE_CRC64 XZ_USE_SHA256 XZ_DEC_X86 XZ_DEC_CONCATENATED)
 target_compile_definitions(fex-switch2-guest PRIVATE FEX_SWITCH2_LAUNCHER=1)
 # Include strategy: no relative includes; every source folder with headers is on the include path.
-foreach(Dir runtime runtime/fs runtime/process runtime/memory runtime/ipc host .)
+foreach(Dir runtime runtime/fs runtime/process runtime/memory runtime/ipc runtime/vdso host .)
   target_include_directories(fex-switch2-guest PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/${Dir}")
 endforeach()
+target_include_directories(fex-switch2-guest PRIVATE "${VDSO_GEN}")
 target_include_directories(fex-switch2-guest PRIVATE "${CMAKE_BINARY_DIR}/include" "${CMAKE_CURRENT_SOURCE_DIR}/ui" "${UI_GEN}" launcher
   "${DKP}/portlibs/switch/include/freetype2" "${DKP}/portlibs/switch/include/harfbuzz"
   "${DKP}/portlibs/switch/include/libpng16")
@@ -137,7 +148,7 @@ set(GUEST_NACP "${CMAKE_CURRENT_BINARY_DIR}/fex-switch2-guest.nacp")
 set(GUEST_NRO "${CMAKE_CURRENT_BINARY_DIR}/fex-switch2-guest.nro")
 set(GUEST_ICON "${CMAKE_CURRENT_SOURCE_DIR}/launcher/FexIcon.jpg")
 add_custom_command(OUTPUT "${GUEST_NACP}"
-  COMMAND "${DKP}/tools/bin/nacptool" --create "FEX for Switch 2" "FEX Team, Limo (nx2)" "0.20.43" "${GUEST_NACP}"
+  COMMAND "${DKP}/tools/bin/nacptool" --create "FEX for Switch 2" "FEX Team, Limo (nx2)" "0.20.77" "${GUEST_NACP}"
   DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/CMakeLists.txt"
   VERBATIM)
 add_custom_command(OUTPUT "${GUEST_NRO}"
@@ -173,3 +184,23 @@ add_custom_command(OUTPUT "${MT_NRO}"
   COMMAND "${DKP}/tools/bin/elf2nro" $<TARGET_FILE:fex-switch2-mtprobe> "${MT_NRO}" "--icon=${GUEST_ICON}" "--nacp=${MT_NACP}"
   DEPENDS fex-switch2-mtprobe "${MT_NACP}" "${GUEST_ICON}" VERBATIM)
 add_custom_target(mtprobe_nro DEPENDS "${MT_NRO}")
+
+# M8 Perf 0: the native performance and limit probe NRO (`make perf-probe`; results sdmc:/fex/perf/).
+# It uses no FEXCore: it is the AArch64 control for the guest perf suite. docs/perf/README.md describes the runs.
+execute_process(COMMAND git describe --always --dirty --abbrev=12 WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
+  OUTPUT_VARIABLE PERF_COMMIT OUTPUT_STRIP_TRAILING_WHITESPACE ERROR_QUIET)
+add_executable(fex-switch2-perfprobe probes/PerfProbe.cpp)
+target_compile_definitions(fex-switch2-perfprobe PRIVATE PERF_COMMIT="${PERF_COMMIT}")
+target_link_directories(fex-switch2-perfprobe PRIVATE "${DKP}/portlibs/switch2/lib" "${DKP}/portlibs/switch/lib" "${DKP}/libounce/lib")
+target_include_directories(fex-switch2-perfprobe PRIVATE "${DKP}/portlibs/switch2/include")
+target_link_libraries(fex-switch2-perfprobe PRIVATE kaihen m nx)
+set_target_properties(fex-switch2-perfprobe PROPERTIES SUFFIX ".elf")
+set(PERF_NACP "${CMAKE_CURRENT_BINARY_DIR}/fex-switch2-perfprobe.nacp")
+set(PERF_NRO "${CMAKE_CURRENT_BINARY_DIR}/fex-switch2-perfprobe.nro")
+add_custom_command(OUTPUT "${PERF_NACP}"
+  COMMAND "${DKP}/tools/bin/nacptool" --create "FEX Switch 2 Perf Probe" "FEX Team, Limo (nx2)" "perfprobe 1" "${PERF_NACP}"
+  DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/CMakeLists.txt" VERBATIM)
+add_custom_command(OUTPUT "${PERF_NRO}"
+  COMMAND "${DKP}/tools/bin/elf2nro" $<TARGET_FILE:fex-switch2-perfprobe> "${PERF_NRO}" "--icon=${GUEST_ICON}" "--nacp=${PERF_NACP}"
+  DEPENDS fex-switch2-perfprobe "${PERF_NACP}" "${GUEST_ICON}" VERBATIM)
+add_custom_target(perfprobe_nro DEPENDS "${PERF_NRO}")

@@ -9,13 +9,27 @@
 #include <bit>
 
 namespace Switch2Guest {
+// Serializes a locked guest operation the host cannot do on the guest bytes in place (see ResolveAtomic). Begin runs
+// on the guest thread outside the runtime lock and returns once no other thread of the process runs guest code and
+// none can start; it keeps that until End, which the same thread calls right after the operation.
+class SplitAtomicLock {
+public:
+  virtual ~SplitAtomicLock() = default;
+  virtual void BeginSplitAtomic() = 0;
+  virtual void EndSplitAtomic() = 0;
+};
+
 // The context retains the mm. Its runtime must keep the view resident and stop
 // JIT users before changing mappings or releasing backing, including while an
 // atomic instruction uses a pointer returned here.
 class CheckedGuestMemory final : public FEXCore::Core::GuestMemory {
 public:
-  explicit CheckedGuestMemory(std::shared_ptr<const GuestAddressSpace> Memory)
-    : Memory {std::move(Memory)} {}
+  // UnalignedAtomics: the host runs LSE atomics on any address inside one 16-byte block (FEAT_LSE2; the console's
+  // A78C, PerfProbe feature.lse2_unaligned_atomic). Split: stops the other threads for an operation that is not; without
+  // it (host tests) such an operation runs on the bounce copy without stopping anything.
+  explicit CheckedGuestMemory(std::shared_ptr<const GuestAddressSpace> Memory, bool UnalignedAtomics = false,
+                              SplitAtomicLock* Split = nullptr)
+    : Memory {std::move(Memory)}, UnalignedAtomics_ {UnalignedAtomics}, Split {Split} {}
 
   bool ReturnSynchronousFaults() const override { return true; }
   bool CacheDataPages() const override { return true; }
@@ -88,12 +102,47 @@ public:
     return Result;
   }
 
+  // The guest bytes themselves, when the host can run the operation on them: naturally aligned, or (UnalignedAtomics,
+  // not a pair) inside one 16-byte block. Anything else needs the frame's bounce copy.
   AtomicResult ResolveAtomic(uint64_t Address, size_t Size) override {
     const auto Result = CheckRange(Address, Size, PF_R | PF_W);
     if (Result.Status != Fault::None) return {nullptr, Result};
-    // shortcut: host atomics require natural alignment, add split-lock emulation before general checked execution
-    if (!std::has_single_bit(Size) || Size > 16 || Address % Size) return {nullptr, {Fault::Unsupported, Address}};
+    if (!InPlace(Address, Size, false)) return {nullptr, {Fault::Unsupported, Address}};
     return {const_cast<uint8_t*>(Memory->Access(Address, Size, PF_R | PF_W, true)), Result};
+  }
+
+  // x86 locks any address (a split lock across cache lines included), except CMPXCHG16B, which raises #GP unless
+  // aligned. An operation the host cannot do in place runs on Frame->AtomicBounce while no other thread of the process
+  // runs guest code (SplitAtomicLock), and FinishAtomic writes the bytes back. Other processes that share the pages are
+  // not stopped (tracked in MemoryInventory.md).
+  AtomicResult ResolveAtomic(FEXCore::Core::CpuStateFrame* Frame, uint64_t Address, size_t Size, bool Pair) override {
+    if (Pair && Size == 16 && Address % 16) return {nullptr, {Fault::GeneralProtection, Address}};
+    auto Result = CheckRange(Address, Size, PF_R | PF_W);
+    if (Result.Status != Fault::None) return {nullptr, Result};
+    if (InPlace(Address, Size, Pair)) return {const_cast<uint8_t*>(Memory->Access(Address, Size, PF_R | PF_W, true)), Result};
+    if (Size > sizeof(Frame->AtomicBounce)) return {nullptr, {Fault::Unsupported, Address}};
+    if (Split) Split->BeginSplitAtomic();
+    // The mappings may have changed while the other threads were stopped.
+    Result = CheckRange(Address, Size, PF_R | PF_W);
+    if (Result.Status != Fault::None) {
+      if (Split) Split->EndSplitAtomic();
+      return {nullptr, Result};
+    }
+    __atomic_thread_fence(__ATOMIC_SEQ_CST);
+    Copy(Address, Frame->AtomicBounce, Size, false);
+    Frame->AtomicBounceAddress = Address;
+    Frame->AtomicBounceSize = Size;
+    return {Frame->AtomicBounce, Result};
+  }
+
+  bool UnalignedAtomics() const override { return UnalignedAtomics_; }
+
+  void FinishAtomic(FEXCore::Core::CpuStateFrame* Frame) override {
+    Copy(Frame->AtomicBounceAddress, Frame->AtomicBounce, Frame->AtomicBounceSize, true);
+    __atomic_thread_fence(__ATOMIC_SEQ_CST);
+    Frame->AtomicBounceAddress = 0;
+    Frame->AtomicBounceSize = 0;
+    if (Split) Split->EndSplitAtomic();
   }
 
   AtomicResult ResolveCacheLine(uint64_t Address) override {
@@ -105,6 +154,25 @@ public:
   }
 
 private:
+  bool InPlace(uint64_t Address, size_t Size, bool Pair) const {
+    if (!std::has_single_bit(Size) || Size > 16) return false;
+    if (Address % Size == 0) return true;
+    // CASP needs natural alignment even with LSE2.
+    return UnalignedAtomics_ && !Pair && Address / 16 == (Address + Size - 1) / 16;
+  }
+
+  // Bytes of an already checked range, page by page.
+  void Copy(uint64_t Address, uint8_t* Bytes, size_t Size, bool Write) {
+    for (size_t Done = 0; Done < Size;) {
+      const auto Here = Address + Done;
+      const auto Count = std::min(Size - Done, PageSize - Here % PageSize);
+      auto* Host = const_cast<uint8_t*>(Memory->Access(Here, Count, PF_R | PF_W, true));
+      if (Write) std::memcpy(Host, Bytes + Done, Count);
+      else std::memcpy(Bytes + Done, Host, Count);
+      Done += Count;
+    }
+  }
+
   template<typename T>
   static void Scalar(uint8_t* Host, uint8_t* Data, bool Write) {
     auto* Pointer = reinterpret_cast<T*>(Host);
@@ -141,5 +209,7 @@ private:
 
   static constexpr uint64_t UserLimit = 1ULL << 47;
   std::shared_ptr<const GuestAddressSpace> Memory;
+  bool UnalignedAtomics_;
+  SplitAtomicLock* Split;
 };
 } // namespace Switch2Guest

@@ -395,7 +395,8 @@ void TestSettingsApplied() {
   CHECK(S.A->TopKind() == ScreenKind::Shell);
 }
 
-// Final Pass Suite: listed only while sdmc:/fex/games/final-pass-suite.elf exists; Run starts it without a picker.
+// Final Pass Suite: listed only while sdmc:/fex/games/final-pass-suite.elf exists; Run asks for the half (full, user
+// only, root only) and starts it with that choice as the path.
 void TestFinalPassRow() {
   Session S(true);
   S.Frames(2);
@@ -412,7 +413,11 @@ void TestFinalPassRow() {
   S.Frames(1);
   S.R.P.In.Push(Btn(Button::A, false));
   S.Frames(30);
-  CHECK(S.B.DevStarted.size() == 1 && S.B.DevStarted[0].first == "final_pass" && S.B.DevStarted[0].second.empty());
+  CHECK(S.B.DevStarted.empty() && Set.Modals().Top() == &Set.Picker());
+  S.Press(Button::Down);
+  S.Press(Button::A);
+  S.Frames(30);
+  CHECK(S.B.DevStarted.size() == 1 && S.B.DevStarted[0].first == "final_pass" && S.B.DevStarted[0].second == "user");
   CHECK(S.A->TopKind() == ScreenKind::Shell);
 }
 

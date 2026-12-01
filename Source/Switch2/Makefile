@@ -80,6 +80,15 @@ $(DLPROBE).nro: NROFLAGS = --icon=$(APP_ICON) --nacp=$(DLPROBE).nacp
 mt-probe:
 	cmake --build build/guest --target mtprobe_nro
 
+# M8 Perf 0: native performance and limit probe. `make perf-probe` -> build/guest/fex-switch2-perfprobe.nro,
+# staged to build/guest/sd/switch/; results in sdmc:/fex/perf/native.jsonl. docs/perf/README.md describes the runs.
+.PHONY: perf-probe
+perf-probe:
+	cmake build/guest >/dev/null
+	cmake --build build/guest --target perfprobe_nro
+	mkdir -p build/guest/sd/switch
+	cp build/guest/fex-switch2-perfprobe.nro build/guest/sd/switch/fex-switch2-perfprobe.nro
+
 # EXPERIMENT UI probe: Vulkan on OunceVK behind the ui/platform and ui/render interfaces (ounce-hbmenu's approach).
 # `make ui-probe` -> build/fex-switch2-uiprobe.nro, log sdmc:/switch/fex-uiprobe.log.
 # `make ui-probe-host` -> build/fex-uiprobe-host (same probe, headless Vulkan on the Linux GPU, writes a PNG).
@@ -230,6 +239,18 @@ check-ui-includes:
 	           grep -En $(UI_BANNED_INCLUDE) probes/UiProbe.cpp probes/UiProbe.h probes/UiProbeHostMain.cpp; } ); \
 	if [ -n "$$bad" ]; then echo "check-ui: Vulkan or libnx include outside ui/platform and ui/render:"; echo "$$bad"; exit 1; fi
 	@echo "check-ui: include rules ok"
+
+# The guest vDSO (runtime/vdso, M8 Perf 4) against a test [vvar] page.
+$(BUILD)/vdso/GuestVdsoImage.h: runtime/vdso/GuestVdso.c runtime/vdso/GuestVdsoData.h runtime/vdso/GuestVdso.lds runtime/vdso/GuestVdso.map tools/MakeVdso.py
+	python3 -I tools/MakeVdso.py runtime/vdso $(BUILD)/vdso $@
+
+$(BUILD)/guest-vdso-test: tests/unit/VdsoTest.cpp $(BUILD)/vdso/GuestVdsoImage.h
+	c++ -std=c++20 -Wall -Wextra -Werror -Iruntime/vdso -I$(BUILD)/vdso tests/unit/VdsoTest.cpp -o $@
+
+# Each run starts that ld.so with the vDSO: the host's, and the RootFS's (Ubuntu glibc 2.39) when it is unpacked.
+VDSO_ROOTFS_LIB := $(BUILD)/rootfs-real/sd2/fex/rootfs/usr/lib/x86_64-linux-gnu
+check-guest-vdso: $(BUILD)/guest-vdso-test
+	$(BUILD)/guest-vdso-test /lib64/ld-linux-x86-64.so.2 "" $(VDSO_ROOTFS_LIB)/ld-linux-x86-64.so.2 $(VDSO_ROOTFS_LIB)
 
 check-ui: check-ui-includes check-ui-colors $(BUILD)/ui-terminal-test $(BUILD)/ui-test $(BUILD)/ui-text-test $(BUILD)/ui-input-test $(BUILD)/ui-screens-test $(BUILD)/ui-task6-test $(BUILD)/ui-app-test $(BUILD)/fex-uiprobe-host $(BUILD)/fex-ui-host
 	$(BUILD)/ui-terminal-test
@@ -630,9 +651,9 @@ FILESYSTEM_TEST_DIR ?= $(BUILD)/guest/sd
 # Stages only test programs, sidecars and helper scripts into
 # $(FILESYSTEM_TEST_DIR)/fex/games: nothing that would overwrite the installed
 # Ubuntu RootFS. The folder is removed first so stale files disappear.
-filesystem-runtime: $(BUILD)/op-bench-debian.elf $(BUILD)/final-pass-suite-debian.elf $(BUILD)/thread-ipc-debian.elf $(BUILD)/glibc-probe-debian.elf $(BUILD)/process-probe-debian.elf $(BUILD)/filesystem-probe-debian.elf $(BUILD)/fs-suite-debian.elf $(BUILD)/name-limit-debian.elf $(BUILD)/proc-suite-debian.elf $(BUILD)/process-acceptance-debian.elf $(BUILD)/comm-suite-debian.elf $(BUILD)/comm-acceptance-debian.elf $(BUILD)/container-suite-debian.elf $(BUILD)/container-acceptance-debian.elf $(BUILD)/pty-suite-debian.elf $(BUILD)/thread-suite-debian.elf $(BUILD)/kernel-files-suite-debian.elf $(BUILD)/non-pie-suite.elf $(BUILD)/non-pie-suite-static.elf $(BUILD)/wayland-color-probe-guest.elf
+filesystem-runtime: $(BUILD)/op-bench-debian.elf $(BUILD)/final-pass-suite-debian.elf $(BUILD)/thread-ipc-debian.elf $(BUILD)/glibc-probe-debian.elf $(BUILD)/process-probe-debian.elf $(BUILD)/filesystem-probe-debian.elf $(BUILD)/fs-suite-debian.elf $(BUILD)/name-limit-debian.elf $(BUILD)/proc-suite-debian.elf $(BUILD)/process-acceptance-debian.elf $(BUILD)/comm-suite-debian.elf $(BUILD)/comm-acceptance-debian.elf $(BUILD)/container-suite-debian.elf $(BUILD)/container-acceptance-debian.elf $(BUILD)/pty-suite-debian.elf $(BUILD)/thread-suite-debian.elf $(BUILD)/kernel-files-suite-debian.elf $(BUILD)/non-pie-suite.elf $(BUILD)/non-pie-suite-static.elf $(BUILD)/wayland-color-probe-guest.elf $(BUILD)/perf-suite-debian.elf
 	rm -rf "$(FILESYSTEM_TEST_DIR)/fex"
-	python3 tools/StageDebian.py --games "$(DEBIAN_ROOT)" "$(FILESYSTEM_TEST_DIR)" $(wordlist 3,5,$^) --filesystem-probe $(word 6,$^) --fs-suite $(word 7,$^) --name-limit-probe $(word 8,$^) --proc-suite $(word 9,$^) --process-acceptance $(word 10,$^) --comm-suite $(word 11,$^) --comm-acceptance $(word 12,$^) --container-suite $(word 13,$^) --container-acceptance $(word 14,$^) --pty-suite $(word 15,$^) --thread-suite $(word 16,$^) --op-bench $(word 1,$^) --final-pass-suite $(word 2,$^) --kernel-files-suite $(word 17,$^) --non-pie-suite $(word 18,$^) --non-pie-suite-static $(word 19,$^) --display-suite $(word 20,$^)
+	python3 tools/StageDebian.py --games "$(DEBIAN_ROOT)" "$(FILESYSTEM_TEST_DIR)" $(wordlist 3,5,$^) --filesystem-probe $(word 6,$^) --fs-suite $(word 7,$^) --name-limit-probe $(word 8,$^) --proc-suite $(word 9,$^) --process-acceptance $(word 10,$^) --comm-suite $(word 11,$^) --comm-acceptance $(word 12,$^) --container-suite $(word 13,$^) --container-acceptance $(word 14,$^) --pty-suite $(word 15,$^) --thread-suite $(word 16,$^) --op-bench $(word 1,$^) --final-pass-suite $(word 2,$^) --kernel-files-suite $(word 17,$^) --non-pie-suite $(word 18,$^) --non-pie-suite-static $(word 19,$^) --display-suite $(word 20,$^) --perf-suite $(word 21,$^)
 
 # Filesystem compatibility suite: the Debian guest ELF and a native reference
 # run on the host kernel, as the current user and, where user namespaces
@@ -747,6 +768,11 @@ check-pty-suite-native: $(BUILD)/pty-suite-host
 .PHONY: thread-suite check-thread-suite-native
 thread-suite: $(BUILD)/thread-suite-debian.elf
 
+# M8 Perf 0: guest performance probes; results are "PERF {json}" lines in the launcher log.
+PERF_COMMIT := $(shell git describe --always --dirty --abbrev=12 2>/dev/null || echo unknown)
+$(BUILD)/perf-suite.o: tests/guest/PerfSuite.c | $(BUILD)
+	$(HOST_X86_CC) -m64 -march=x86-64 -std=gnu11 -O2 -fPIE -pthread -Wall -Wextra -Werror -DPERF_COMMIT='"$(PERF_COMMIT)"' -c $< -o $@
+
 # EXPERIMENT (xz slowness): operation microbenchmark.
 $(BUILD)/op-bench.o: tests/guest/OpBench.c | $(BUILD)
 	$(HOST_X86_CC) -m64 -march=x86-64 -std=gnu11 -O2 -fPIE -Wall -Wextra -Werror -c $< -o $@
@@ -823,7 +849,7 @@ filesystem-probe: $(BUILD)/filesystem-probe-debian.elf
 $(BUILD)/filesystem-probe.o: tests/guest/FilesystemProbe.c | $(BUILD)
 	$(HOST_X86_CC) -m64 -march=x86-64 -O2 -fPIE -Wall -Wextra -Werror -c $< -o $@
 
-$(BUILD)/thread-ipc-debian.elf $(BUILD)/glibc-probe-debian.elf $(BUILD)/process-probe-debian.elf $(BUILD)/filesystem-probe-debian.elf $(BUILD)/fs-suite-debian.elf $(BUILD)/name-limit-debian.elf $(BUILD)/proc-suite-debian.elf $(BUILD)/process-acceptance-debian.elf $(BUILD)/comm-suite-debian.elf $(BUILD)/comm-acceptance-debian.elf $(BUILD)/container-suite-debian.elf $(BUILD)/container-acceptance-debian.elf $(BUILD)/pty-suite-debian.elf $(BUILD)/thread-suite-debian.elf $(BUILD)/op-bench-debian.elf $(BUILD)/final-pass-suite-debian.elf $(BUILD)/kernel-files-suite-debian.elf: $(BUILD)/%-debian.elf: $(BUILD)/%.o $(DEBIAN_CRT)/Scrt1.o $(DEBIAN_CRT)/crti.o $(DEBIAN_CRT)/crtn.o $(DEBIAN_LIBS)/libc.so.6
+$(BUILD)/thread-ipc-debian.elf $(BUILD)/glibc-probe-debian.elf $(BUILD)/process-probe-debian.elf $(BUILD)/filesystem-probe-debian.elf $(BUILD)/fs-suite-debian.elf $(BUILD)/name-limit-debian.elf $(BUILD)/proc-suite-debian.elf $(BUILD)/process-acceptance-debian.elf $(BUILD)/comm-suite-debian.elf $(BUILD)/comm-acceptance-debian.elf $(BUILD)/container-suite-debian.elf $(BUILD)/container-acceptance-debian.elf $(BUILD)/pty-suite-debian.elf $(BUILD)/thread-suite-debian.elf $(BUILD)/op-bench-debian.elf $(BUILD)/final-pass-suite-debian.elf $(BUILD)/kernel-files-suite-debian.elf $(BUILD)/perf-suite-debian.elf: $(BUILD)/%-debian.elf: $(BUILD)/%.o $(DEBIAN_CRT)/Scrt1.o $(DEBIAN_CRT)/crti.o $(DEBIAN_CRT)/crtn.o $(DEBIAN_LIBS)/libc.so.6
 	$(HOST_X86_LD) -m elf_x86_64 -pie --dynamic-linker /lib64/ld-linux-x86-64.so.2 -rpath-link "$(DEBIAN_LIBS)" \
 		"$(DEBIAN_CRT)/Scrt1.o" "$(DEBIAN_CRT)/crti.o" $< "$(DEBIAN_LIBS)/libc.so.6" "$(DEBIAN_CRT)/crtn.o" -o $@
 

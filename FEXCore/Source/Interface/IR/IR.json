@@ -716,6 +716,13 @@
         "HasSideEffects": true,
         "DestSize": "OpSize::i64Bit"
       },
+      "GuestStringOp OpSize:$Size, i1:$Copy": {
+        "Desc": ["Translated guest memory only: runs a 64-bit REP MOVS (Copy) or REP STOS through the GuestMemory interface,",
+                 "a page at a time, element-precise on a fault. RAX, RCX, RSI, RDI and DF are read from and written to the",
+                 "context, so the register cache must be flushed first."
+                ],
+        "HasSideEffects": true
+      },
       "CacheLineClear GPR:$Addr, i1:$Serialize": {
         "Desc": ["Does a 64 byte cacheline clear at the address specified",
                  "Only clears the data cachelines. Doesn't do any zeroing",

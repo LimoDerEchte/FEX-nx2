@@ -7,6 +7,7 @@
 //  - terminal tabs share one guest worker, with a host-owned pty master for each tab.
 #include "LauncherBackend.h"
 
+#include <cctype>
 #include <switch.h>
 
 #include <arpa/inet.h>
@@ -20,6 +21,7 @@
 #include <mutex>
 #include <optional>
 
+#include "CpuClock.h"
 #include "GuestFtp.h"
 #include "GuestInputFeed.h"
 #include "GuestRootFS.h"
@@ -123,10 +125,30 @@ std::string ReadSidecars(SessionLaunch& P, bool& Recovery, std::string& Notice) 
     P.SingleThread = true;
     Notice += "Single-thread mode: the program's threads run one at a time.\r\n";
   }
+  if (auto* File = std::fopen((Base + ".log-output").c_str(), "r")) {
+    std::fclose(File);
+    P.LogOutput = true;
+  }
   if (auto* File = std::fopen((Base + ".no-tso").c_str(), "r")) {
     std::fclose(File);
     P.NoTso = true;
     Notice += "Experiment: x86 memory ordering (TSO) is off; threaded programs may misbehave.\r\n";
+  }
+  if (auto* File = std::fopen((Base + ".jit-cache").c_str(), "r")) {
+    std::array<char, 16> Buffer {};
+    const auto Bytes = std::fread(Buffer.data(), 1, Buffer.size(), File);
+    std::fclose(File);
+    std::string_view Text {Buffer.data(), Bytes < Buffer.size() ? Bytes : 0};
+    while (!Text.empty() && std::isspace(static_cast<unsigned char>(Text.back()))) Text.remove_suffix(1);
+    if (Text == "off") {
+      P.JitCache = SessionLaunch::JitCacheMode::Off;
+      Notice += "Experiment: the shared translation cache is off.\r\n";
+    } else if (Text == "validate") {
+      P.JitCache = SessionLaunch::JitCacheMode::Validate;
+      Notice += "Experiment: every translation cache hit is checked against a fresh compile.\r\n";
+    } else {
+      return "Invalid jit-cache sidecar. Use off or validate.";
+    }
   }
   if (P.OnCard && P.Program == "/fex/games/op-bench-direct.elf") {
     if (auto* File = std::fopen((Base + ".direct-memory").c_str(), "r")) {
@@ -343,6 +365,7 @@ public:
   }
   void Tick() override {
     if (Service && Service->Finished()) FinishService();
+    Clock.Tick();
     if (!Server || InFtpStep) return;
     InFtpStep = true;
     Server->Step(0);
@@ -379,12 +402,22 @@ public:
   }
 
   // ---- settings of the launcher itself
+  bool LogLevelReported {};
+  CpuClock Clock;
   void ApplySetting(const std::string& Key, const std::string& Value) override {
     if (Key == "gamepad_identity") {
       InputFeed().SetGamepadIdentity(Value == "switch_pro" ? Evdev::GamepadIdentity::SwitchPro :
                                                             Evdev::GamepadIdentity::Xbox360);
     }
-    if (Key == "log_level") Logging = Value == "trace" ? LogLevel::Trace : Value == "detailed" ? LogLevel::Detailed : LogLevel::Standard;
+    if (Key == "cpu_clock") Clock.SetTarget(Value == "1702" ? 1'702'000'000u : 0);
+    if (Key == "log_level") {
+      const auto Level = Value == "trace" ? LogLevel::Trace : Value == "detailed" ? LogLevel::Detailed : LogLevel::Standard;
+      // Each change is logged, so a downloaded log states the level its lines were written at.
+      if (Logging.exchange(Level) != Level || !LogLevelReported) {
+        LogLevelReported = true;
+        WriteLog(("Log level: " + Value).c_str());
+      }
+    }
   }
 
   // ---- developer actions
@@ -461,6 +494,13 @@ public:
         Launch.Arguments.insert(Launch.Arguments.end(), Spec.Arguments.begin(), Spec.Arguments.end());
       } else {
         Error = ReadSidecars(Launch, Recovery, Notice);
+        // Final Pass halves (Settings picker, sent as the path): "user" keeps the suites that run as their own user,
+        // "root" the -root.elf ones; "full" (or none) keeps every suite of final-pass-suite.elf.args.
+        if (FinalPass && Error.empty() && (Spec.Path == "user" || Spec.Path == "root")) {
+          const bool RootHalf = Spec.Path == "root";
+          std::erase_if(Launch.Arguments, [&](const std::string& Suite) { return Suite.ends_with("-root.elf") != RootHalf; });
+          Title += RootHalf ? " (root only)" : " (user only)";
+        }
       }
       if (!Error.empty()) {
         Host->Failure = Error;
@@ -516,6 +556,7 @@ public:
       Card.Service = Service.get();
       Exclusive = Isolated;
       SetRecoveryTestLaunch(Recovery);
+      Clock.Begin(); // before Start: the runtime's /sys and /proc show the rate
       Service->Add(Host);
       if (!Service->Start(Single)) {
         FinishService();
@@ -654,6 +695,7 @@ private:
 
   void FinishService(bool RestoreFtp = true) {
     Service->Join();
+    Clock.End();
     Service.reset();
     Card.Service = nullptr;
     Exclusive = false;

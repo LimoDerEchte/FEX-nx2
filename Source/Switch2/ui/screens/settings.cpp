@@ -42,6 +42,14 @@ SettingsScreen::SettingsScreen(LauncherBackend& B, SettingsModel& M, SettingsPat
   };
 
   PickerM.OnSelect = [this](int I) {
+    if (FinalPassPicker) {
+      // The half travels as the action's path; the backend keeps the matching suites of final-pass-suite.elf.args.
+      static const char* const Modes[] = {"full", "user", "root"};
+      FinalPassPicker = false;
+      if (I >= 0 && I < 3) DevPending = {"final_pass", Modes[I]};
+      Host.Close();
+      return;
+    }
     if (PickerRow && PickerRow->Def && I >= 0 && I < int(PickerRow->Def->Options.size())) {
       SelectEnum(*PickerRow->Def, I);
     }
@@ -368,6 +376,7 @@ void SettingsScreen::OpenPickerFor(RowInfo& R) {
   if (Host.IsOpen())
     return;
   PickerRow = &R;
+  FinalPassPicker = false;
   PickerM.Title = R.Def->Label;
   PickerM.Options.clear();
   for (const EnumOption& O : R.Def->Options)
@@ -395,6 +404,10 @@ void SettingsScreen::RequestPath(RowInfo& R) {
 }
 
 void SettingsScreen::Press(RowInfo& R) {
+  // An action can run a program or open another screen while this one stays below; the settings changed so far are
+  // saved first, as leaving with B would (a log level changed just before running a test used to last only until
+  // the launcher restarted).
+  Commit();
   const std::string& Id = R.Def->ActionId;
   if (Id == "reinstall_rootfs") {
     Request Rq;
@@ -412,6 +425,16 @@ void SettingsScreen::Press(RowInfo& R) {
     ConfirmM.Destructive = true;
     ConfirmM.Open(Now_);
     Host.Open(ConfirmM);
+  } else if (Id == "final_pass") {
+    if (Host.IsOpen())
+      return;
+    PickerRow = nullptr;
+    FinalPassPicker = true;
+    PickerM.Title = "Run which suites?";
+    PickerM.Options = {"Full (user and root suites)", "User only", "Root only"};
+    PickerM.Selected = 0;
+    PickerM.Open(Now_);
+    Host.Open(PickerM);
   } else if (Id == "open_about") {
     Send(Request::Kind::OpenAbout);
     SelectSection(SectionCount(), Now_);

@@ -76,11 +76,7 @@ set(SRCS
   Utils/WorkQueueThread.cpp
   Utils/Profiler.cpp)
 
-if (FEX_SWITCH2)
-  list(APPEND SRCS "${CMAKE_CURRENT_SOURCE_DIR}/../../Source/Switch2/host/HostDiskCache.cpp")
-else()
-  list(APPEND SRCS Interface/Core/DiskCache.cpp)
-endif()
+list(APPEND SRCS Interface/Core/DiskCache.cpp)
 
 if (ARCHITECTURE_arm64)
   list(APPEND SRCS Utils/ArchHelpers/Arm64.cpp)

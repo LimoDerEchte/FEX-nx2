@@ -93,6 +93,15 @@ std::vector<SettingDef> BuildSchema() {
 #endif
   }
 
+  // Performance: the launcher's and, later, FEX's performance settings.
+  {
+    SettingDef D = Enum("cpu_clock", "Performance", "CPU clock",
+                        "CPU clock while guest programs run; the system clock is restored when they end",
+                        Opts({{"system", "System default"}, {"1702", "1702 MHz"}}), "system");
+    D.Honored = true;
+    S.push_back(D);
+  }
+
   // Logging: the launcher applies the log level to itself and the runtime.
   {
     SettingDef D = Enum("log_level", "Logging", "Log level", "How much the launcher and the guest runtime write to the SD log", Opts({{"standard", "Standard"}, {"detailed", "Detailed"}, {"trace", "Trace"}}), "standard");
@@ -136,7 +145,7 @@ std::vector<SettingDef> BuildSchema() {
     D.PickerStart = "fex";
     S.push_back(D);
 #endif
-    D = Dev("final_pass", "Final Pass Suite", "Runs every suite a milestone's final pass needs and adds up the results", "Run");
+    D = Dev("final_pass", "Final Pass Suite", "Runs every suite a milestone's final pass needs, or only its user or root half, and adds up the results", "Run \xE2\x80\xBA");
     D.ShownWhenFile = "sdmc:/fex/games/final-pass-suite.elf";
     S.push_back(D);
   }

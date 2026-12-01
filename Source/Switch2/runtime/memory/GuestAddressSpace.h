@@ -5,6 +5,7 @@
 #include "GuestElf.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cstring>
 #include <elf.h>
 #include <map>
@@ -39,20 +40,47 @@ public:
   static constexpr uint16_t Locked = 0x100;    // mlock accounting
   static constexpr uint16_t SharedPage = 0x200;
 
-  GuestAddressSpace() = default;
-  explicit GuestAddressSpace(GuestArena& Arena) : Arena {&Arena} {}
+  GuestAddressSpace() { Changed(); }
+  explicit GuestAddressSpace(GuestArena& Arena) : Arena {&Arena} { Changed(); }
+  GuestAddressSpace(const GuestAddressSpace& Other) : Arena {Other.Arena}, Regions {Other.Regions}, Saved {Other.Saved} { Changed(); }
+  GuestAddressSpace(GuestAddressSpace&& Other) noexcept
+    : Arena {Other.Arena}, Regions {std::move(Other.Regions)}, Saved {std::move(Other.Saved)} {
+    Changed();
+  }
+  GuestAddressSpace& operator=(const GuestAddressSpace& Other) {
+    Changed();
+    Arena = Other.Arena;
+    Regions = Other.Regions;
+    Saved = Other.Saved;
+    return *this;
+  }
+  GuestAddressSpace& operator=(GuestAddressSpace&& Other) noexcept {
+    Changed();
+    Arena = Other.Arena;
+    Regions = std::move(Other.Regions);
+    Saved = std::move(Other.Saved);
+    return *this;
+  }
+  ~GuestAddressSpace() { Changed(); }
+
+  // Advances with every change to any address space: mappings, protections, residency, sharing, fork views. A thread's
+  // JIT page cache (CpuStateFrame::GuestPageCache) built at an older value is cleared before it runs guest code again
+  // (GuestRuntime BeginGuest). M8 Perf 2: the cache used to be cleared on every return to guest code.
+  static uint64_t MappingGeneration() { return Generation.load(std::memory_order_acquire); }
 
   // Largest mapping that could ever be committed.
   size_t MaxMapping() const { return Arena ? Arena->CommitLimit() : 0; }
   GuestArena* GetArena() const { return Arena; }
 
   void Register(uint64_t Start, size_t Size, uint8_t Flags) {
+    Changed();
     const auto Base = Start & ~(PageSize - 1);
     Regions.emplace_back(Base, RoundUp(Start - Base + Size), Flags);
   }
 
   // Image backing stays pinned while the guest region or a pipe reference exists.
   bool RegisterImageBacking(uint64_t Guest, size_t Size, uint8_t Flags, std::shared_ptr<void> Host) {
+    Changed();
     if (!Host || !Guest || !Size || Guest % PageSize || Size % PageSize ||
         Size > UINT64_MAX - Guest || reinterpret_cast<uintptr_t>(Host.get()) % PageSize) return false;
     for (const auto& Region : Regions) {
@@ -66,6 +94,7 @@ public:
 
   // Reserves address space and commits it unless the mapping is inaccessible.
   uint64_t Allocate(size_t Size, uint8_t Flags, bool Shared = false, size_t Alignment = PageSize) {
+    Changed();
     if (!Size || !Arena || Size > Arena->VirtualSize()) return 0;
     const size_t Rounded = RoundUp(Size);
     if (Flags && Rounded > MaxMapping()) return 0;
@@ -83,6 +112,7 @@ public:
   // the break). The region stays reserved while every page is unmapped, so
   // pages can be mapped inside it later; the reservation goes with the table.
   uint64_t ReserveUnmapped(size_t Size, uint64_t Guest = 0) {
+    Changed();
     if (!Size || !Arena || Size > Arena->VirtualSize()) return 0;
     const size_t Rounded = RoundUp(Size);
     if (Guest) {
@@ -103,6 +133,7 @@ public:
   // Maps a specific free range of the arena (MAP_FIXED outside owned memory).
   // Returns false when the range is not free arena address space.
   bool AllocateAt(uint64_t Address, size_t Size, uint8_t Flags, bool Shared = false) {
+    Changed();
     if (!Size || !Arena || Address % PageSize || Size % PageSize) return false;
     if (OverlappingRegionEnd(Address, Size)) return false;
     if (Flags && Size > MaxMapping()) return false;
@@ -117,6 +148,7 @@ public:
 
   // MAP_32BIT uses a guest interval while the arena supplies unrelated host addresses.
   bool AllocateGuestAt(uint64_t Base, size_t Size, uint8_t Flags, bool Shared) {
+    Changed();
     if (!Base || !ReserveUnmapped(Size, Base)) return false;
     Regions.back().KeepEmpty = false;
     if (!Set(Base, Size, Flags, true)) {
@@ -147,6 +179,7 @@ public:
   }
 
   uint64_t Allocate32(size_t Size, uint8_t Flags, bool Shared) {
+    Changed();
     const auto Base = FindFree32(Size);
     return AllocateGuestAt(Base, Size, Flags, Shared) ? Base : 0;
   }
@@ -230,6 +263,7 @@ public:
 
   bool RegisterSharedFile(uint64_t Start, size_t Size, uint8_t Flags, std::shared_ptr<void> Storage, bool MayWrite = true,
                           const std::shared_ptr<void>& Identity = {}, uint64_t Host = 0) {
+    Changed();
     if (!Storage || !Size || Start % PageSize || Size % PageSize || Size > UINT64_MAX - Start) return false;
     for (const auto& Region : Regions) {
       if (Start < Region.Base + Region.Size && Region.Base < Start + Size) return false;
@@ -247,6 +281,7 @@ public:
   // Slice existing reservations so protection changes cannot resurrect shadowed pages.
   bool ReplaceWithSharedFile(uint64_t Start, size_t Size, uint8_t Flags, std::shared_ptr<void> Storage, bool MayWrite,
                              uint64_t Host) {
+    Changed();
     if (!Storage || !Size || Start % PageSize || Size % PageSize || Size > UINT64_MAX - Start) return false;
     for (const auto& Region : Regions) {
       const auto [First, End] = Overlap(Region, Start, Size);
@@ -310,6 +345,7 @@ public:
   }
 
   void MarkDeferredSharedFile(uint64_t Start, bool MayWrite) {
+    Changed();
     auto& Region = Regions[TopIndex(Start)];
     Region.FileBacked = true;
     Region.MayWrite = MayWrite;
@@ -364,6 +400,7 @@ public:
 
   // A fixed overlay can reuse the same arena reservation with fresh contents.
   void ReplaceSharing(uint64_t Start, size_t Size, bool Shared) {
+    Changed();
     ChangeAttribute(Start, Size, SharedPage, Shared);
     for (auto& Region : Regions) {
       const auto [First, End] = Overlap(Region, Start, Size);
@@ -485,6 +522,7 @@ public:
   // first; NoMemory leaves every page unchanged. Unmapped releases pages and
   // drops fully unmapped owned regions.
   SetStatus SetPages(uint64_t Start, size_t Size, uint8_t Flags, bool OwnedOnly = false) {
+    Changed();
     if (!Size || Start % PageSize || Size % PageSize || Size > UINT64_MAX - Start) return SetStatus::Invalid;
     if (OwnedOnly ? !Owns(Start, Size) : !IsMapped(Start, Size)) return SetStatus::Invalid;
     if (Flags == Unmapped) {
@@ -518,6 +556,7 @@ public:
   }
 
   bool Set(uint64_t Start, size_t Size, uint8_t Flags, bool OwnedOnly = false) {
+    Changed();
     return SetPages(Start, Size, Flags, OwnedOnly) == SetStatus::Ok;
   }
 
@@ -525,6 +564,7 @@ public:
   // (inaccessible and zero on the next commit). Used by MADV_DONTNEED on
   // private anonymous memory and by brk shrinking.
   void Discard(uint64_t Start, size_t Size) {
+    Changed();
     for (auto& Region : Regions) {
       if (!Region.Storage) continue;
       const auto [First, End] = Overlap(Region, Start, Size);
@@ -534,6 +574,7 @@ public:
 
   // Zeroes committed pages of owned memory without changing the table.
   void Zero(uint64_t Start, size_t Size) {
+    Changed();
     for (auto Address = Start & ~(PageSize - 1); Address < Start + Size; Address += PageSize) {
       if (Owns(Address, PageSize)) {
         if (auto* Host = Borrow(Address, PageSize, 0)) std::memset(Host, 0, PageSize);
@@ -543,6 +584,7 @@ public:
 
   // Per-page attributes. Returns the pages that changed.
   size_t ChangeAttribute(uint64_t Start, size_t Size, uint16_t Bit, bool On) {
+    Changed();
     size_t Changed {};
     for (auto& Region : Regions) {
       const auto [First, End] = Overlap(Region, Start, Size);
@@ -584,6 +626,7 @@ public:
   // the result. Shared and file-backed mappings shrink in place only.
   RemapStatus Remap(uint64_t OldStart, size_t OldSize, size_t NewSize, bool MayMove, bool DontUnmap,
                     std::optional<uint64_t> FixedStart, uint64_t& NewAddress) {
+    Changed();
     const auto Run = Query(OldStart);
     if (!OldSize || OldStart % PageSize || OldSize % PageSize || OldSize > UINT64_MAX - OldStart || !Run.Size ||
         Run.Start > OldStart || Run.Start + Run.Size < OldStart + OldSize) {
@@ -765,6 +808,7 @@ public:
   // WIPEONFORK pages read zero, and nothing is locked. Take it after
   // SavePrivatePages so the child's saved copy exists.
   GuestAddressSpace ForkChild() const {
+    Changed();
     GuestAddressSpace Child = *this;
     for (auto& Region : Child.Regions) {
       for (auto& Byte : Region.Pages) {
@@ -869,6 +913,7 @@ public:
   // process switches so fork retains virtual addresses and independent data.
   // Pages that are not committed hold nothing and are skipped.
   bool SavePrivatePages(bool (*Validate)(uint64_t, size_t) = nullptr) {
+    Changed();
     std::vector<SavedRange> New;
     for (const auto& Region : Regions) {
       const auto NeedsSave = [&](size_t Page) {
@@ -897,6 +942,7 @@ public:
   }
 
   void RestorePrivatePages() const {
+    Changed();
     for (const auto& Range : Saved) {
       if (!Range.Translated) {
         std::memcpy(reinterpret_cast<void*>(Range.Start), Range.Bytes.get(), Range.Size);
@@ -915,6 +961,9 @@ public:
   static constexpr size_t RoundUp(size_t Size) { return (Size + PageSize - 1) & ~(PageSize - 1); }
 
 private:
+  static void Changed() { Generation.fetch_add(1, std::memory_order_release); }
+  static inline std::atomic<uint64_t> Generation {1};
+
   uint64_t OverlappingRegionEnd(uint64_t Address, size_t Size) const {
     uint64_t End = 0;
     for (const auto& Region : Regions) {

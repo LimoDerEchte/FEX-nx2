@@ -41,7 +41,19 @@ enum class RelocationTypes : uint32_t {
   // Patchable guest CRC
   // Aligned to struct RelocGuestPatchableData
   RELOC_GUEST_PATCHABLE_CRC_MOVE,
+
+#ifdef __SWITCH2__
+  // A block exit's link slot (JIT.cpp, Switch 2 block linking): 8 bytes the owning code buffer fills in with the
+  // address of a fresh writable slot when it publishes the block. Only stored in packed disk cache blobs.
+  RELOC_SWITCH2_LINK_SLOT = 0xF0,
+#endif
 };
+
+// IR PatchableGuestData: set in SiteSize when the guest field is zero-extended, not sign-extended.
+constexpr uint64_t PatchableGuestDataZeroExtend = 0x100;
+
+// RELOC_GUEST_RIP_MOVE: set in RegisterIndex when the register gets only the low 32 bits of the address.
+constexpr uint8_t RelocGuestRIPMoveTruncate32 = 0x80;
 
 struct FEX_PACKED RelocationHeader final {
   // Offset to the relocated host code data
@@ -96,7 +108,11 @@ struct RelocGuestPatchableData final {
 
   uint8_t ValueSize;
 
-  char Pad[2];
+  // RELOC_GUEST_PATCHABLE_DATA_MOVE: the guest value is zero-extended to 64 bits, not sign-extended (for example
+  // `mov $0xffffffff, %eax`). The JIT's constant depends on the instruction, so the relocation records which.
+  uint8_t ZeroExtend;
+
+  char Pad[1];
 
   uint64_t SiteAddress;
 

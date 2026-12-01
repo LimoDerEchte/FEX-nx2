@@ -248,7 +248,7 @@ Source/Switch2/
     runtime/memory/   GuestAddressSpace, GuestArena, GuestMemoryFile
     runtime/ipc/      GuestFutex, GuestEpoll, GuestEventFd, GuestSysvIpc, GuestMqueue, GuestSocket, GuestInet
     runtime/          GuestRuntime.*, GuestElf.*, GuestLogBuffer, GuestFtp, GuestVideo
-  host/         HostArena.cpp, HostDiskCache.cpp, HostMemory.cpp, HostNet.cpp/.h
+  host/         HostArena.cpp, HostMemory.cpp, HostNet.cpp/.h
   probes/       JitProbe.cpp, BindProbe.cpp, Milestone3Probe.cpp, UiProbe.cpp, HelloGuest.S/.ld (all EXPERIMENT probes)
   demos/        Dynamic/, Graphics/, Maze/, SDL2/ (unchanged contents)
   tests/unit/   the host unit tests (`*Test.cpp`, FtpServerHost.cpp, FtpTest.py)

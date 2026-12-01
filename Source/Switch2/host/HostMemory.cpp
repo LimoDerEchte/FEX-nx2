@@ -25,7 +25,10 @@ void* VirtualAlloc(size_t Size, bool Execute, bool Commit) {
   return VirtualAlloc(nullptr, Size, Execute, Commit);
 }
 
-void* VirtualAlloc(void* Base, size_t Size, bool Execute, bool) {
+// Commit false reserves memory without committing contents, as on Windows: Horizon has no lazily zeroed pages, so
+// the memory is not cleared and the caller zeroes what it uses before reading it. Only FEXCore's LookupCache asks for
+// that; it took 5.5 MiB of memset per guest thread (M8 Perf 4).
+void* VirtualAlloc(void* Base, size_t Size, bool Execute, bool Commit) {
   if (Base || Execute || !Size) {
     return nullptr;
   }
@@ -36,7 +39,7 @@ void* VirtualAlloc(void* Base, size_t Size, bool Execute, bool) {
   }
   const size_t RoundedSize = AlignUp(Size, PageSize);
   void* Ptr = std::aligned_alloc(PageSize, RoundedSize);
-  if (Ptr) {
+  if (Ptr && Commit) {
     std::memset(Ptr, 0, RoundedSize);
   }
   return Ptr;
