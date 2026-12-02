@@ -98,20 +98,7 @@ void Arm64JITCore::EmitGuestMemoryFailure() {
     EmitSynchronousFaultExit();
     return;
   }
-  if (CTX->HostFeatures.ProcessFeatures.SupportsFaultFreeSynchronousFaults) {
-    ldr(TMP1, STATE, offsetof(Core::CpuStateFrame, Pointers.GuestSignal_SynchronousFault));
-  } else {
-    ldrb(TMP1, STATE, offsetof(Core::CpuStateFrame, SynchronousFaultData.Signal));
-    sub(ARMEmitter::Size::i32Bit, TMP1, TMP1, Core::FAULT_SIGILL);
-    ARMEmitter::ForwardLabel PageFault;
-    ARMEmitter::ForwardLabel Dispatch;
-    cbnz_OrRestart(ARMEmitter::Size::i32Bit, TMP1, &PageFault);
-    ldr(TMP1, STATE, offsetof(Core::CpuStateFrame, Pointers.GuestSignal_SIGILL));
-    b_OrRestart(&Dispatch);
-    BindOrRestart(&PageFault);
-    ldr(TMP1, STATE, offsetof(Core::CpuStateFrame, Pointers.GuestSignal_SIGSEGV));
-    BindOrRestart(&Dispatch);
-  }
+  ldr(TMP1, STATE, offsetof(Core::CpuStateFrame, Pointers.GuestSignal_SynchronousFault));
   br(TMP1);
 }
 

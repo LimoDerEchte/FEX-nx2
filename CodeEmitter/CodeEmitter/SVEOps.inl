@@ -143,9 +143,11 @@ public:
     SVEPermute(0b011, size, zm, zn, zd);
   }
   void trn1(SubRegSize size, ZRegister zd, ZRegister zn, ZRegister zm) {
+    LOGMAN_THROW_A_FMT(size != SubRegSize::i128Bit, "Can't use 128-bit size (vixl limitation)");
     SVEPermute(0b100, size, zm, zn, zd);
   }
   void trn2(SubRegSize size, ZRegister zd, ZRegister zn, ZRegister zm) {
+    LOGMAN_THROW_A_FMT(size != SubRegSize::i128Bit, "Can't use 128-bit size (vixl limitation)");
     SVEPermute(0b101, size, zm, zn, zd);
   }
 
@@ -1598,11 +1600,19 @@ public:
   }
 
   // SVE integer dot product (unpredicated)
-  void sdot(SubRegSize size, ZRegister zda, ZRegister zn, ZRegister zm) {
-    SVEIntegerDotProduct(0b0000, size, zda, zn, zm, Rotation::ROTATE_0);
+  void sdot(SubRegSize vecsize, SubRegSize elemsize, ZRegister zda, ZRegister zn, ZRegister zm) {
+    if (vecsize == SubRegSize::i32Bit && elemsize == SubRegSize::i16Bit) {
+      SVETwoWayDotProduct(vecsize, zda, zn, zm, Rotation::ROTATE_180);
+    } else {
+      SVEIntegerDotProduct(0b0000, vecsize, zda, zn, zm, Rotation::ROTATE_0);
+    }
   }
-  void udot(SubRegSize size, ZRegister zda, ZRegister zn, ZRegister zm) {
-    SVEIntegerDotProduct(0b0000, size, zda, zn, zm, Rotation::ROTATE_90);
+  void udot(SubRegSize vecsize, SubRegSize elemsize, ZRegister zda, ZRegister zn, ZRegister zm) {
+    if (vecsize == SubRegSize::i32Bit && elemsize == SubRegSize::i16Bit) {
+      SVETwoWayDotProduct(vecsize, zda, zn, zm, Rotation::ROTATE_270);
+    } else {
+      SVEIntegerDotProduct(0b0000, vecsize, zda, zn, zm, Rotation::ROTATE_90);
+    }
   }
 
   // SVE2 saturating multiply-add interleaved long
@@ -3532,10 +3542,15 @@ private:
 
   // SVE permute vector elements
   void SVEPermute(uint32_t opc, SubRegSize size, ZRegister zm, ZRegister zn, ZRegister zd) {
-    LOGMAN_THROW_A_FMT(size != SubRegSize::i128Bit, "Can't use 128-bit size");
+    uint32_t Instr = 0b0000'0101'0010'0000'0000'0000'0000'0000;
 
-    uint32_t Instr = 0b0000'0101'0010'0000'0110'0000'0000'0000;
-    Instr |= FEXCore::ToUnderlying(size) << 22;
+    if (size == SubRegSize::i128Bit) {
+      Instr |= (1U << 23);
+    } else {
+      opc |= 0b11'000U;
+      Instr |= FEXCore::ToUnderlying(size) << 22;
+    }
+
     Instr |= zm.Idx() << 16;
     Instr |= opc << 10;
     Instr |= zn.Idx() << 5;
@@ -5029,8 +5044,9 @@ private:
   }
 
   void SVEIntegerDotProduct(uint32_t op, SubRegSize size, ZRegister zda, ZRegister zn, ZRegister zm, Rotation rot) {
-    LOGMAN_THROW_A_FMT(size == SubRegSize::i32Bit || size == SubRegSize::i64Bit, "Dot product must only use 32-bit or 64-bit element "
-                                                                                 "sizes");
+    LOGMAN_THROW_A_FMT(size == SubRegSize::i32Bit || size == SubRegSize::i32Bit || size == SubRegSize::i64Bit, "Dot product must only use "
+                                                                                                               "16-bit, 32-bit, or 64-bit "
+                                                                                                               "element sizes");
     SVEIntegerComplexMulAdd(op, size, zda, zn, zm, rot);
   }
 
@@ -5046,6 +5062,20 @@ private:
 
   void SVE2IntegerMulAddLong(uint32_t op0, SubRegSize size, ZRegister zda, ZRegister zn, ZRegister zm) {
     SVE2SaturatingMulAddInterleaved(op0, size, zda, zn, zm);
+  }
+
+  void SVETwoWayDotProduct(SubRegSize size, ZRegister zda, ZRegister zn, ZRegister zm, Rotation rot) {
+    LOGMAN_THROW_A_FMT(size == SubRegSize::i32Bit, "Must use 32-bit element size");
+    LOGMAN_THROW_A_FMT(rot >= Rotation::ROTATE_180, "Must use rotation of 180 or 270");
+
+    const uint32_t SanitizedRot = rot == Rotation::ROTATE_180 ? 0 : 1;
+
+    uint32_t Instr = 0b0100'0100'0000'0000'1100'1100'0000'0000;
+    Instr |= zm.Idx() << 16;
+    Instr |= SanitizedRot << 10;
+    Instr |= zn.Idx() << 5;
+    Instr |= zda.Idx();
+    dc32(Instr);
   }
 
   void SVE2WideningIntegerArithmetic(uint32_t op, uint32_t SUT, SubRegSize size, ZRegister zd, ZRegister zn, ZRegister zm) {

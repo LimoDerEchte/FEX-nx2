@@ -789,7 +789,6 @@ if (BUILD_THUNKS)
     CODE "
       execute_process(COMMAND ${CMAKE_COMMAND} --build . --target install
         WORKING_DIRECTORY ${CMAKE_BINARY_DIR}/Guest)"
-    DEPENDS guest-libs
     COMPONENT Runtime)
 
   install(
@@ -797,7 +796,6 @@ if (BUILD_THUNKS)
     CODE "
       execute_process(COMMAND ${CMAKE_COMMAND} --build . --target install
         WORKING_DIRECTORY ${CMAKE_BINARY_DIR}/Guest_32)"
-    DEPENDS guest-libs-32
     COMPONENT Runtime)
 
   add_custom_target(uninstall_guest-libs
@@ -812,6 +810,13 @@ if (BUILD_THUNKS)
   add_dependencies(uninstall uninstall_guest-libs-32)
 endif()
 
-if (NOT MINGW AND BUILD_STEAM_SUPPORT)
-  add_subdirectory(Source/Steam/)
+if (BUILD_STEAM_SUPPORT)
+  if (NOT MINGW)
+    add_subdirectory(Source/Steam/)
+  endif()
+
+  # AppConfig shared between Linux and Mingw steam.
+  # Captures the edge-case of running Proton x86 under FEX.
+  # If necessary this can be split between 'common', 'Linux', 'Proton'.
+  add_subdirectory(Source/Steam/AppConfig/)
 endif()
