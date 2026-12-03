@@ -81,6 +81,7 @@ $end_info$
 
 #ifdef __SWITCH2__
 #include <FEXCore/Utils/Switch2/GuestTrace.h>
+#include <FEXCore/Utils/Switch2/CompileStack.h>
 #endif
 
 namespace FEXCore::Context {
@@ -89,10 +90,14 @@ ContextImpl::ContextImpl(const FEXCore::HostFeatures& Features, std::shared_ptr<
   , GuestMemory {std::move(Memory)}
   , CPUID {this}
   , CodeCache {*this} {
+#ifndef __SWITCH2__
   if (!Config.Is64BitMode()) {
     // When operating in 32-bit mode, the virtual memory we care about is only the lower 32-bits.
     Config.VirtualMemSize = 1ULL << 32;
   }
+#endif
+  // Switch 2 keeps its 256 MiB indexing window for 32-bit guests too (full RIP comparisons disambiguate aliases):
+  // a 4 GiB window would cost an 8 MiB page table per guest thread (Context.h, VirtualMemSize).
 
   if (Config.BlockJITNaming() || Config.GlobalJITNaming() || Config.LibraryJITNaming()) {
     // Only initialize symbols file if enabled. Ensures we don't pollute /tmp with empty files.
@@ -585,7 +590,7 @@ ContextImpl::GenerateIR(FEXCore::Core::InternalThreadState* Thread, uint64_t Gue
     const auto GPRSize = Thread->OpDispatcher->GetGPROpSize();
 
 #ifdef ZYDIS_DISASSEMBLER
-    const auto ZydisMachineMode = Config.Is64BitMode ? ZYDIS_MACHINE_MODE_LONG_64 : ZYDIS_MACHINE_MODE_LEGACY_32;
+    const auto ZydisMachineMode = BlockInfo->Is64BitMode ? ZYDIS_MACHINE_MODE_LONG_64 : ZYDIS_MACHINE_MODE_LEGACY_32;
     if (FEXCore::Config::Get_X86DISASSEMBLE()) {
       const uint64_t DecodedMin = Thread->FrontendDecoder->DecodedMinAddress;
       const uint64_t DecodedMax = Thread->FrontendDecoder->DecodedMaxAddress;
@@ -813,6 +818,7 @@ ContextImpl::GenerateIR(FEXCore::Core::InternalThreadState* Thread, uint64_t Gue
   }
 
   // Run the passmanager over the IR from the dispatcher
+  Thread->PassManager->SetGuestGPRSize(Thread->OpDispatcher->GetGPROpSize());
   Thread->PassManager->Run(IREmitter);
 
   // Debug
@@ -902,6 +908,24 @@ ContextImpl::CompileCodeResult ContextImpl::CompileCode(FEXCore::Core::InternalT
 }
 
 uintptr_t ContextImpl::CompileBlock(FEXCore::Core::CpuStateFrame* Frame, uint64_t GuestRIP, uint64_t MaxInst) {
+#ifdef __SWITCH2__
+  // Guest threads have small host stacks on Switch 2; translation runs on a pooled large stack.
+  if (!FEXCore::Switch2::OnCompileStack()) {
+    struct Call {
+      ContextImpl* Self;
+      FEXCore::Core::CpuStateFrame* Frame;
+      uint64_t GuestRIP, MaxInst;
+      uintptr_t Result;
+    } Args {this, Frame, GuestRIP, MaxInst, 0};
+    FEXCore::Switch2::RunOnCompileStack(
+      [](void* Pointer) {
+        auto& A = *static_cast<Call*>(Pointer);
+        A.Result = A.Self->CompileBlock(A.Frame, A.GuestRIP, A.MaxInst);
+      },
+      &Args);
+    return Args.Result;
+  }
+#endif
   if constexpr (BLOCK_DEBUGGING) {
     // Block debugging logic is hand-written and needs to be handled with care.
     // Force MaxInst to only be one in this case.

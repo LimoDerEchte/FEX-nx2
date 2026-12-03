@@ -592,11 +592,16 @@ namespace DiskCache {
       return std::nullopt;
     }
     DISKCACHE_TRACE("Cache lookup", GuestRIP, 0);
+    // The same bytes mean different code in a 32-bit and a 64-bit code segment (`ret` pops 4 or 8 bytes), so the mode
+    // the block runs in is part of every key.
+    auto& State = Thread->CurrentFrame->State;
+    const uint8_t Is64BitCode = Core::CPUState::GetSegmentFromIndex(State, State.cs_idx)->L;
     if (Region && Region->FileStartVA) {
       struct __attribute__((packed)) {
         uint64_t GuestOffset;
         uint64_t FileId;
-      } FileBackedKey = {GuestRIP - Region->FileStartVA, Region->FileInfo.FileId};
+        uint8_t Is64BitCode;
+      } FileBackedKey = {GuestRIP - Region->FileStartVA, Region->FileInfo.FileId, Is64BitCode};
       GuestCodeKey = XXH3_64bits(&FileBackedKey, sizeof(FileBackedKey));
     } else {
       if (!AnonCaching) {
@@ -608,6 +613,7 @@ namespace DiskCache {
 
       XXH3_state_t HashState;
       XXH3_64bits_reset(&HashState);
+      XXH3_64bits_update(&HashState, &Is64BitCode, sizeof(Is64BitCode));
       fextl::vector<uint8_t> Bytes;
       const auto HashGuest = [&](uint64_t Address, uint64_t Size) {
         Bytes.resize(Size);

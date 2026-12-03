@@ -1663,6 +1663,11 @@ void OpDispatchBuilder::AVX128_MASKMOV(OpcodeArgs) {
   // RDI source (DS prefix by default)
   auto MemDest = MakeSegmentAddress(X86State::REG_RDI, Op->Flags, X86Tables::DecodeFlags::FLAG_DS_PREFIX);
 
+  if (CTX->GuestMemory) {
+    _VStoreVectorMasked(Size, OpSize::i8Bit, MaskSrc.Low, VectorSrc.Low, MemDest, Invalid(), MemOffsetType::SXTX, 1);
+    return;
+  }
+
   Ref XMMReg = _LoadMemFPR(Size, MemDest, OpSize::i8Bit);
 
   // If the Mask element high bit is set then overwrite the element with the source, else keep the memory variant
@@ -2225,6 +2230,67 @@ void OpDispatchBuilder::AVX128_VPGATHER(OpcodeArgs, OpSize AddrElementSize) {
   const size_t NumDataElements = IR::NumElements(Size, ElementLoadSize);
   const size_t NumAddrElementBytes = std::min<size_t>(IR::OpSizeToSize(Size), (NumDataElements * IR::OpSizeToSize(AddrElementSize)));
   const bool NeedsHighAddrBytes = NumAddrElementBytes > IR::OpSizeToSize(OpSize::i128Bit);
+
+  if (CTX->GuestMemory) {
+    const auto DestReg = Op->Dest.Data.GPR.GPR - X86State::REG_XMM_0;
+    const auto MaskReg = Op->Src[1].Data.GPR.GPR - X86State::REG_XMM_0;
+    const auto IndexReg = Op->Src[0].Data.SIB.Index - X86State::REG_XMM_0;
+    if (DestReg == MaskReg || DestReg == IndexReg || MaskReg == IndexReg) {
+      UnimplementedOp(Op);
+      return;
+    }
+    const auto Zero = LoadZeroVector(OpSize::i128Bit);
+    const auto Lanes = std::min<size_t>(NumDataElements, IR::NumElements(Size, AddrElementSize));
+    const auto DataPerHalf = IR::NumElements(OpSize::i128Bit, ElementLoadSize);
+    const auto IndexPerHalf = IR::NumElements(OpSize::i128Bit, AddrElementSize);
+    for (size_t Half = 0; Half < 2; ++Half) {
+      Ref Mask = _VCMPLTZ(OpSize::i128Bit, ElementLoadSize, AVX128_LoadXMMRegister(MaskReg, Half));
+      if (Half * DataPerHalf >= Lanes) {
+        AVX128_StoreXMMRegister(DestReg, Zero, Half);
+        Mask = Zero;
+      } else if (Lanes < (Half + 1) * DataPerHalf) {
+        auto Dest = AVX128_LoadXMMRegister(DestReg, Half);
+        for (size_t Lane = Lanes % DataPerHalf; Lane < DataPerHalf; ++Lane) {
+          Dest = _VInsGPR(OpSize::i128Bit, ElementLoadSize, Lane, Dest, Constant(0));
+          Mask = _VInsGPR(OpSize::i128Bit, ElementLoadSize, Lane, Mask, Constant(0));
+        }
+        AVX128_StoreXMMRegister(DestReg, Dest, Half);
+      }
+      AVX128_StoreXMMRegister(MaskReg, Mask, Half);
+    }
+
+    // Commit each successful lane before the next faultable load so sigreturn can restart the gather.
+    for (size_t Lane = 0; Lane < Lanes; ++Lane) {
+      const auto InHigh = Lane >= DataPerHalf;
+      const auto DataIndex = Lane % DataPerHalf;
+      auto Mask = AVX128_LoadXMMRegister(MaskReg, InHigh);
+      auto MaskBits = _VExtractToGPR(OpSize::i128Bit, ElementLoadSize, Mask, DataIndex);
+      auto Load = CreateNewCodeBlockAfter(GetCurrentBlock());
+      auto Next = CreateNewCodeBlockAfter(Load);
+      CondJump(MaskBits, Constant(0), Load, Next, CondClass::NEQ, ElementLoadSize);
+
+      SetCurrentCodeBlock(Load);
+      StartNewBlock();
+      const auto VSIB = AVX128_LoadVSIB(Op, Op->Src[0], Op->Flags, NeedsHighAddrBytes);
+      Ref Index = _VExtractToGPR(OpSize::i128Bit, AddrElementSize, Lane >= IndexPerHalf ? VSIB.High : VSIB.Low, Lane % IndexPerHalf);
+      if (AddrElementSize == OpSize::i32Bit) Index = _Sbfe(OpSize::i64Bit, 32, 0, Index);
+      Ref Address = _Lshl(OpSize::i64Bit, Index, Constant(FEXCore::ilog2(VSIB.Scale)));
+      if (VSIB.BaseAddr) Address = Add(OpSize::i64Bit, Address, VSIB.BaseAddr);
+      if (VSIB.Displacement) Address = Add(OpSize::i64Bit, Address, VSIB.Displacement);
+      const auto AddressSize = Op->Flags & X86Tables::DecodeFlags::FLAG_ADDRESS_SIZE ? GetGPROpSize() >> 1 : GetGPROpSize();
+      if (AddressSize != OpSize::i64Bit) Address = _Bfe(OpSize::i64Bit, IR::OpSizeAsBits(AddressSize), 0, Address);
+      if (auto Segment = GetSegment(Op->Flags)) Address = Add(GetGPROpSize(), Address, Segment);
+      auto Value = _LoadMemGPR(ElementLoadSize, Address);
+      auto Dest = AVX128_LoadXMMRegister(DestReg, InHigh);
+      Mask = AVX128_LoadXMMRegister(MaskReg, InHigh);
+      AVX128_StoreXMMRegister(DestReg, _VInsGPR(OpSize::i128Bit, ElementLoadSize, DataIndex, Dest, Value), InHigh);
+      AVX128_StoreXMMRegister(MaskReg, _VInsGPR(OpSize::i128Bit, ElementLoadSize, DataIndex, Mask, Constant(0)), InHigh);
+      Jump(Next);
+      SetCurrentCodeBlock(Next);
+      StartNewBlock();
+    }
+    return;
+  }
 
   auto Dest = AVX128_LoadSource_WithOpSize(Op, Op->Dest, Op->Flags, !Is128Bit);
   auto VSIB = AVX128_LoadVSIB(Op, Op->Src[0], Op->Flags, NeedsHighAddrBytes);

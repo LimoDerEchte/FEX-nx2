@@ -1,8 +1,22 @@
 # Milestone 9: 32-bit guests
 
-Status: moved out of M8 on 2026-12-01 (user decision: M8 is performance only, Perf 0-5; 32-bit
-guests follow as M9; graphics acceleration becomes M10). Tasks 1-5 are unchanged from the M8
-plan reviewed with the user on 2026-11-30; review this plan with the user again before Task 1.
+Status: in progress. Reviewed with the user 2026-12-01 (after M8, 3b06c1ccb); decisions 1 and 2 changed
+2026-12-02 (below). Upstream FEX merged as 237891a57; FEXCore mixed-mode changes done (Task 1 findings).
+
+Review decisions (2026-12-01, updated 2026-12-02):
+
+1. Mixed 32/64-bit code in one process is part of M9 (user, 2026-12-02): the current Steam client is a
+   64-bit binary that runs 32-bit helpers, and Wine's WoW64 mode switches code segments in one
+   process. Separate 32-bit processes and mixed processes use the same FEXCore path (Task 1
+   findings), so Task 6 is a regular task.
+2. Upstream FEX is merged first (237891a57, upstream 42b6753a2: int 0x81, WOW64 syscall zero
+   extension, 32-bit AVX, fault-free synchronous signals). Upstream's i386 syscall layer
+   (`Source/Tools/LinuxEmulation/LinuxSyscalls/x32`, its `Types.h` layouts and translation logic) is
+   ported into `GuestCompat32.h` in front of our own handlers, following the changes our 64-bit
+   handlers made against upstream (checked guest memory, the runtime lock, namespaces, the inode
+   store); it is not linked.
+3. The i386 architecture and packages are always installed by the RootFS setup.
+4. Acceptance: suites and the i386 tools only; real 32-bit programs (Wine, games) come with M10.
 The Steam client check stays with graphics (M10). Every change keeps the performance gate of M8
 (no regression on the `docs/perf` probes).
 
@@ -37,9 +51,9 @@ Today the runtime forces 64-bit mode (`GuestRuntime.cpp`:
 
 - Follow `AGENTS.md` (real semantics, root causes, no commits by task
   agents, separate host, native and console evidence).
-- Until Task 0 lands, one host thread runs all guest threads
-  cooperatively; never block it. After Task 0, each guest thread runs on
-  its own host thread (Task 0 rules). Validate every guest memory access.
+- Each guest thread runs on its own host thread (multithreading milestone,
+  b588df4c3); syscall handlers run under the runtime lock as today.
+  Validate every guest memory access.
 - A 32-bit process's memory lies below 4 GiB of guest address space and
   must come from the guest arena (`GuestArena.h`); 64-bit processes are
   unchanged.
@@ -108,13 +122,39 @@ the host scheduler), with Linux semantics unchanged.
 
 ### Task 1: feasibility and 32-bit process start
 
-- Establish what this FEXCore checkout supports for 32-bit guests: a
-  context with `Is64BitMode` false, 32-bit decoding and the syscall entry
-  paths (`int 0x80`, `sysenter`, `syscall` in compatibility mode), and
-  whether 32-bit and 64-bit code can share one process (far jumps between
-  code segments 0x23 and 0x33, which Wine's new WoW64 mode uses). Write
-  the findings into the plan before changing code; if mixed-mode is not
-  supported, record it as a deliberate difference.
+Findings (orchestrator, 2026-12-02):
+
+- FEXCore decodes every block in the mode of the thread's current code segment
+  (`Frontend.cpp`: `BlockInfo.Is64BitMode = CSSegment->L`), and the opcode dispatcher, address
+  sizes, far `jmp`/`call`/`ret` (which load `cs_idx`) and `iret` already follow the block's mode.
+  Only two asserts ("operating mode does not change at runtime") forbade a switch; they now only
+  reject 64-bit code in a context configured for 32-bit mode.
+- The global `Config.Is64BitMode` stays 1 on Switch 2. It selects the x64 register maps (a superset:
+  32-bit blocks leave r8-r15 alone), the 64-bit address range and 16 XMM registers, all valid for
+  32-bit blocks. Every guest process shares that global configuration, so a 32-bit process and a
+  mixed process take the same path.
+- Per-block now: the x87 stack pass's address size (`PassManager::SetGuestGPRSize`), the Zydis
+  disassembly mode, and the code cache key (`DiskCache::Lookup` hashes the code-segment mode with
+  the guest bytes: `C3` pops 4 or 8 bytes). `FormatVersion` 54.
+- Syscall ABI: `int 0x80` from 64-bit code was refused; it is now a syscall that stores
+  `CPUState::SyscallEntry = 1` (`syscall` stores 0; 64-bit blocks only, one `strb`). The runtime
+  uses the i386 table when CS is a 32-bit segment or `SyscallEntry` is 1, as Linux does.
+- `sysenter` has no dispatch entry (SIGILL); the 32-bit vDSO's `__kernel_vsyscall` uses
+  `int 0x80`, so i386 glibc never executes it. `syscall` in a 32-bit code segment (AMD only) is
+  treated as `int 0x80`.
+- Known difference: the in-memory block lookup is keyed by address only, so one address
+  executed in both modes runs the first mode's translation. Real programs keep 32-bit and 64-bit
+  code at different addresses; recorded in `Compat32Inventory.md`.
+- Selectors as Linux: 0x33 (GDT 6, 64-bit code), 0x23 (GDT 4, 32-bit code), 0x2b (GDT 5, data);
+  TLS entries 12-14. The runtime used 0x30 so far.
+
+Runtime part:
+
+- GDT entries and selectors as Linux (0x33, 0x23, 0x2b) for every process; `cs` and the data
+  selectors read by `mov` hold the Linux values.
+- Syscall routing: `HandleSyscall` picks the i386 table from the code segment and
+  `SyscallEntry`; a `GuestCompat32.h` skeleton with the i386 number map and `exit`/`exit_group`,
+  so a static i386 program can run to its exit status. `Compat32Inventory.md` created.
 - ELF32 loading (`GuestElf.cpp`): `ld-linux.so.2` interpreter, PT_LOAD
   below 4 GiB, 32-bit auxv, stack layout and the 32-bit vDSO entry or
   AT_SYSINFO handling.
@@ -162,11 +202,55 @@ the host scheduler), with Linux semantics unchanged.
 
 ### Task 5: i386 rootfs
 
-- `FetchDebian.py`, `StageDebian.py` and the console rootfs setup
-  (`GuestRootfsSetup.h`) add the i386 architecture (dpkg
-  `--add-architecture i386` state) and install `libc6:i386` and the i386
-  packages the test suite needs, alongside the 64-bit ones.
-- `make check-rootfs-setup` covers the i386 packages.
+- The installer runs guest dpkg and APT as root before writing the completion
+  marker, including with optional extras disabled. dpkg writes the foreign
+  architecture and APT fetches i386 indexes and resolves matching library
+  versions for both architectures. Existing installations can run the
+  same commands in place in the launcher shell.
+- `make check-rootfs-install` verifies command ordering, the package list and
+  cleanup on an index refresh failure. Ubuntu dpkg and APT also produced the
+  expected architecture file and i386 index URLs in a native scratch test.
+- `make debian-sysroot-i386` fetches the Debian tool packages.
+  `make stage-compat32-acceptance` stages the tools, static launcher, script,
+  suite and UID/GID sidecars under `sd/fex/games`. Run this after
+  `filesystem-runtime` when regenerating the full games tree.
+- `make check-compat32-acceptance-native` runs the same script with Debian's
+  i386 loader and library path. Download, native execution and console
+  acceptance are pending. See `.superpowers/sdd/m9-task5-report.md`.
+
+### Task 6: mixed 32/64-bit processes
+
+- Far calls, jumps and returns between code segments 0x23 and 0x33 in one
+  process; the 32-bit syscall entry from a 64-bit process (`int 0x80`)
+  uses the i386 table.
+- A Compat32Suite case switching modes in both directions (64-bit program far-calls 32-bit code
+  below 4 GiB that makes an `int 0x80` syscall and returns with `lret`), and a 64-bit program
+  that runs a 32-bit helper with `execve` (the Steam client pattern).
+
+### Task 7: AVX and AVX2 (user, 2026-12-02; before the M10 Steam work)
+
+Upstream FEX offers AVX/AVX2 on every ARM64 Linux host through its AVX128 path (NEON, each 256-bit
+operation split into two 128-bit halves); `ConsoleHostFeatures` never set `SupportsAVXInst`, so the
+guest CPUID hides AVX and the decoder has no VEX table. The Steam runtime, many games and
+x86-64-v3 distribution builds expect AVX/AVX2.
+
+- Enabled the AVX128 NEON decoder and dispatcher for both code segments. CPUID advertises
+  AVX, AVX2, FMA, F16C, BMI1/2, XSAVE, XSAVEOPT and XSAVEC. Guest XCR0 enables x87, SSE and AVX.
+- Checked guest vector accesses use transfers of at most 16 bytes. Masked moves skip inactive
+  lanes. Gathers commit each successful lane and clear its mask before the next faultable load.
+- XSAVE uses the 832-byte standard layout. XSAVEC writes the compacted header and XRSTOR
+  honors the requested and present bits for both formats. FXSAVE and FXRSTOR cover only legacy
+  state. The signal frame exposes the aligned XSAVE image, including both Linux magic values,
+  for x86-64 RT and i386 RT and non-RT delivery. Sigreturn reads the guest frame.
+- Native x86-64 passed `avx-suite` at 18/0/0. The i386 variant built, but this sandbox
+  blocks i386 syscalls. The normal launcher artifact and test ELFs are ready for console validation.
+- On the console, run `avx-suite.elf` and `avx-suite32.elf` as UID/GID 1000. Expect
+  18/0/0 and 19/0/0 respectively, with exit 42 and matching Final Pass Suite totals.
+  Run `perf-suite-avx.elf` with Debian glibc lazy binding enabled and expect three PERF
+  records for 1 MiB memcpy, 1 MiB strlen and dependent YMM arithmetic.
+- Run the full `perf-suite` and `perf-workloads` before and after the AVX change on the console.
+  Report measurements before changing glibc's function selection. Artifact paths and verification
+  are in `.superpowers/sdd/m9-task7-report.md`.
 
 ## Test suite and acceptance (orchestrator)
 

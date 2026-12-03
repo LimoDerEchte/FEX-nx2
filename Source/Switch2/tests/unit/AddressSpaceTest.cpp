@@ -230,6 +230,20 @@ static void CheckGuestMemory(GuestArena& Arena) {
   assert(Memory.AccessData(Low, Bytes, true).Status == Fault::None);
   assert(Mm->Set(Low, PageSize, Mm->Unmapped, true));
   assert(Memory.AccessData(Low, Bytes, false).Status == Fault::Unmapped);
+  // An i386 process maps top-down below the mmap base (M9 Task 1): the highest free interval, below what is mapped.
+  constexpr uint64_t Top = 0xf7ffe000;
+  const auto First32 = Mm->AllocateBelow(3 * PageSize, PF_R | PF_W, false, Top);
+  assert(First32 == Top - 3 * PageSize);
+  const auto Second32 = Mm->AllocateBelow(PageSize, PF_R | PF_W, false, Top);
+  assert(Second32 == First32 - PageSize && Mm->FindFreeBelow(PageSize, Top) == Second32 - PageSize);
+  assert(Mm->Borrow(First32, 3 * PageSize, PF_W) && Mm->Borrow(First32, 3 * PageSize, PF_W) != reinterpret_cast<uint8_t*>(First32));
+  Bytes = {7, 8};
+  assert(Memory.AccessData(First32 + PageSize, Bytes, true).Status == Fault::None);
+  assert(Mm->Set(First32, 3 * PageSize, Mm->Unmapped, true));
+  assert(Mm->FindFreeBelow(3 * PageSize, Top) == Top - 3 * PageSize); // freed: the same place again
+  assert(!Mm->FindFreeBelow(PageSize, Top, Top - PageSize + 1)); // the floor is above the only candidate
+  assert(!Mm->FindFreeBelow(Top, Top, 0x10000)); // larger than the space above the floor
+  assert(Mm->Set(Second32, PageSize, Mm->Unmapped, true));
   assert(Mm->SavePrivatePages());
   Bytes = {};
   assert(Memory.AccessData(Linked, Bytes, true).Status == Fault::None);
@@ -488,6 +502,26 @@ int main() {
     // The write went to the twin's private copy only.
     assert(Sleeper.CopyFromProcess(S + 3 * PageSize - 2, Buffer, 2, false) == 2 && Buffer[0] == 's');
     assert(Sleeper.CopyFromProcess(S + 3 * PageSize, Buffer, 2, true) == 0);
+  }
+
+  // A compat mapping moves to another guest address backed by the high arena.
+  {
+    GuestAddressSpace Memory {Arena};
+    constexpr uint64_t Ceiling = 0xF7FFE000;
+    const auto Old = Memory.AllocateBelow(PageSize, PF_R | PF_W, false, Ceiling);
+    assert(Old == Ceiling - PageSize);
+    *Memory.Borrow(Old, 1, PF_W) = 42;
+    uint64_t Moved {};
+    using Status = GuestAddressSpace::RemapStatus;
+    assert(Memory.Remap(Old, PageSize, 2 * PageSize, false, false, std::nullopt, Moved, Ceiling) == Status::NoMemory);
+    assert(Memory.Remap(Old, PageSize, 2 * PageSize, true, false, std::nullopt, Moved, Ceiling) == Status::Ok);
+    assert(Moved != Old && Moved + 2 * PageSize <= Ceiling && *Memory.Borrow(Moved, 1, PF_R) == 42);
+    constexpr uint64_t Fixed = 0x60000000;
+    uint64_t Result {};
+    assert(Memory.Remap(Moved, 2 * PageSize, PageSize, true, false, Fixed, Result, Ceiling) == Status::Ok);
+    assert(Result == Fixed && *Memory.Borrow(Fixed, 1, PF_R) == 42);
+    assert(Memory.Remap(Fixed, PageSize, 2 * PageSize, false, false, std::nullopt, Result, Ceiling) == Status::Ok);
+    assert(Result == Fixed && Memory.IsMapped(Fixed + PageSize, PageSize));
   }
 
   // mremap.

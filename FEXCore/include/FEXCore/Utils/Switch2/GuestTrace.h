@@ -6,6 +6,10 @@
 
 namespace FEXCore::Switch2 {
 size_t LiveCodeBufferBytes();
+// Heap held by executable memory (JIT code buffers and dispatchers, with any staging copies).
+size_t LiveCodeHeapBytes();
+// Heap held by all guest lookup caches (L2 page tables, page backing, L1).
+size_t LiveLookupCacheBytes();
 
 using GuestTraceHandler = void (*)(const char* Stage, uint64_t GuestRIP, uint64_t Detail);
 inline GuestTraceHandler TraceHandler {};

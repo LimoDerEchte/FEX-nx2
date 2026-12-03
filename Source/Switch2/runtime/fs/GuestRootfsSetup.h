@@ -426,6 +426,15 @@ inline std::string StatusFile(const std::vector<InstalledPackage>& Packages) {
   return Text;
 }
 
+// These libraries cover the Debian i386 acceptance tools, including ls's
+// ACL and SELinux dependencies. APT resolves their transitive dependencies.
+inline const std::vector<std::string> I386InstallArguments {
+    "DEBIAN_FRONTEND=noninteractive", "/usr/bin/apt-get", "-y", "--no-remove", "--no-install-recommends",
+    "-o", "DPkg::Options::=--force-confold", "install",
+    "libc6:i386", "libgcc-s1:i386", "libstdc++6:i386", "zlib1g:i386", "liblzma5:i386", "libtinfo6:i386",
+    "libacl1:i386", "libattr1:i386", "libgmp10:i386", "libselinux1:i386",
+};
+
 inline constexpr const char* DpkgDirectory = "/var/lib/dpkg";
 inline constexpr const char* DpkgInfo = "/var/lib/dpkg/info";
 

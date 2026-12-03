@@ -150,6 +150,18 @@ int main() {
   Entries = WalkRobustList(Head, Read);
   CHECK(Entries.size() == 2 && Entries[0].WordAddress == 0x2040 && Entries[1].WordAddress == 0x3040);
   Memory[Head + 16] = 0;
+  const std::map<uint64_t, uint64_t> CompatMemory {
+    {Head, 0x2001}, {Head + 4, 0xfffffff8u}, {Head + 8, 0x3000}, {0x2000, Head},
+  };
+  const auto ReadCompat = [&](uint64_t Address, uint64_t& Out) {
+    const auto It = CompatMemory.find(Address);
+    if (It == CompatMemory.end()) return false;
+    Out = It->second;
+    return true;
+  };
+  const auto Compat = WalkRobustList<uint32_t>(Head, ReadCompat);
+  CHECK(Compat.size() == 2 && Compat[0].WordAddress == 0x1ff8 && Compat[0].Pi &&
+        Compat[1].WordAddress == 0x2ff8 && !Compat[1].Pi);
   // Fault on a next pointer stops the walk after the entries already seen.
   Memory.erase(0x3000);
   Entries = WalkRobustList(Head, Read);

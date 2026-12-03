@@ -359,12 +359,15 @@ public:
     (void)Total;
     return nullptr;
   }
-  bool ConfigureExtras(std::string& Detail) override {
-    ConfigureCalled = true;
-    Detail = "test";
-    return true;
+  bool RunSetupCommand(const char* Program, const std::vector<std::string>& Arguments, std::string& Detail) override {
+    auto& Command = SetupCommands.emplace_back(1, Program);
+    Command.insert(Command.end(), Arguments.begin(), Arguments.end());
+    if (SetupCommands.size() != FailSetupCommand) return true;
+    Detail = "test setup command failed";
+    return false;
   }
-  bool ConfigureCalled {};
+  std::vector<std::vector<std::string>> SetupCommands;
+  size_t FailSetupCommand {};
   int64_t Now() override { return 1700000000; }
 };
 
@@ -767,7 +770,27 @@ static int Scenarios(const std::string& Directory) {
     CHECK(Env.Table["/home/fex"].Uid == 1000 && Env.Table["/home/fex"].Gid == 1000);
     // /etc/hosts resolves the runtime's host name (sudo looks it up).
     CHECK(ReadText(Work + "/fex/rootfs/etc/hosts").find("127.0.1.1\tfex-switch2\n") != std::string::npos);
+    const std::vector<std::vector<std::string>> Commands {
+        {"/usr/bin/dpkg", "--add-architecture", "i386"},
+        {"/usr/bin/apt-get", "-o", "APT::Update::Error-Mode=any", "update"},
+        {"/usr/bin/env", "DEBIAN_FRONTEND=noninteractive", "/usr/bin/apt-get", "-y", "--no-remove", "--no-install-recommends",
+         "-o", "DPkg::Options::=--force-confold", "install", "libc6:i386", "libgcc-s1:i386", "libstdc++6:i386", "zlib1g:i386",
+         "liblzma5:i386", "libtinfo6:i386", "libacl1:i386", "libattr1:i386", "libgmp10:i386", "libselinux1:i386"},
+    };
+    CHECK(Env.SetupCommands == Commands);
     std::puts("ok install_full");
+  }
+  // A failed i386 index refresh (no network for a local image) keeps the 64-bit RootFS: the install warns, skips the
+  // i386 library install and still writes the marker.
+  {
+    Clean();
+    TestEnv Env(Work);
+    Fresh(Env);
+    Env.FailSetupCommand = 2;
+    const auto Result = Installer(Env, SpecFor(Image), {false, false}).Run();
+    CHECK(Result.Ok && Result.Warning.find("i386 libraries not installed") != std::string::npos);
+    CHECK(Env.SetupCommands.size() == 2 && Exists(Work + "/fex/config/rootfs.json") && Env.RootfsPopulated());
+    std::puts("ok install_i386_update_failed");
   }
   // 2. Wrong hash: no marker, rootfs wiped, bad download removed.
   {
@@ -1007,7 +1030,8 @@ static int Scenarios(const std::string& Directory) {
     const auto Result = Run.Run();
     if (!Result.Ok) std::printf("extras failed: %s\n", Result.Error.c_str());
     CHECK(Result.Ok);
-    CHECK(Env.ConfigureCalled && Run.ExtrasConfigured);
+    CHECK(Run.ExtrasConfigured && Env.SetupCommands.size() == 4);
+    CHECK((Env.SetupCommands.front() == std::vector<std::string> {"/usr/bin/dpkg", "--configure", "-a"}));
     CHECK(Run.ExtrasInstalled.size() == 12); // bubblewrap, netcat-openbsd, libbsd0 (its dependency), inotify-tools, libinotifytools0,
                                              // sudo, nano, wget, whiptail, bsdutils (script), util-linux (su), mount
     // Dependencies come before dependents; libc6 is in the image already.

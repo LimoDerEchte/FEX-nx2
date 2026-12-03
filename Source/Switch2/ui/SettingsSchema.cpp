@@ -131,7 +131,7 @@ std::vector<SettingDef> BuildSchema() {
       return D;
     };
     S.push_back(Dev("root_shell", "Root shell", "Opens a shell logged in as uid 0, for administration such as dpkg", "Open \xE2\x80\xBA"));
-    SettingDef D = Dev("run_elf", "Run ELF file", "Runs an x86-64 Linux program; its .args, .user and .recovery-test files next to it apply", "Choose \xE2\x80\xBA");
+    SettingDef D = Dev("run_elf", "Run ELF file", "Runs an x86 Linux program (32-bit or 64-bit); its .args, .user and .recovery-test files next to it apply", "Choose \xE2\x80\xBA");
     D.PickerTitle = "Choose an ELF file";
     D.PickerStart = "fex";
     S.push_back(D);
@@ -140,7 +140,7 @@ std::vector<SettingDef> BuildSchema() {
     D.PickerStart = "fex";
     S.push_back(D);
 #ifdef FEX_OUNCE_WAYLAND
-    D = Dev("wayland_elf", "Run Wayland ELF", "Open an x86-64 Wayland program in the desktop", "Choose \xe2\x80\xba");
+    D = Dev("wayland_elf", "Run Wayland ELF", "Open an x86 Wayland program in the desktop", "Choose \xe2\x80\xba");
     D.PickerTitle = "Choose a Wayland ELF file";
     D.PickerStart = "fex";
     S.push_back(D);

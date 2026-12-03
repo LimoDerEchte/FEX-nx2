@@ -20,7 +20,14 @@ namespace FEXCore::IR {
 class IREmitter {
 public:
   IREmitter(FEXCore::Utils::IntrusivePooledAllocator& ThreadAllocator, bool SupportsTSOImm9)
+#ifdef __SWITCH2__
+    // Switch 2 commits pool buffers from the heap, and every compiling thread holds one: 2 MiB of IR data and 2 MiB of
+    // list (was 8 + 8 MiB). The frontend decodes at most 8192 instructions (Frontend.h), so this is 256 bytes of each
+    // per instruction, twice upstream's 8 MiB for 65536; the allocator checks the bound (IntrusiveIRList.h).
+    : DualListData {ThreadAllocator, 2 * 1024 * 1024}
+#else
     : DualListData {ThreadAllocator, 8 * 1024 * 1024}
+#endif
     , SupportsTSOImm9(SupportsTSOImm9) {}
 
   virtual ~IREmitter() = default;

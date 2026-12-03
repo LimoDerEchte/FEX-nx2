@@ -11,6 +11,7 @@ $end_info$
 #include "Interface/IR/RegisterAllocationData.h"
 #include "Interface/IR/Passes.h"
 #include "Interface/Core/CPUID.h"
+#include <FEXCore/Core/X86Enums.h>
 #include <FEXCore/IR/IR.h>
 #include <FEXCore/Utils/EnumUtils.h>
 #include <FEXCore/Utils/LogManager.h>
@@ -679,6 +680,29 @@ void ConstrainedRAPass::Run(IREmitter* IREmit_) {
             AssignReg(IR->GetOp<IROp_Header>(Copy), BlockIROp, Copy, IROp);
             RemapReg(Old, PhysicalRegister(Copy));
           }
+        }
+      }
+
+      // GuestStringOp (Switch 2 translated guest memory) writes RCX, RSI and RDI through the context: the JIT spills
+      // the static registers around its runtime call and fills them back. A value the RA still keeps in one of those
+      // static registers is gone after the op, and a later StoreRegister of that value would look trivial and be
+      // dropped (two `mov $16, %ecx; rep stosq` in one block left RCX at 0 for the second, so apt's FD_ZERO of its
+      // write set did nothing). Move such values out of the static registers first.
+      if (IROp->Op == OP_GUESTSTRINGOP) {
+        for (const uint8_t GuestReg : {X86State::REG_RCX, X86State::REG_RSI, X86State::REG_RDI}) {
+          const PhysicalRegister Reg {RegClass::GPRFixed, GuestReg};
+          RegisterClassData* Class = &Classes[Reg.Class];
+          if (Class->Available & (1u << Reg.Reg)) {
+            continue;
+          }
+
+          Ref Old = Class->RegToSSA[Reg.Reg];
+          IREmit->SetWriteCursorBefore(CodeNode);
+          LastNode = nullptr;
+          Ref Copy = IREmit->_Copy(OrderedNodeWrapper::FromImmediate(Reg.Raw));
+          FreeReg(Reg);
+          AssignReg(IR->GetOp<IROp_Header>(Copy), BlockIROp, Copy, IROp);
+          RemapReg(Old, PhysicalRegister(Copy));
         }
       }
 

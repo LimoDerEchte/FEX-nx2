@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 #include "GuestSignals.h"
+#include "GuestSignalXstate.h"
 #include <cstdio>
 #include <cstdlib>
 
@@ -20,6 +21,23 @@ static SigInfo Queued(uint32_t Signal, uint64_t Value) {
 }
 
 int main() {
+  // The i386 frame adds the FSAVE prefix before the same aligned XSAVE image.
+  const auto Native = SignalXstateMetadata(false);
+  const auto Compat = SignalXstateMetadata(true);
+  CHECK(Native.Magic == 0x46505853 && Native.Features == 7 && Native.StateSize == 832);
+  CHECK(Compat.StateSize == Native.StateSize && Native.ExtendedSize == 836 && Compat.ExtendedSize == 948);
+  SignalXstateExtension Extension {};
+  Extension.Features = 7;
+  CHECK(Extension.HasValidHeader());
+  Extension.Features |= 8;
+  CHECK(!Extension.HasValidHeader());
+  Extension.Features = 7;
+  Extension.Compaction = 1ULL << 63;
+  CHECK(!Extension.HasValidHeader());
+  Extension.Compaction = 0;
+  Extension.Reserved[5] = 1;
+  CHECK(!Extension.HasValidHeader());
+
   // Default actions, Linux signal(7).
   for (uint32_t S : {SigQuit, SigIll, SigTrap, SigAbrt, SigBus, SigFpe, SigSegv, SigXcpu, SigXfsz, SigSys})
     CHECK(DefaultAction(S) == SignalDefault::Core);

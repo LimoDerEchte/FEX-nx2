@@ -4856,6 +4856,32 @@ TEST(event, anon_inode_names) {
   }
 }
 
+// Opening /dev/fd/N or /proc/self/fd/N of a pipe opens the pipe itself with the access mode asked (bash process
+// substitution opens /dev/fd/63 this way).
+TEST(event, pipe_reopen_through_fd_link) {
+  int Pipe[2];
+  CHECK(pipe(Pipe) == 0);
+  char Link[64], Bytes[8] = {0};
+  snprintf(Link, sizeof(Link), "/dev/fd/%d", Pipe[0]);
+  const int Reader = open(Link, O_RDONLY);
+  CHECK(Reader >= 0 && Reader != Pipe[0]);
+  snprintf(Link, sizeof(Link), "/proc/self/fd/%d", Pipe[0]);
+  const int Writer = open(Link, O_WRONLY);
+  CHECK(Writer >= 0);
+  CHECK(write(Writer, "via", 3) == 3 && read(Reader, Bytes, sizeof(Bytes)) == 3 && !memcmp(Bytes, "via", 3));
+  CHECK(write(Pipe[1], "end", 3) == 3 && read(Reader, Bytes, sizeof(Bytes)) == 3 && !memcmp(Bytes, "end", 3));
+  struct stat Original, Reopened;
+  CHECK(fstat(Pipe[0], &Original) == 0 && fstat(Reader, &Reopened) == 0 && S_ISFIFO(Reopened.st_mode) &&
+        Original.st_ino == Reopened.st_ino);
+  // The reader sees end of file only once every write description is closed: the original end and the reopened one.
+  close(Pipe[1]);
+  CHECK(write(Writer, "x", 1) == 1 && read(Reader, Bytes, sizeof(Bytes)) == 1);
+  close(Writer);
+  CHECK(read(Reader, Bytes, sizeof(Bytes)) == 0);
+  close(Reader);
+  close(Pipe[0]);
+}
+
 // The character devices of /dev and the /proc/sys files a container tool reads at start (bwrap reads overflowuid).
 TEST(dev, char_devices) {
   const struct {

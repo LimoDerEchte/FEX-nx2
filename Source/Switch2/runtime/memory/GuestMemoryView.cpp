@@ -119,6 +119,23 @@ std::optional<GuestMemoryView::Range> GuestMemoryView::Lookup(uint64_t Address) 
   return Range {It->first, It->second.End, It->second.Flags};
 }
 
+uint64_t GuestMemoryView::FindFreeBelow(size_t Size, uint64_t Ceiling, uint64_t Floor) const {
+  Size = (Size + PageSize - 1) & ~(PageSize - 1);
+  Ceiling &= ~(PageSize - 1);
+  if (!Size || Size > Ceiling || Ceiling - Size < Floor) return 0;
+  uint64_t Start = Ceiling - Size;
+  while (Start >= Floor) {
+    // The last mapping that starts below the end of the candidate blocks it when it reaches past Start.
+    auto Blocker = Mappings.lower_bound(Start + Size);
+    if (Blocker == Mappings.begin()) return Start;
+    --Blocker;
+    if (Blocker->second.End <= Start) return Start;
+    if (Blocker->first < Size || Blocker->first - Size < Floor) return 0;
+    Start = (Blocker->first - Size) & ~(PageSize - 1);
+  }
+  return 0;
+}
+
 uint8_t* GuestMemoryView::Translate(uint64_t Start, size_t Size, uint8_t Need) const {
   if (!ValidRange(Start, Size) || !Need || (Need & ~Protection)) return nullptr;
   auto It = Find(Start);

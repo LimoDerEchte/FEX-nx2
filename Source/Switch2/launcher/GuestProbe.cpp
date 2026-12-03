@@ -32,7 +32,7 @@
 
 namespace {
 // The launcher's version: the banner, the Home screen's version block and the NACP (CMakeLists.txt) all show it.
-constexpr char LauncherVersion[] = "0.20.77";
+constexpr char LauncherVersion[] = "0.22.22";
 } // namespace
 
 namespace Switch2Guest {

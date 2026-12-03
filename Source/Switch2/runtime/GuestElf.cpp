@@ -22,33 +22,105 @@ struct ElfLayout {
   std::optional<uint64_t> ProgramHeaders;
 };
 
-const char* ValidateElf(std::span<const uint8_t> File, bool AllowFixed, ElfLayout& Layout) {
-  Elf64_Ehdr Header {};
-  if (File.size() < sizeof(Header) || File.size() > MaxElfSize) {
+// The fields of the ELF header the loader reads, widened from either class.
+struct ElfHeaderView {
+  uint16_t Type, Machine, HeaderSize, PhEntrySize, PhCount;
+  uint32_t Version;
+  uint64_t Entry, PhOffset;
+  uint8_t Class, Data, IdentVersion;
+};
+
+bool ReadHeader(std::span<const uint8_t> File, ElfHeaderView& View) {
+  if (File.size() < EI_NIDENT || std::memcmp(File.data(), ELFMAG, SELFMAG) != 0) return false;
+  View.Class = File[EI_CLASS];
+  View.Data = File[EI_DATA];
+  View.IdentVersion = File[EI_VERSION];
+  if (View.Class == ELFCLASS64) {
+    Elf64_Ehdr Header {};
+    if (File.size() < sizeof(Header)) return false;
+    std::memcpy(&Header, File.data(), sizeof(Header));
+    View.Type = Header.e_type;
+    View.Machine = Header.e_machine;
+    View.HeaderSize = Header.e_ehsize;
+    View.PhEntrySize = Header.e_phentsize;
+    View.PhCount = Header.e_phnum;
+    View.Version = Header.e_version;
+    View.Entry = Header.e_entry;
+    View.PhOffset = Header.e_phoff;
+    return true;
+  }
+  if (View.Class == ELFCLASS32) {
+    Elf32_Ehdr Header {};
+    if (File.size() < sizeof(Header)) return false;
+    std::memcpy(&Header, File.data(), sizeof(Header));
+    View.Type = Header.e_type;
+    View.Machine = Header.e_machine;
+    View.HeaderSize = Header.e_ehsize;
+    View.PhEntrySize = Header.e_phentsize;
+    View.PhCount = Header.e_phnum;
+    View.Version = Header.e_version;
+    View.Entry = Header.e_entry;
+    View.PhOffset = Header.e_phoff;
+    return true;
+  }
+  return false;
+}
+
+// Program header Index of the table at PhOffset, widened to the 64-bit form for either class.
+Elf64_Phdr ReadProgramHeader(std::span<const uint8_t> File, const ElfHeaderView& Header, size_t Index) {
+  Elf64_Phdr Ph {};
+  if (Header.Class == ELFCLASS32) {
+    Elf32_Phdr Small {};
+    std::memcpy(&Small, File.data() + Header.PhOffset + Index * sizeof(Small), sizeof(Small));
+    Ph.p_type = Small.p_type;
+    Ph.p_flags = Small.p_flags;
+    Ph.p_offset = Small.p_offset;
+    Ph.p_vaddr = Small.p_vaddr;
+    Ph.p_paddr = Small.p_paddr;
+    Ph.p_filesz = Small.p_filesz;
+    Ph.p_memsz = Small.p_memsz;
+    Ph.p_align = Small.p_align;
+  } else {
+    std::memcpy(&Ph, File.data() + Header.PhOffset + Index * sizeof(Ph), sizeof(Ph));
+  }
+  return Ph;
+}
+
+// AllowLow accepts ELFCLASS32 / EM_386 images, which are placed at guest addresses below 4 GiB.
+const char* ValidateElf(std::span<const uint8_t> File, bool AllowFixed, bool AllowLow, ElfLayout& Layout) {
+  if (File.size() < EI_NIDENT || File.size() > MaxElfSize) {
     return "Invalid ELF file size.";
   }
-  std::memcpy(&Header, File.data(), sizeof(Header));
-  if (std::memcmp(Header.e_ident, ELFMAG, SELFMAG) != 0 || Header.e_ident[EI_CLASS] != ELFCLASS64 ||
-      Header.e_ident[EI_DATA] != ELFDATA2LSB || Header.e_ident[EI_VERSION] != EV_CURRENT ||
-      Header.e_version != EV_CURRENT || Header.e_machine != EM_X86_64 ||
-      (Header.e_type != ET_DYN && !(AllowFixed && Header.e_type == ET_EXEC)) || Header.e_ehsize != sizeof(Header)) {
+  ElfHeaderView Header {};
+  if (!ReadHeader(File, Header)) return "Invalid ELF file size.";
+  const bool Is32 = Header.Class == ELFCLASS32;
+  if (Is32 && !AllowLow) return AllowFixed ? "Expected a little-endian x86-64 executable ELF." :
+                                             "Expected a little-endian x86-64 position-independent ELF.";
+  const size_t PhSize = Is32 ? sizeof(Elf32_Phdr) : sizeof(Elf64_Phdr);
+  const size_t DynSize = Is32 ? sizeof(Elf32_Dyn) : sizeof(Elf64_Dyn);
+  if (Header.Data != ELFDATA2LSB || Header.IdentVersion != EV_CURRENT || Header.Version != EV_CURRENT ||
+      Header.Machine != (Is32 ? EM_386 : EM_X86_64) ||
+      (Header.Type != ET_DYN && !(AllowFixed && Header.Type == ET_EXEC)) ||
+      Header.HeaderSize != (Is32 ? sizeof(Elf32_Ehdr) : sizeof(Elf64_Ehdr))) {
     return AllowFixed ? "Expected a little-endian x86-64 executable ELF." :
                         "Expected a little-endian x86-64 position-independent ELF.";
   }
 
-  if (Header.e_phentsize != sizeof(Elf64_Phdr) || Header.e_phnum == 0 || Header.e_phoff > File.size() ||
-      Header.e_phnum > (File.size() - Header.e_phoff) / sizeof(Elf64_Phdr)) {
+  if (Header.PhEntrySize != PhSize || Header.PhCount == 0 || Header.PhOffset > File.size() ||
+      Header.PhCount > (File.size() - Header.PhOffset) / PhSize) {
     return "Invalid ELF program headers.";
   }
 
   auto& Image = Layout.Image;
-  Layout.Fixed = Header.e_type == ET_EXEC;
-  const auto Limit = Layout.Fixed ? GuestMemoryView::WindowEnd : MaxPieSpan;
+  Image.Is32 = Is32;
+  Layout.Fixed = Header.Type == ET_EXEC;
+  // A 32-bit image is placed at guest addresses with a page-granular table, whatever its type.
+  const bool Paged = Layout.Fixed || Is32;
+  const auto Limit = Is32 ? CompatTaskSize : Layout.Fixed ? GuestMemoryView::WindowEnd : MaxPieSpan;
   bool EntryIsExecutable {};
   std::optional<Elf64_Phdr> DynamicSegment;
-  for (size_t Index = 0; Index < Header.e_phnum; ++Index) {
-    Elf64_Phdr Ph {};
-    std::memcpy(&Ph, File.data() + Header.e_phoff + Index * sizeof(Ph), sizeof(Ph));
+  for (size_t Index = 0; Index < Header.PhCount; ++Index) {
+    const auto Ph = ReadProgramHeader(File, Header, Index);
     if (Ph.p_type == PT_INTERP) {
       if (!Image.Interpreter.empty() || Ph.p_filesz < 2 || Ph.p_filesz > 256 ||
           Ph.p_offset > File.size() || Ph.p_filesz > File.size() - Ph.p_offset) {
@@ -69,28 +141,28 @@ const char* ValidateElf(std::span<const uint8_t> File, bool AllowFixed, ElfLayou
         Ph.p_offset > File.size() || Ph.p_filesz > File.size() - Ph.p_offset ||
         Ph.p_vaddr >= Limit || Ph.p_memsz > Limit - Ph.p_vaddr ||
         (Ph.p_align > 1 && (!std::has_single_bit(Ph.p_align) || Ph.p_vaddr % Ph.p_align != Ph.p_offset % Ph.p_align)) ||
-        (!Layout.Fixed && Ph.p_align > PageSize)) {
+        (!Paged && Ph.p_align > PageSize)) {
       return "Invalid or unsupported ELF load segment.";
     }
-    if (Layout.Fixed && (Ph.p_vaddr < PageSize || Ph.p_vaddr % PageSize != Ph.p_offset % PageSize)) {
+    if (Paged && ((Layout.Fixed && Ph.p_vaddr < PageSize) || Ph.p_vaddr % PageSize != Ph.p_offset % PageSize)) {
       return "Fixed ELF segment violates low-window placement or page alignment.";
     }
 
     const auto End = Ph.p_vaddr + Ph.p_memsz;
     for (const auto& Other : Image.GetSegments()) {
       const auto OtherEnd = Other.Start + Other.Size;
-      if (Layout.Fixed ? PageDown(Ph.p_vaddr) < PageUp(OtherEnd) && PageDown(Other.Start) < PageUp(End) :
-                         Ph.p_vaddr < OtherEnd && Other.Start < End) {
+      if (Paged ? PageDown(Ph.p_vaddr) < PageUp(OtherEnd) && PageDown(Other.Start) < PageUp(End) :
+                  Ph.p_vaddr < OtherEnd && Other.Start < End) {
         return "Overlapping ELF load segments.";
       }
     }
-    if ((Ph.p_flags & PF_X) && Header.e_entry >= Ph.p_vaddr && Header.e_entry - Ph.p_vaddr < Ph.p_filesz) {
+    if ((Ph.p_flags & PF_X) && Header.Entry >= Ph.p_vaddr && Header.Entry - Ph.p_vaddr < Ph.p_filesz) {
       EntryIsExecutable = true;
     }
-    const auto TableBytes = size_t {Header.e_phnum} * sizeof(Elf64_Phdr);
-    if (Header.e_phoff >= Ph.p_offset && Header.e_phoff - Ph.p_offset <= Ph.p_filesz &&
-        TableBytes <= Ph.p_filesz - (Header.e_phoff - Ph.p_offset)) {
-      Layout.ProgramHeaders = Ph.p_vaddr + (Header.e_phoff - Ph.p_offset);
+    const auto TableBytes = size_t {Header.PhCount} * PhSize;
+    if (Header.PhOffset >= Ph.p_offset && Header.PhOffset - Ph.p_offset <= Ph.p_filesz &&
+        TableBytes <= Ph.p_filesz - (Header.PhOffset - Ph.p_offset)) {
+      Layout.ProgramHeaders = Ph.p_vaddr + (Header.PhOffset - Ph.p_offset);
     }
     Layout.End = std::max(Layout.End, End);
     Image.Segments[Image.SegmentCount++] = {Ph.p_vaddr, Ph.p_memsz, Ph.p_flags, Ph.p_offset, Ph.p_filesz};
@@ -109,7 +181,7 @@ const char* ValidateElf(std::span<const uint8_t> File, bool AllowFixed, ElfLayou
       const auto Offset = Dynamic.p_vaddr - Seg.Start;
       return Offset <= Seg.FileSize && Dynamic.p_filesz <= Seg.FileSize - Offset;
     });
-    if (Load == Loads.end() || Dynamic.p_filesz < sizeof(Elf64_Dyn) || Dynamic.p_filesz % sizeof(Elf64_Dyn)) {
+    if (Load == Loads.end() || Dynamic.p_filesz < DynSize || Dynamic.p_filesz % DynSize) {
       return "ELF dynamic table is outside the file-backed image.";
     }
     const auto Offset = Load->Offset + (Dynamic.p_vaddr - Load->Start);
@@ -119,21 +191,29 @@ const char* ValidateElf(std::span<const uint8_t> File, bool AllowFixed, ElfLayou
     const auto* Table = File.data() + Offset;
     bool HasStringTable = false;
     bool Terminated = false;
-    for (size_t Offset = 0; Offset < Dynamic.p_filesz; Offset += sizeof(Elf64_Dyn)) {
-      Elf64_Dyn Entry {};
-      std::memcpy(&Entry, Table + Offset, sizeof(Entry));
-      if (Entry.d_tag == DT_NULL) {
+    for (size_t Offset = 0; Offset < Dynamic.p_filesz; Offset += DynSize) {
+      int64_t Tag {};
+      if (Is32) {
+        Elf32_Dyn Entry {};
+        std::memcpy(&Entry, Table + Offset, sizeof(Entry));
+        Tag = Entry.d_tag;
+      } else {
+        Elf64_Dyn Entry {};
+        std::memcpy(&Entry, Table + Offset, sizeof(Entry));
+        Tag = Entry.d_tag;
+      }
+      if (Tag == DT_NULL) {
         Terminated = true;
         break;
       }
-      HasStringTable |= Entry.d_tag == DT_STRTAB;
+      HasStringTable |= Tag == DT_STRTAB;
     }
     if (!Terminated || (!Image.Interpreter.empty() && !HasStringTable)) {
       return "Invalid ELF dynamic table. Recopy the binary from the original archive.";
     }
   }
-  Image.Entry = Header.e_entry;
-  Image.ProgramHeaderCount = Header.e_phnum;
+  Image.Entry = Header.Entry;
+  Image.ProgramHeaderCount = Header.PhCount;
   return nullptr;
 }
 
@@ -155,26 +235,38 @@ const char* PlacePie(std::span<const uint8_t> File, ElfLayout& Layout) {
   return nullptr;
 }
 
-const char* PlaceFixed(std::span<const uint8_t> File, GuestArena& Arena, ElfLayout& Layout) {
+// Maps the segments into View at guest addresses (Bias added to every address). A segment that does not fit leaves View
+// as it was.
+const char* PlaceFixed(std::span<const uint8_t> File, const std::shared_ptr<GuestMemoryView>& View, ElfLayout& Layout,
+                       uint64_t Bias) {
   auto& Image = Layout.Image;
-  auto View = std::make_shared<GuestMemoryView>(Arena);
+  std::vector<std::pair<uint64_t, uint64_t>> Mapped;
+  const auto Fail = [&](const char* Error) {
+    for (const auto& [Start, Size] : Mapped) View->Unmap(Start, Size);
+    return Error;
+  };
   for (const auto& Seg : Image.GetSegments()) {
-    const auto Start = PageDown(Seg.Start);
-    const auto Size = PageUp(Seg.Start + Seg.Size) - Start;
-    if (!View->MapPrivate(Start, Size, PF_W)) return "Could not reserve fixed ELF memory.";
+    const auto Address = Seg.Start + Bias;
+    const auto Start = PageDown(Address);
+    const auto Size = PageUp(Address + Seg.Size) - Start;
+    if (!View->MapPrivate(Start, Size, PF_W)) return Fail("Could not reserve fixed ELF memory.");
+    Mapped.emplace_back(Start, Size);
     if (Seg.FileSize) {
-      const auto Prefix = Seg.Start - Start;
+      const auto Prefix = Address - Start;
       const auto Offset = Seg.Offset - Prefix;
       const auto Bytes = Seg.FileSize == Seg.Size ? std::min<uint64_t>(Size, File.size() - Offset) : Prefix + Seg.FileSize;
-      if (!View->Commit(Start, Bytes)) return "Could not commit fixed ELF memory.";
+      if (!View->Commit(Start, Bytes)) return Fail("Could not commit fixed ELF memory.");
       auto* Host = View->Translate(Start, Bytes, PF_W);
-      if (!Host) return "Could not access fixed ELF memory.";
+      if (!Host) return Fail("Could not access fixed ELF memory.");
       std::memcpy(Host, File.data() + Offset, Bytes);
     }
     // Arena commitment zeroes pages, including the bytes following mixed file/BSS pages.
-    if (!View->Protect(Start, Size, Seg.Flags & (PF_R | PF_W | PF_X))) return "Could not protect fixed ELF memory.";
+    if (!View->Protect(Start, Size, Seg.Flags & (PF_R | PF_W | PF_X))) return Fail("Could not protect fixed ELF memory.");
   }
-  Image.View = std::move(View);
+  for (auto& Seg : std::span {Image.Segments}.first(Image.SegmentCount)) Seg.Start += Bias;
+  Image.Entry += Bias;
+  Image.Base = Bias;
+  Image.View = View;
   return nullptr;
 }
 
@@ -211,10 +303,19 @@ const char* RegisterPie(ElfLayout& Layout, const std::shared_ptr<GuestMemoryView
 
 const char* Load(std::span<const uint8_t> File, GuestArena* Arena, ElfImage& Image) {
   ElfLayout Layout;
-  if (const auto* Error = ValidateElf(File, Arena != nullptr, Layout)) return Error;
-  if (const auto* Error = Layout.Fixed ? PlaceFixed(File, *Arena, Layout) : PlacePie(File, Layout)) return Error;
-  if (Arena && !Layout.Fixed) {
-    if (const auto* Error = RegisterPie(Layout, std::make_shared<GuestMemoryView>(*Arena))) return Error;
+  if (const auto* Error = ValidateElf(File, Arena != nullptr, Arena != nullptr, Layout)) return Error;
+  if (Layout.Image.Is32) {
+    // A 32-bit executable stays below 4 GiB: ET_EXEC at its own addresses, ET_DYN at the usual i386 PIE base.
+    const uint64_t Bias = Layout.Fixed ? 0 : CompatPieBase;
+    if (PageUp(Layout.End) > CompatTaskSize - Bias) return "ELF image does not fit below 4 GiB.";
+    if (const auto* Error = PlaceFixed(File, std::make_shared<GuestMemoryView>(*Arena), Layout, Bias)) return Error;
+  } else if (Layout.Fixed) {
+    if (const auto* Error = PlaceFixed(File, std::make_shared<GuestMemoryView>(*Arena), Layout, 0)) return Error;
+  } else {
+    if (const auto* Error = PlacePie(File, Layout)) return Error;
+    if (Arena) {
+      if (const auto* Error = RegisterPie(Layout, std::make_shared<GuestMemoryView>(*Arena))) return Error;
+    }
   }
   if (Layout.ProgramHeaders) Layout.Image.ProgramHeaders = Layout.Image.Base + *Layout.ProgramHeaders;
   Image = std::move(Layout.Image);
@@ -233,10 +334,19 @@ const char* PrepareElf(std::span<const uint8_t> File, GuestArena& Arena, ElfImag
 const char* PrepareElfInterpreter(std::span<const uint8_t> File, const ElfImage& Program, ElfImage& Image) {
   if (!Program.View || &Program == &Image) return "The interpreter requires a separate image in the program view.";
   ElfLayout Layout;
-  if (const auto* Error = ValidateElf(File, false, Layout)) return Error;
+  if (const auto* Error = ValidateElf(File, false, Program.Is32, Layout)) return Error;
   if (!Layout.Image.Interpreter.empty()) return "An ELF interpreter cannot have its own interpreter.";
-  if (const auto* Error = PlacePie(File, Layout)) return Error;
-  if (const auto* Error = RegisterPie(Layout, Program.View)) return Error;
+  if (Layout.Image.Is32 != Program.Is32) return "The ELF interpreter class differs from the program's.";
+  if (Program.Is32) {
+    // Linux maps a 32-bit interpreter like any library: the highest free range below the mmap area.
+    const auto Span = PageUp(Layout.End);
+    const auto Bias = Program.View->FindFreeBelow(Span, CompatMmapTop, 0x1000000);
+    if (!Bias) return "No guest address range is free for the ELF interpreter.";
+    if (const auto* Error = PlaceFixed(File, Program.View, Layout, Bias)) return Error;
+  } else {
+    if (const auto* Error = PlacePie(File, Layout)) return Error;
+    if (const auto* Error = RegisterPie(Layout, Program.View)) return Error;
+  }
   if (Layout.ProgramHeaders) Layout.Image.ProgramHeaders = Layout.Image.Base + *Layout.ProgramHeaders;
   Image = std::move(Layout.Image);
   return nullptr;

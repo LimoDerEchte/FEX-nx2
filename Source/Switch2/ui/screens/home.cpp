@@ -145,7 +145,7 @@ void HomeScreen::Draw(const DrawContext& C, uint64_t Now) {
   const float TitleH = C.F.LineHeightPx(styles::Display, C.S) / C.S;
   F.Text(styles::Display, "FEX for Switch 2", 640, TitleTop, TitleH, T.Text, Align::Center);
   const float SubTop = TitleTop + TitleH + 6;
-  F.Text(styles::BodyRegular, "Run x86 and x86-64 Linux software on your console", 640, SubTop, C.F.LineHeightPx(styles::BodyRegular, C.S) / C.S, T.TextMuted, Align::Center);
+  F.Text(styles::BodyRegular, "Run x86 Linux software on your console", 640, SubTop, C.F.LineHeightPx(styles::BodyRegular, C.S) / C.S, T.TextMuted, Align::Center);
   TitleBottom = SubTop + C.F.LineHeightPx(styles::BodyRegular, C.S) / C.S;
   for (auto& Card : Cards)
     Card->Draw(F);

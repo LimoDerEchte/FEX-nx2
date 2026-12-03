@@ -137,8 +137,13 @@ static void TestFramingAndState() {
   // A release is delivered and clears the state.
   const InputEvent Release[] = {Ev(EV_KEY, BTN_SOUTH, 0), Syn()};
   Deliver(Pad, Clients, Release, Time);
-  CHECK(Client.Read(Out, sizeof(Out), true) == 48);
-  CHECK(Client.Read(Out, sizeof(Out), true) == Eagain);
+  CHECK(Client.Read(Out, 15, true, true) == Einval);
+  CHECK(Client.Read(Out, sizeof(Out), true, true) == 32);
+  Switch2Guest::Compat32::InputEvent32 Small[2] {};
+  std::memcpy(Small, Out, sizeof(Small));
+  CHECK(Small[0].Seconds == 5000 && Small[0].Microseconds == 123 && Small[0].Code == BTN_SOUTH && !Small[0].Value);
+  CHECK(Small[1].Type == EV_SYN && Small[1].Code == SYN_REPORT);
+  CHECK(Client.Read(Out, sizeof(Out), true, true) == Eagain);
   CHECK(Ioctl(Pad, Client, EVIOCGKEY(96), Buffer) == 96 && !(Buffer[BTN_SOUTH / 8] >> (BTN_SOUTH % 8) & 1));
 }
 

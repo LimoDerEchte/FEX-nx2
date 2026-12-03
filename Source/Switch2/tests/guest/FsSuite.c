@@ -414,6 +414,25 @@ TEST(io, positional_io_keeps_offset) {
   CHECK(pread(FD, Buffer, 4, 100) == 0);
 }
 
+// A write far past EOF leaves a hole (Linux): quick, the gap reads as zeros and the old data stays.
+TEST(io, sparse_write_far_past_eof) {
+  int FD;
+  char Buffer[8] = {1, 1, 1, 1, 1, 1, 1, 1};
+  struct stat St;
+  const off_t Far = (off_t)1 << 32;
+  OK(FD = Create("file", "abc"));
+  const time_t Start = time(NULL);
+  CHECK(pwrite(FD, "d", 1, Far) == 1);
+  CHECK(time(NULL) - Start < 30);
+  CHECK(fstat(FD, &St) == 0 && St.st_size == Far + 1);
+  CHECK(pread(FD, Buffer, 3, 0) == 3 && !memcmp(Buffer, "abc", 3));
+  CHECK(pread(FD, Buffer, 8, 1 << 20) == 8 && !memcmp(Buffer, "\0\0\0\0\0\0\0\0", 8));
+  CHECK(pread(FD, Buffer, 2, Far - 1) == 2 && Buffer[0] == 0 && Buffer[1] == 'd');
+  CHECK(pwrite(FD, "e", 1, Far + 4096) == 1);
+  CHECK(pread(FD, Buffer, 1, Far) == 1 && Buffer[0] == 'd');
+  CHECK(ftruncate(FD, 0) == 0);
+}
+
 TEST(io, seek_whence) {
   int FD;
   OK(FD = Create("file", "0123456789"));

@@ -32,6 +32,7 @@
 #include "RootfsIndex.h"
 #include "RootfsState.h"
 #include "Storage.h"
+#include "theme.h"
 
 #ifndef FEX_SWITCH2_FEX_BUILD
 #define FEX_SWITCH2_FEX_BUILD "unknown"
@@ -530,6 +531,13 @@ public:
       Launch.Environment.insert(Launch.Environment.end(), {
         "XDG_RUNTIME_DIR=/run/user/1000", "WAYLAND_DISPLAY=wayland-0", "XDG_SESSION_TYPE=wayland",
         "GDK_BACKEND=wayland", "GSK_RENDERER=cairo", "QT_QPA_PLATFORM=wayland"});
+      // The launcher's light or dark theme, as a desktop session hands it to its programs: GTK 3 and 4 take the
+      // Adwaita variant from GTK_THEME, libadwaita its color scheme from ADW_DEBUG_COLOR_SCHEME. Programs started
+      // later get the theme in effect when they start.
+      const bool Dark = ui::CurrentTheme().Mode == ui::ThemeMode::Dark;
+      Launch.Environment.insert(Launch.Environment.end(), {
+        Dark ? "GTK_THEME=Adwaita:dark" : "GTK_THEME=Adwaita",
+        Dark ? "ADW_DEBUG_COLOR_SCHEME=prefer-dark" : "ADW_DEBUG_COLOR_SCHEME=prefer-light"});
       if (Desktop || DesktopProgram) {
         Launch.Environment.insert(Launch.Environment.end(), {
           "DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/1000/bus", "XDG_CURRENT_DESKTOP=FEX", "USER=fex", "LOGNAME=fex", "SHELL=/bin/bash"});

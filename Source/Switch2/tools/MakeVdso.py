@@ -1,70 +1,88 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: MIT
-"""Builds the guest x86-64 vDSO (runtime/vdso/GuestVdso.c) with the build machine's compiler and writes it as a C++
-header: the image as loaded (each PT_LOAD at its address, the ELF header at offset 0) and the offset of the slot the
-runtime writes the [vvar] address into. Usage: MakeVdso.py <source dir> <work dir> <output header>"""
+"""Builds both guest vDSOs (runtime/vdso/GuestVdso.c) with the build machine's compiler. The C++ header contains
+the images as loaded, the [vvar] address slots and the i386 kernel trampoline offsets. Usage: MakeVdso.py <source dir> <work dir> <output header>"""
 import struct
 import subprocess
 import sys
 from pathlib import Path
 
 
-def main():
-    source, work, output = Path(sys.argv[1]), Path(sys.argv[2]), Path(sys.argv[3])
-    work.mkdir(parents=True, exist_ok=True)
-    so = work / "guest-vdso.so"
-    subprocess.run(["cc", "-m64", "-O2", "-std=gnu11", "-fPIC", "-shared", "-nostdlib", "-ffreestanding",
+def build(source, work, compat):
+    stem = "GuestVdso32" if compat else "GuestVdso"
+    so = work / ("guest-vdso32.so" if compat else "guest-vdso.so")
+    subprocess.run(["cc", "-m32" if compat else "-m64", "-O2", "-std=gnu11", "-fPIC", "-shared", "-nostdlib", "-ffreestanding",
                     "-fno-stack-protector", "-fno-builtin", "-fcf-protection=none", "-fno-asynchronous-unwind-tables", "-mno-red-zone",
                     "-Wall", "-Wextra", "-Werror", f"-I{source}",
-                    "-Wl,-soname=linux-vdso.so.1", "-Wl,-Bsymbolic", "-Wl,--hash-style=both", "-Wl,-z,noexecstack",
-                    "-Wl,-z,max-page-size=4096", f"-Wl,--version-script={source / 'GuestVdso.map'}", f"-Wl,-T,{source / 'GuestVdso.lds'}", "-Wl,--no-undefined", "-Wl,--build-id=none",
-                    "-o", str(so), str(source / "GuestVdso.c")], check=True)
+                    "-Wl,-soname=linux-gate.so.1" if compat else "-Wl,-soname=linux-vdso.so.1", "-Wl,-Bsymbolic", "-Wl,--hash-style=both", "-Wl,-z,noexecstack",
+                    "-Wl,-z,max-page-size=4096", f"-Wl,--version-script={source / (stem + '.map')}", f"-Wl,-T,{source / 'GuestVdso.lds'}", "-Wl,--no-undefined", "-Wl,--build-id=none",
+                    "-o", str(so), str(source / "GuestVdso.c"),
+                    *([str(source / "GuestVdso32.S"), "-lgcc"] if compat else [])], check=True)
     data = so.read_bytes()
-    if data[:4] != b"\x7fELF" or data[4] != 2 or struct.unpack_from("<H", data, 18)[0] != 62:
-        sys.exit("vdso: not an x86-64 ELF64")
-    phoff, shoff = struct.unpack_from("<QQ", data, 32)
-    phentsize, phnum, shentsize, shnum, shstrndx = struct.unpack_from("<HHHHH", data, 54)
+    if data[:4] != b"\x7fELF" or data[4] != (1 if compat else 2) or struct.unpack_from("<H", data, 18)[0] != (3 if compat else 62):
+        sys.exit("vdso: unexpected ELF class or machine")
+    phoff, shoff = struct.unpack_from("<II" if compat else "<QQ", data, 28 if compat else 32)
+    phentsize, phnum, shentsize, shnum, shstrndx = struct.unpack_from("<HHHHH", data, 42 if compat else 54)
     end = 0
     loads = []
     for index in range(phnum):
-        ptype, _, offset, vaddr, _, filesz, memsz, _ = struct.unpack_from("<IIQQQQQQ", data, phoff + index * phentsize)
+        start = phoff + index * phentsize
+        if compat:
+            ptype, offset, vaddr, _, filesz, memsz, flags, _ = struct.unpack_from("<IIIIIIII", data, start)
+        else:
+            ptype, flags, offset, vaddr, _, filesz, memsz, _ = struct.unpack_from("<IIQQQQQQ", data, start)
+        if flags & 2:
+            sys.exit("vdso: a writable segment; the image is mapped read-only")
         if ptype == 1:
             loads.append((offset, vaddr, filesz))
             end = max(end, vaddr + memsz)
-    if not loads or loads[0][0] != 0 or loads[0][1] != 0:
-        sys.exit("vdso: the first PT_LOAD must map the ELF header at address 0")
+    if len(loads) != 1 or loads[0][:2] != (0, 0):
+        sys.exit("vdso: one PT_LOAD must map the ELF header at address 0")
     image = bytearray((end + 4095) // 4096 * 4096)
     for offset, vaddr, filesz in loads:
         image[vaddr:vaddr + filesz] = data[offset:offset + filesz]
-    # The image is mapped read-only: no segment may say writable (GuestVdso.lds has one read-execute PT_LOAD).
-    for index in range(phnum):
-        if struct.unpack_from("<I", data, phoff + index * phentsize + 4)[0] & 2:
-            sys.exit("vdso: a writable segment; the image is mapped read-only")
-    sections = [struct.unpack_from("<IIQQQQIIQQ", data, shoff + index * shentsize) for index in range(shnum)]
+    sections = [struct.unpack_from("<IIIIIIIIII" if compat else "<IIQQQQIIQQ", data, shoff + index * shentsize)
+                for index in range(shnum)]
     names = sections[shstrndx][4]
 
     def name(off):
         return data[names + off:data.index(b"\0", names + off)].decode()
 
-    slot = None
+    symbols = {"fex_vvar_address": "VvarSlot"}
+    if compat:
+        symbols.update({"__kernel_vsyscall": "Vsyscall", "__kernel_sigreturn": "Sigreturn",
+                        "__kernel_rt_sigreturn": "RtSigreturn"})
+    offsets = {}
     for section in sections:
         if section[1] in (2, 11):  # SYMTAB, DYNSYM
             strtab = sections[section[6]][4]
-            for index in range(section[5] // 24):
-                st_name, _, _, _, st_value, _ = struct.unpack_from("<IBBHQQ", data, section[4] + index * 24)
-                if data[strtab + st_name:data.index(b"\0", strtab + st_name)] == b"fex_vvar_address":
-                    slot = st_value
+            stride = section[9]
+            for index in range(section[5] // stride):
+                start = section[4] + index * stride
+                if compat:
+                    st_name, st_value = struct.unpack_from("<II", data, start)
+                else:
+                    st_name, _, _, _, st_value, _ = struct.unpack_from("<IBBHQQ", data, start)
+                symbol = data[strtab + st_name:data.index(b"\0", strtab + st_name)].decode()
+                if symbol in symbols:
+                    offsets[symbols[symbol]] = st_value
         if section[1] in (4, 9):  # RELA, REL
             if section[5]:
                 sys.exit(f"vdso: relocations in {name(section[0])}: the loader does not apply them")
-    if slot is None:
-        sys.exit("vdso: fex_vvar_address not found")
+    if len(offsets) != len(symbols):
+        sys.exit("vdso: missing image symbols")
     rows = ",\n".join("  " + ", ".join(f"0x{b:02x}" for b in image[i:i + 16]) for i in range(0, len(image), 16))
+    constants = "".join(f"inline constexpr size_t {stem}{name} = {value};\n" for name, value in offsets.items())
+    return f"alignas(4096) inline constexpr unsigned char {stem}Image[] = {{\n{rows}\n}};\n" + constants
+
+
+def main():
+    source, work, output = Path(sys.argv[1]), Path(sys.argv[2]), Path(sys.argv[3])
+    work.mkdir(parents=True, exist_ok=True)
+    images = build(source, work, False) + build(source, work, True)
     output.parent.mkdir(parents=True, exist_ok=True)
-    output.write_text(
-        "// Generated by tools/MakeVdso.py from runtime/vdso/GuestVdso.c. Do not edit.\n#pragma once\n#include <cstddef>\n\n"
-        f"alignas(4096) inline constexpr unsigned char GuestVdsoImage[] = {{\n{rows}\n}};\n"
-        f"inline constexpr size_t GuestVdsoVvarSlot = {slot};\n", encoding="utf-8")
+    output.write_text("// Generated by tools/MakeVdso.py. Do not edit.\n#pragma once\n#include <cstddef>\n\n" + images,
+                      encoding="utf-8")
 
 
 main()

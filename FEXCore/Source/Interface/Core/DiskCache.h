@@ -273,7 +273,11 @@ namespace DiskCache {
   // The current version of the diskcache.
   // This must be changed any time codegen changes occur!
   // Be aware of the impact of changing this frequently!
-  static constexpr uint16_t FormatVersion = 53; // 53: upstream 52 plus the Switch 2 relocations (ZeroExtend, Truncate32, link slot)
+#ifdef __SWITCH2__
+  static constexpr uint16_t FormatVersion = 56; // 55: AVX lowering and checked vector memory; 56: RA moves values out of the static registers GuestStringOp writes
+#else
+  static constexpr uint16_t FormatVersion = 54; // 54: upstream 52, Switch 2 relocations, per-mode block keys and SyscallEntry
+#endif
 
   static constexpr uint32_t LOOKUP_KEY_MAX_BUCKET_DEPTH = 500;
 

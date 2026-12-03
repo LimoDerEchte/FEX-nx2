@@ -2988,6 +2988,11 @@ void OpDispatchBuilder::AVXVFCMPOp(OpcodeArgs, IR::OpSize ElementSize) {
 void OpDispatchBuilder::FXSaveOp(OpcodeArgs) {
   Ref Mem = MakeSegmentAddress(Op, Op->Dest);
 
+#ifdef __SWITCH2__
+  CheckXstateOperand(Op, _And(OpSize::i64Bit, Mem, Constant(15)));
+  Mem = MakeSegmentAddress(Op, Op->Dest);
+#endif
+
   SaveX87State(Op, Mem);
   SaveSSEState(Mem);
   SaveMXCSRState(Mem);
@@ -3001,14 +3006,52 @@ Ref OpDispatchBuilder::XSaveBase(X86Tables::DecodedOp Op) {
   return MakeSegmentAddress(Op, Op->Dest);
 }
 
-void OpDispatchBuilder::XSaveOpImpl(OpcodeArgs) {
+#ifdef __SWITCH2__
+void OpDispatchBuilder::CheckXstateOperand(OpcodeArgs, Ref InvalidBits) {
+  auto Fault = CreateNewCodeBlockAfter(GetCurrentBlock());
+  auto Valid = CreateNewCodeBlockAfter(Fault);
+  CondJump(InvalidBits, Constant(0), Fault, Valid, CondClass::NEQ, OpSize::i64Bit);
+  SetCurrentCodeBlock(Fault);
+  StartNewBlock();
+  _StoreContextGPR(GetGPROpSize(), GetRelocatedPC(Op, -Op->InstSize), offsetof(FEXCore::Core::CPUState, rip));
+  Break({.ErrorRegister = 0, .Signal = Core::FAULT_SIGSEGV, .TrapNumber = X86State::X86_TRAPNO_GP, .si_code = 0x80});
+  SetCurrentCodeBlock(Valid);
+  StartNewBlock();
+}
+
+void OpDispatchBuilder::XSaveCompactOp(OpcodeArgs) {
+  if (!CTX->HostFeatures.SupportsAVX()) {
+    UnimplementedOp(Op);
+    return;
+  }
+  XSaveOpImpl(Op, true);
+}
+#endif
+
+void OpDispatchBuilder::XSaveOpImpl(OpcodeArgs, [[maybe_unused]] bool Compacted, [[maybe_unused]] bool Optimized) {
+#ifdef __SWITCH2__
+  CheckXstateOperand(Op, _And(OpSize::i64Bit, XSaveBase(Op), Constant(63)));
+  const auto AVXInUse = [this] {
+    auto Combined = LoadZeroVector(OpSize::i128Bit);
+    for (unsigned I = 0; I < (Is64BitMode ? 16u : 8u); ++I) {
+      Combined = _VOr(OpSize::i128Bit, Combined, AVX128_LoadXMMRegister(I, true));
+    }
+    return _Or(OpSize::i64Bit, _VExtractToGPR(OpSize::i128Bit, OpSize::i64Bit, Combined, 0),
+               _VExtractToGPR(OpSize::i128Bit, OpSize::i64Bit, Combined, 1));
+  };
+#endif
   // NOTE: Mask should be EAX and EDX concatenated, but we only need to test
   //       for features that are in the lower 32 bits, so EAX only is sufficient.
   const auto OpSize = GetGPROpSize();
 
-  const auto StoreIfFlagSet = [this, OpSize](uint32_t BitIndex, auto fn, uint32_t FieldSize = 1) {
+  const auto StoreIfFlagSet = [&](uint32_t BitIndex, auto fn, uint32_t FieldSize = 1) {
     Ref Mask = LoadGPRRegister(X86State::REG_RAX);
     Ref BitFlag = _Bfe(OpSize, FieldSize, BitIndex, Mask);
+#ifdef __SWITCH2__
+    if (BitIndex == 2 && (Compacted || Optimized)) {
+      BitFlag = _Select(OpSize::i64Bit, OpSize::i64Bit, CondClass::NEQ, AVXInUse(), Constant(0), BitFlag, Constant(0));
+    }
+#endif
     auto CondJump_ = CondJump(BitFlag, CondClass::NEQ);
 
     auto StoreBlock = CreateNewCodeBlockAfter(GetCurrentBlock());
@@ -3039,7 +3082,7 @@ void OpDispatchBuilder::XSaveOpImpl(OpcodeArgs) {
 
   // We need to save MXCSR and MXCSR_MASK if either SSE or AVX are requested to be saved
   {
-    StoreIfFlagSet(1, [this, Op] { SaveMXCSRState(XSaveBase(Op)); }, 2);
+    StoreIfFlagSet(1, [this, Op] { SaveMXCSRState(XSaveBase(Op)); }, Compacted ? 1 : 2);
   }
 
   // Update XSTATE_BV region of the XSAVE header
@@ -3052,7 +3095,26 @@ void OpDispatchBuilder::XSaveOpImpl(OpcodeArgs) {
 
     // XSTATE_BV section of the header is 8 bytes in size, but we only really
     // care about setting at most 3 bits in the first byte. We zero out the rest.
+#ifdef __SWITCH2__
+    const auto Supported = CTX->HostFeatures.SupportsAVX() ? 7u : 3u;
+    RequestedFeatures = _And(OpSize::i64Bit, RequestedFeatures, Constant(Supported));
+    // The SDM permits implementations to always mark a component in use. Track init only for AVX.
+    Ref InUse = Constant(3);
+    if (Supported & 4) {
+      InUse = _Select(OpSize::i64Bit, OpSize::i64Bit, CondClass::NEQ, AVXInUse(), Constant(0), Constant(7), InUse);
+    }
+    Ref State = _And(OpSize::i64Bit, RequestedFeatures, InUse);
+    if (Compacted) {
+      Ref Format = _Or(OpSize::i64Bit, RequestedFeatures, Constant(1ULL << 63));
+      _StoreMemGPR(OpSize::i64Bit, Format, Base, Constant(520), OpSize::i8Bit, MemOffsetType::SXTX, 1);
+    } else {
+      Ref Old = _LoadMemGPR(OpSize::i64Bit, Base, Constant(512), OpSize::i8Bit, MemOffsetType::SXTX, 1);
+      State = _Or(OpSize::i64Bit, State, _Andn(OpSize::i64Bit, Old, RequestedFeatures));
+    }
+    _StoreMemGPR(OpSize::i64Bit, State, Base, Constant(512), OpSize::i8Bit, MemOffsetType::SXTX, 1);
+#else
     _StoreMemGPR(OpSize::i64Bit, RequestedFeatures, Base, Constant(512), OpSize::i8Bit, MemOffsetType::SXTX, 1);
+#endif
   }
 }
 
@@ -3187,6 +3249,11 @@ Ref OpDispatchBuilder::GetMXCSR() {
 void OpDispatchBuilder::FXRStoreOp(OpcodeArgs) {
   Ref Mem = MakeSegmentAddress(Op, Op->Src[0]);
 
+#ifdef __SWITCH2__
+  CheckXstateOperand(Op, _And(OpSize::i64Bit, Mem, Constant(15)));
+  Mem = MakeSegmentAddress(Op, Op->Src[0]);
+#endif
+
   RestoreX87State(Op, Mem);
   RestoreSSEState(Mem);
 
@@ -3197,10 +3264,42 @@ void OpDispatchBuilder::FXRStoreOp(OpcodeArgs) {
 void OpDispatchBuilder::XRstorOpImpl(OpcodeArgs) {
   const auto OpSize = GetGPROpSize();
 
+#ifdef __SWITCH2__
+  const uint64_t Supported = CTX->HostFeatures.SupportsAVX() ? 7 : 3;
+  constexpr uint64_t CompactedBit = 1ULL << 63;
+  CheckXstateOperand(Op, _And(OpSize::i64Bit, XSaveBase(Op), Constant(63)));
+  {
+    auto Base = XSaveBase(Op);
+    auto State = _LoadMemGPR(OpSize::i64Bit, Base, Constant(512), OpSize::i8Bit, MemOffsetType::SXTX, 1);
+    auto Format = _LoadMemGPR(OpSize::i64Bit, Base, Constant(520), OpSize::i8Bit, MemOffsetType::SXTX, 1);
+    auto Compact = _Bfe(OpSize::i64Bit, 1, 63, Format);
+    auto InvalidFormat = _Or(OpSize::i64Bit, _Andn(OpSize::i64Bit, State, Format),
+                              _And(OpSize::i64Bit, Format, Constant(~(CompactedBit | Supported))));
+    Ref Invalid = _Select(OpSize::i64Bit, OpSize::i64Bit, CondClass::NEQ, Compact, Constant(0), InvalidFormat, Format);
+    Invalid = _Or(OpSize::i64Bit, Invalid, _And(OpSize::i64Bit, State, Constant(~Supported)));
+    for (unsigned Offset = 528; Offset < 576; Offset += 8) {
+      Ref Reserved = _LoadMemGPR(OpSize::i64Bit, Base, Constant(Offset), OpSize::i8Bit, MemOffsetType::SXTX, 1);
+      if (Offset != 528) {
+        Reserved = _Select(OpSize::i64Bit, OpSize::i64Bit, CondClass::NEQ, Compact, Constant(0), Reserved, Constant(0));
+      }
+      Invalid = _Or(OpSize::i64Bit, Invalid, Reserved);
+    }
+    CheckXstateOperand(Op, Invalid);
+  }
+#endif
+
   // If a bit in our XSTATE_BV is set, then we restore from that region of the XSAVE area,
   // otherwise, if not set, then we need to set the relevant data the bit corresponds to
   // to it's defined initial configuration.
   const auto RestoreIfFlagSetOrDefault = [this, Op, OpSize](uint32_t BitIndex, auto restore_fn, auto default_fn, uint32_t FieldSize = 1) {
+#ifdef __SWITCH2__
+    auto Requested = _Bfe(OpSize, FieldSize, BitIndex, LoadGPRRegister(X86State::REG_RAX));
+    auto Apply = CreateNewCodeBlockAfter(GetCurrentBlock());
+    auto Skip = CreateNewCodeBlockAfter(Apply);
+    CondJump(Requested, Constant(0), Apply, Skip, CondClass::NEQ);
+    SetCurrentCodeBlock(Apply);
+    StartNewBlock();
+#endif
     // Set up base address for the XSAVE region to restore from, and also read
     // the XSTATE_BV bit flags out of the XSTATE header.
     //
@@ -3229,7 +3328,48 @@ void OpDispatchBuilder::XRstorOpImpl(OpcodeArgs) {
     SetJumpTarget(DefaultExitJump, ExitBlock);
     SetCurrentCodeBlock(ExitBlock);
     StartNewBlock();
+#ifdef __SWITCH2__
+    Jump(Skip);
+    SetCurrentCodeBlock(Skip);
+    StartNewBlock();
+#endif
   };
+
+#ifdef __SWITCH2__
+  {
+    auto Mask = LoadGPRRegister(X86State::REG_RAX);
+    auto Base = XSaveBase(Op);
+    auto Format = _LoadMemGPR(OpSize::i64Bit, Base, Constant(520), OpSize::i8Bit, MemOffsetType::SXTX, 1);
+    auto Compact = _Bfe(OpSize::i64Bit, 1, 63, Format);
+    auto Requested = _Select(OpSize::i64Bit, OpSize::i64Bit, CondClass::NEQ, Compact, Constant(0), Constant(2), Constant(6));
+    auto Apply = CreateNewCodeBlockAfter(GetCurrentBlock());
+    auto Skip = CreateNewCodeBlockAfter(Apply);
+    CondJump(_And(OpSize::i64Bit, Requested, Mask), Constant(0), Apply, Skip, CondClass::NEQ);
+    SetCurrentCodeBlock(Apply);
+    StartNewBlock();
+    Base = XSaveBase(Op);
+    Format = _LoadMemGPR(OpSize::i64Bit, Base, Constant(520), OpSize::i8Bit, MemOffsetType::SXTX, 1);
+    auto State = _LoadMemGPR(OpSize::i64Bit, Base, Constant(512), OpSize::i8Bit, MemOffsetType::SXTX, 1);
+    auto Initialize = _And(OpSize::i64Bit, _Bfe(OpSize::i64Bit, 1, 63, Format),
+                           _Bfe(OpSize::i64Bit, 1, 1, _Xor(OpSize::i64Bit, State, Constant(2))));
+    auto Init = CreateNewCodeBlockAfter(GetCurrentBlock());
+    auto Load = CreateNewCodeBlockAfter(Init);
+    CondJump(Initialize, Constant(0), Init, Load, CondClass::NEQ);
+    SetCurrentCodeBlock(Init);
+    StartNewBlock();
+    RestoreMXCSRState(Constant(0x1f80));
+    Jump(Skip);
+    SetCurrentCodeBlock(Load);
+    StartNewBlock();
+    auto MXCSR = _LoadMemGPR(OpSize::i32Bit, XSaveBase(Op), Constant(24), OpSize::i8Bit, MemOffsetType::SXTX, 1);
+    CheckXstateOperand(Op, _And(OpSize::i64Bit, MXCSR, Constant(0xffff0000)));
+    MXCSR = _LoadMemGPR(OpSize::i32Bit, XSaveBase(Op), Constant(24), OpSize::i8Bit, MemOffsetType::SXTX, 1);
+    RestoreMXCSRState(MXCSR);
+    Jump(Skip);
+    SetCurrentCodeBlock(Skip);
+    StartNewBlock();
+  }
+#endif
 
   // x87
   {
@@ -3245,6 +3385,8 @@ void OpDispatchBuilder::XRstorOpImpl(OpcodeArgs) {
       2, [this, Op] { std::invoke(RestoreAVXStateFunc, this, XSaveBase(Op)); }, [this] { std::invoke(DefaultAVXStateFunc, this); });
   }
 
+
+#ifndef __SWITCH2__
   {
     // We need to restore the MXCSR if either SSE or AVX are requested to be saved
     RestoreIfFlagSetOrDefault(
@@ -3256,6 +3398,7 @@ void OpDispatchBuilder::XRstorOpImpl(OpcodeArgs) {
       },
       [] { /* Intentionally do nothing*/ }, 2);
   }
+#endif
 }
 
 void OpDispatchBuilder::RestoreX87State(OpcodeArgs, Ref MemBase) {

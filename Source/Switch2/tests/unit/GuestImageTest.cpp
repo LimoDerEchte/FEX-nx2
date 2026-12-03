@@ -303,6 +303,188 @@ void CheckFixedElf(GuestArena& Arena, Backend& Backend) {
   Rejected(Bad);
 }
 
+
+// An i386 ELF: Elf32 structures (the program header fields are ordered differently), placed below 4 GiB.
+struct Elf32File {
+  static constexpr uint32_t Code = 0x08048000, DataAddress = 0x0804b123;
+  Elf32_Ehdr Header {};
+  std::array<Elf32_Phdr, 4> Loads {};
+  std::vector<uint8_t> Bytes;
+
+  explicit Elf32File(uint16_t Type = ET_EXEC) : Bytes(3 * PageSize, 0xa5) {
+    std::memcpy(Header.e_ident, ELFMAG, SELFMAG);
+    Header.e_ident[EI_CLASS] = ELFCLASS32;
+    Header.e_ident[EI_DATA] = ELFDATA2LSB;
+    Header.e_ident[EI_VERSION] = Header.e_version = EV_CURRENT;
+    Header.e_ehsize = sizeof(Header);
+    Header.e_machine = EM_386;
+    Header.e_type = Type;
+    Header.e_phoff = sizeof(Header);
+    Header.e_phnum = 2;
+    Header.e_phentsize = sizeof(Elf32_Phdr);
+    // A PIE and an interpreter start at address 0; an executable has its own addresses.
+    const uint32_t Start = Type == ET_EXEC ? Code : 0;
+    Header.e_entry = Start + 0x200;
+    Loads[0] = {PT_LOAD, 0, Start, Start, 0x300, 0x300, PF_R | PF_X, PageSize};
+    Loads[1] = {PT_LOAD, PageSize + 0x123, Start + 0x3123, Start + 0x3123, 4, 2 * PageSize, RW, PageSize};
+  }
+
+  std::span<const uint8_t> File() {
+    std::memcpy(Bytes.data(), &Header, sizeof(Header));
+    std::memcpy(Bytes.data() + sizeof(Header), Loads.data(), sizeof(Loads));
+    return Bytes;
+  }
+  // Adds PT_INTERP and PT_DYNAMIC (a dynamic i386 program).
+  void MakeDynamic(const char* Interpreter) {
+    constexpr uint32_t InterpOffset = 0x280, DynamicOffset = 0x240, StrOffset = 0x2c0;
+    const uint32_t Start = Header.e_type == ET_EXEC ? Code : 0;
+    Header.e_phnum = 4;
+    Loads[2] = {PT_INTERP, InterpOffset, Start + InterpOffset, Start + InterpOffset, static_cast<uint32_t>(std::strlen(Interpreter) + 1),
+                static_cast<uint32_t>(std::strlen(Interpreter) + 1), PF_R, 1};
+    const Elf32_Dyn Dyn[] = {{DT_STRTAB, {Start + StrOffset}}, {DT_NULL, {0}}};
+    Loads[3] = {PT_DYNAMIC, DynamicOffset, Start + DynamicOffset, Start + DynamicOffset, static_cast<uint32_t>(sizeof(Dyn)), static_cast<uint32_t>(sizeof(Dyn)), PF_R, 4};
+    std::memcpy(Bytes.data() + InterpOffset, Interpreter, std::strlen(Interpreter) + 1);
+    std::memcpy(Bytes.data() + DynamicOffset, Dyn, sizeof(Dyn));
+  }
+};
+
+void CheckElf32(GuestArena& Arena) {
+  Elf32File Exec;
+  ElfImage Legacy, Image;
+  // The legacy loader (no arena) is x86-64 only.
+  CHECK(LoadElf(Exec.File(), Legacy));
+  CHECK(!PrepareElf(Exec.File(), Arena, Image));
+  CHECK(Image.Is32 && Image.View && !Image.Storage && Image.Base == 0 && Image.Entry == Exec.Header.e_entry);
+  CHECK(Image.ProgramHeaders == Elf32File::Code + sizeof(Elf32_Ehdr) && Image.ProgramHeaderCount == 2);
+  CHECK(Image.GetSegments().size() == 2 && Image.GetSegments()[1].Start == Elf32File::DataAddress);
+  auto* Entry = Image.View->Translate(Image.Entry, 1, PF_X);
+  CHECK(Entry && *Entry == 0xa5 && !Image.View->Translate(Image.Entry, 1, PF_W));
+  CHECK(!Image.View->Translate(Elf32File::DataAddress - 0x123 + PageSize, 1, PF_R)); // the second data page is not committed yet
+  CHECK(Image.View->Commit(Elf32File::DataAddress - 0x123 + PageSize, PageSize));
+  CHECK(*Image.View->Translate(Elf32File::DataAddress, 1, RW) == 0xa5);
+  CHECK(*Image.View->Translate(Elf32File::DataAddress + 4, 1, RW) == 0); // bss after the file bytes
+  Image = {};
+
+  const auto Rejected = [&](Elf32File File) {
+    ElfImage Out;
+    CHECK(PrepareElf(File.File(), Arena, Out));
+    CHECK(!Out.View);
+  };
+  auto Bad = Exec;
+  Bad.Header.e_machine = EM_X86_64; // class 32 with the 64-bit machine
+  Rejected(Bad);
+  Bad = Exec;
+  Bad.Header.e_phentsize = sizeof(Elf64_Phdr);
+  Rejected(Bad);
+  Bad = Exec;
+  Bad.Header.e_ehsize = sizeof(Elf64_Ehdr);
+  Rejected(Bad);
+  Bad = Exec;
+  Bad.Loads[1].p_vaddr = static_cast<uint32_t>(CompatTaskSize - PageSize + 0x123); // memsz runs past TASK_SIZE
+  Rejected(Bad);
+  Bad = Exec;
+  Bad.Loads[0].p_vaddr = 0x123; // below the first page and not congruent to its file offset
+  Rejected(Bad);
+  Bad = Exec;
+  Bad.Loads[1].p_vaddr = Elf32File::Code + 0x100; // overlaps the first segment's page
+  Rejected(Bad);
+  Bad = Exec;
+  Bad.Header.e_entry = Elf32File::DataAddress; // not in an executable segment
+  Rejected(Bad);
+  Bad = Exec;
+  Bad.Header.e_phoff = 0xffffffff;
+  Rejected(Bad);
+  Bad = Exec;
+  Bad.Header.e_type = ET_REL;
+  Rejected(Bad);
+
+  // A dynamic executable and its interpreter, both ET_DYN: the program at the i386 PIE base, the interpreter top-down.
+  constexpr char Interp[] = "/lib/ld-linux.so.2";
+  Elf32File Pie {ET_DYN};
+  Pie.MakeDynamic(Interp);
+  ElfImage Program;
+  CHECK(!PrepareElf(Pie.File(), Arena, Program));
+  CHECK(Program.Is32 && Program.Interpreter == Interp && Program.Base == CompatPieBase);
+  CHECK(Program.Entry == CompatPieBase + Pie.Header.e_entry && Program.ProgramHeaders == CompatPieBase + sizeof(Elf32_Ehdr));
+  CHECK(Program.GetSegments()[0].Start == CompatPieBase && Program.ProgramHeaderCount == 4);
+  CHECK(*Program.View->Translate(Program.Entry, 1, PF_X) == 0xa5);
+  Elf32File Loader {ET_DYN};
+  ElfImage Interpreter;
+  CHECK(!PrepareElfInterpreter(Loader.File(), Program, Interpreter));
+  CHECK(Interpreter.Is32 && Interpreter.View == Program.View && Interpreter.Base && Interpreter.Base < CompatMmapTop);
+  CHECK(Interpreter.Base % PageSize == 0 && Interpreter.Entry == Interpreter.Base + Loader.Header.e_entry);
+  CHECK(*Program.View->Translate(Interpreter.Entry, 1, PF_X) == 0xa5);
+  CHECK(Interpreter.Base + 0x6000 <= CompatMmapTop);
+  // The next range placed there goes below the first interpreter, and a program that is still mapped keeps its bytes.
+  ElfImage Second;
+  CHECK(!PrepareElfInterpreter(Loader.File(), Program, Second));
+  CHECK(Second.Base + 0x6000 <= Interpreter.Base && *Program.View->Translate(Interpreter.Entry, 1, PF_X) == 0xa5);
+  CHECK(*Program.View->Translate(Program.Entry, 1, PF_X) == 0xa5);
+
+  // The classes must agree: a 32-bit interpreter cannot serve a 64-bit program and the reverse.
+  FixedFile Source64;
+  ElfImage Program64;
+  CHECK(!PrepareElf(Source64.File(), Arena, Program64));
+  const auto Mapped = Program64.View;
+  ElfImage Wrong;
+  CHECK(PrepareElfInterpreter(Loader.File(), Program64, Wrong) && !Wrong.View);
+  FixedFile Pie64;
+  Pie64.Header.e_type = ET_DYN;
+  Pie64.Loads[0].p_align = PageSize;
+  Pie64.Loads[1].p_vaddr -= Data - 4 * G;
+  CHECK(PrepareElfInterpreter(Pie64.File(), Program, Wrong) && !Wrong.View);
+  CHECK(Program64.View == Mapped);
+
+  // FindFreeBelow skips mappings and respects the floor.
+  GuestMemoryView View {Arena};
+  CHECK(View.FindFreeBelow(2 * PageSize, 0x10000000, 0x1000) == 0x10000000 - 2 * PageSize);
+  CHECK(View.MapPrivate(0x0fff0000, 0x10000, RW));
+  CHECK(View.FindFreeBelow(2 * PageSize, 0x10000000, 0x1000) == 0x0fff0000 - 2 * PageSize);
+  CHECK(View.MapPrivate(0x0ffee000, PageSize, RW));
+  CHECK(View.FindFreeBelow(2 * PageSize, 0x10000000, 0x1000) == 0x0ffec000);
+  CHECK(!View.FindFreeBelow(2 * PageSize, 0x10000000, 0x0fff0000));
+  CHECK(!View.FindFreeBelow(0x20000000, 0x10000000, 0x1000));
+}
+
+// A real i386 binary (the build's hello32 programs): the whole image is placed below 4 GiB and its bytes are the file's.
+void CheckRealElf32(GuestArena& Arena, const char* Path) {
+  std::ifstream File {Path, std::ios::binary};
+  CHECK(File);
+  const std::vector<uint8_t> Bytes {std::istreambuf_iterator<char>(File), std::istreambuf_iterator<char>()};
+  CHECK(Bytes.size() >= sizeof(Elf32_Ehdr));
+  Elf32_Ehdr Header {};
+  std::memcpy(&Header, Bytes.data(), sizeof(Header));
+  ElfImage Legacy, Image;
+  const auto* Error = PrepareElf(Bytes, Arena, Image);
+  if (Error) std::fprintf(stderr, "%s: %s\n", Path, Error);
+  CHECK(!Error && LoadElf(Bytes, Legacy));
+  CHECK(Image.Is32 && Image.View && Image.Base == (Header.e_type == ET_EXEC ? 0 : CompatPieBase));
+  CHECK(Image.Entry == Image.Base + Header.e_entry && Image.Entry < CompatTaskSize);
+  for (const auto& Seg : Image.GetSegments()) {
+    CHECK(Seg.Start + Seg.Size <= CompatTaskSize);
+    const auto* Host = Seg.FileSize ? Image.View->Translate(Seg.Start, Seg.FileSize, Seg.Flags & (PF_R | PF_W | PF_X)) : nullptr;
+    CHECK(!Seg.FileSize || (Host && std::memcmp(Host, Bytes.data() + Seg.Offset, Seg.FileSize) == 0));
+  }
+  if (!Image.Interpreter.empty()) {
+    // The program's interpreter on this host, when it exists (a Debian i386 libc is staged by the RootFS setup, not here).
+    std::ifstream Loader {Image.Interpreter, std::ios::binary};
+    if (Loader) {
+      const std::vector<uint8_t> Words {std::istreambuf_iterator<char>(Loader), std::istreambuf_iterator<char>()};
+      ElfImage Interpreter;
+      const auto* LoaderError = PrepareElfInterpreter(Words, Image, Interpreter);
+      if (LoaderError) std::fprintf(stderr, "%s: %s\n", Image.Interpreter.c_str(), LoaderError);
+      CHECK(!LoaderError && Interpreter.Is32 && Interpreter.View == Image.View && Interpreter.Base < CompatMmapTop);
+      CHECK(Image.View->Translate(Interpreter.Entry, 1, PF_X));
+    }
+  }
+  auto Mm = std::make_shared<GuestAddressSpace>(Arena);
+  CHECK(Image.View->InstallImage(*Mm));
+  CheckedGuestMemory Memory {Mm};
+  std::array<uint8_t, 1> Byte {};
+  CHECK(Memory.ReadCode(Image.Entry, Byte).Read == 1);
+  std::printf("installed i386 %s (guest entry %#llx)\n", Path, static_cast<unsigned long long>(Image.Entry));
+}
+
 void CheckImageInstallation(GuestArena& Arena) {
   FixedFile File;
   ElfImage Image;
@@ -367,9 +549,15 @@ int main(int Argc, char** Argv) {
   CheckMemoryView(Arena, Pages);
   CHECK(Arena.Committed() == 0);
   CheckFixedElf(Arena, Pages);
+  CheckElf32(Arena);
+  CHECK(Arena.Committed() == 0);
   CheckImageInstallation(Arena);
   CHECK(Arena.Committed() == 0);
-  for (int Index = 1; Index < Argc; ++Index) CheckRealElf(Arena, Argv[Index]);
+  for (int Index = 1; Index < Argc; ++Index) {
+    // An argument named "i386:<path>" is a 32-bit ELF.
+    if (std::strncmp(Argv[Index], "i386:", 5) == 0) CheckRealElf32(Arena, Argv[Index] + 5);
+    else CheckRealElf(Arena, Argv[Index]);
+  }
   CHECK(Arena.Committed() == 0);
   CHECK(munmap(Reservation, Size + G) == 0);
   std::puts("guest address translation and ELF preparation checks passed");

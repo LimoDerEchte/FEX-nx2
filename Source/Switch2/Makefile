@@ -241,7 +241,7 @@ check-ui-includes:
 	@echo "check-ui: include rules ok"
 
 # The guest vDSO (runtime/vdso, M8 Perf 4) against a test [vvar] page.
-$(BUILD)/vdso/GuestVdsoImage.h: runtime/vdso/GuestVdso.c runtime/vdso/GuestVdsoData.h runtime/vdso/GuestVdso.lds runtime/vdso/GuestVdso.map tools/MakeVdso.py
+$(BUILD)/vdso/GuestVdsoImage.h: runtime/vdso/GuestVdso.c runtime/vdso/GuestVdsoData.h runtime/vdso/GuestVdso.lds runtime/vdso/GuestVdso.map runtime/vdso/GuestVdso32.S runtime/vdso/GuestVdso32.map tools/MakeVdso.py
 	python3 -I tools/MakeVdso.py runtime/vdso $(BUILD)/vdso $@
 
 $(BUILD)/guest-vdso-test: tests/unit/VdsoTest.cpp $(BUILD)/vdso/GuestVdsoImage.h
@@ -616,8 +616,8 @@ $(BUILD)/guest-memory-file-test: tests/unit/GuestMemoryFileTest.cpp GuestMemoryF
 $(BUILD)/guest-address-space-test: tests/unit/AddressSpaceTest.cpp CheckedGuestMemory.h GuestAddressSpace.h GuestArena.h GuestElf.h GuestFutex.h $(ROOT)/FEXCore/include/FEXCore/Core/GuestMemory.h | $(BUILD)
 	$(HOST_CXX) -std=c++20 -Wall -Wextra -Werror $(INC) -isystem $(ROOT)/FEXCore/include $< -o $@
 
-check-guest-elf: $(BUILD)/guest-image-test $(BUILD)/fex-hello.elf $(DYNAMIC_DIR)/games/dynamic-demo.elf $(DYNAMIC_DIR)/rootfs/lib/ld-fex-demo-x86-64.so.2
-	$^
+check-guest-elf: $(BUILD)/guest-image-test $(BUILD)/fex-hello.elf $(DYNAMIC_DIR)/games/dynamic-demo.elf $(DYNAMIC_DIR)/rootfs/lib/ld-fex-demo-x86-64.so.2 $(BUILD)/hello32-static.elf $(BUILD)/hello32.elf
+	$(BUILD)/guest-image-test $(wordlist 2,4,$^) i386:$(BUILD)/hello32-static.elf i386:$(BUILD)/hello32.elf
 
 $(BUILD)/guest-image-test: tests/unit/GuestImageTest.cpp runtime/GuestElf.cpp runtime/memory/GuestMemoryView.cpp GuestMemoryView.h GuestElf.h GuestArena.h GuestFutex.h CheckedGuestMemory.h GuestAddressSpace.h $(ROOT)/FEXCore/include/FEXCore/Core/GuestMemory.h | $(BUILD)
 	$(HOST_CXX) -std=c++20 -Wall -Wextra -Werror $(INC) -isystem $(ROOT)/FEXCore/include $(filter %.cpp,$^) -o $@
@@ -651,9 +651,9 @@ FILESYSTEM_TEST_DIR ?= $(BUILD)/guest/sd
 # Stages only test programs, sidecars and helper scripts into
 # $(FILESYSTEM_TEST_DIR)/fex/games: nothing that would overwrite the installed
 # Ubuntu RootFS. The folder is removed first so stale files disappear.
-filesystem-runtime: $(BUILD)/op-bench-debian.elf $(BUILD)/final-pass-suite-debian.elf $(BUILD)/thread-ipc-debian.elf $(BUILD)/glibc-probe-debian.elf $(BUILD)/process-probe-debian.elf $(BUILD)/filesystem-probe-debian.elf $(BUILD)/fs-suite-debian.elf $(BUILD)/name-limit-debian.elf $(BUILD)/proc-suite-debian.elf $(BUILD)/process-acceptance-debian.elf $(BUILD)/comm-suite-debian.elf $(BUILD)/comm-acceptance-debian.elf $(BUILD)/container-suite-debian.elf $(BUILD)/container-acceptance-debian.elf $(BUILD)/pty-suite-debian.elf $(BUILD)/thread-suite-debian.elf $(BUILD)/kernel-files-suite-debian.elf $(BUILD)/non-pie-suite.elf $(BUILD)/non-pie-suite-static.elf $(BUILD)/wayland-color-probe-guest.elf $(BUILD)/perf-suite-debian.elf
+filesystem-runtime: $(BUILD)/op-bench-debian.elf $(BUILD)/final-pass-suite-debian.elf $(BUILD)/thread-ipc-debian.elf $(BUILD)/glibc-probe-debian.elf $(BUILD)/process-probe-debian.elf $(BUILD)/filesystem-probe-debian.elf $(BUILD)/fs-suite-debian.elf $(BUILD)/name-limit-debian.elf $(BUILD)/proc-suite-debian.elf $(BUILD)/process-acceptance-debian.elf $(BUILD)/comm-suite-debian.elf $(BUILD)/comm-acceptance-debian.elf $(BUILD)/container-suite-debian.elf $(BUILD)/container-acceptance-debian.elf $(BUILD)/pty-suite-debian.elf $(BUILD)/thread-suite-debian.elf $(BUILD)/kernel-files-suite-debian.elf $(BUILD)/non-pie-suite.elf $(BUILD)/non-pie-suite-static.elf $(BUILD)/wayland-color-probe-guest.elf $(BUILD)/perf-suite-debian.elf $(BUILD)/compat32-suite.elf $(BUILD)/mixed-mode.elf $(BUILD)/avx-suite.elf $(BUILD)/avx-suite32.elf $(BUILD)/compat32-acceptance.elf
 	rm -rf "$(FILESYSTEM_TEST_DIR)/fex"
-	python3 tools/StageDebian.py --games "$(DEBIAN_ROOT)" "$(FILESYSTEM_TEST_DIR)" $(wordlist 3,5,$^) --filesystem-probe $(word 6,$^) --fs-suite $(word 7,$^) --name-limit-probe $(word 8,$^) --proc-suite $(word 9,$^) --process-acceptance $(word 10,$^) --comm-suite $(word 11,$^) --comm-acceptance $(word 12,$^) --container-suite $(word 13,$^) --container-acceptance $(word 14,$^) --pty-suite $(word 15,$^) --thread-suite $(word 16,$^) --op-bench $(word 1,$^) --final-pass-suite $(word 2,$^) --kernel-files-suite $(word 17,$^) --non-pie-suite $(word 18,$^) --non-pie-suite-static $(word 19,$^) --display-suite $(word 20,$^) --perf-suite $(word 21,$^)
+	python3 tools/StageDebian.py --games "$(DEBIAN_ROOT)" "$(FILESYSTEM_TEST_DIR)" $(wordlist 3,5,$^) --filesystem-probe $(word 6,$^) --fs-suite $(word 7,$^) --name-limit-probe $(word 8,$^) --proc-suite $(word 9,$^) --process-acceptance $(word 10,$^) --comm-suite $(word 11,$^) --comm-acceptance $(word 12,$^) --container-suite $(word 13,$^) --container-acceptance $(word 14,$^) --pty-suite $(word 15,$^) --thread-suite $(word 16,$^) --op-bench $(word 1,$^) --final-pass-suite $(word 2,$^) --kernel-files-suite $(word 17,$^) --non-pie-suite $(word 18,$^) --non-pie-suite-static $(word 19,$^) --display-suite $(word 20,$^) --perf-suite $(word 21,$^) --compat32-suite $(word 22,$^) --mixed-mode $(word 23,$^) --avx-suite $(word 24,$^) --avx-suite32 $(word 25,$^) --compat32-acceptance $(word 26,$^) --i386-sysroot "$(DEBIAN32_ROOT)"
 
 # Filesystem compatibility suite: the Debian guest ELF and a native reference
 # run on the host kernel, as the current user and, where user namespaces
@@ -961,7 +961,7 @@ $(BUILD)/guest-sysfs-test: tests/unit/GuestSysfsTest.cpp GuestSysfs.h GuestInput
 check-guest-evdev: $(BUILD)/guest-evdev-test
 	$<
 
-$(BUILD)/guest-evdev-test: tests/unit/GuestEvdevTest.cpp GuestEvdev.h GuestPosixAcl.h | $(BUILD)
+$(BUILD)/guest-evdev-test: tests/unit/GuestEvdevTest.cpp GuestEvdev.h GuestCompat32.h GuestPosixAcl.h | $(BUILD)
 	$(HOST_CXX) -std=c++20 -Wall -Wextra -Werror $(INC) $< -o $@
 
 .PHONY: check-guest-input-feed
@@ -1027,6 +1027,56 @@ check-guest-mounts: $(BUILD)/guest-mounts-test
 $(BUILD)/guest-mounts-test: tests/unit/GuestMountsTest.cpp GuestMounts.h GuestNamespaces.h GuestCredentials.h | $(BUILD)
 	$(HOST_CXX) -std=c++20 -Wall -Wextra -Werror $(INC) $< -o $@
 
+# M9 Task 1: the i386 syscall layer (numbers, widening, routes, structure layouts) and the i386 hello world programs.
+.PHONY: check-guest-compat32
+check-guest-compat32: $(BUILD)/guest-compat32-test
+	$<
+
+$(BUILD)/guest-compat32-test: tests/unit/GuestCompat32Test.cpp runtime/process/GuestCompat32.h | $(BUILD)
+	$(HOST_CXX) -std=c++20 -Wall -Wextra -Werror $(INC) $< -o $@
+
+.PHONY: hello32 check-hello32-native stage-hello32
+hello32: $(BUILD)/hello32-static.elf $(BUILD)/hello32.elf
+
+# The i386 test programs are compiled against Debian 12's i386 headers and linked against its i686 glibc
+# (`make debian-sysroot-i386`): the build machine's 32-bit glibc may be built for AVX, which the guest CPUID does not
+# offer, and Debian's i386 glibc is what the RootFS runs.
+DEBIAN32_ROOT ?= $(abspath $(BUILD)/debian-sysroot-i386)
+DEBIAN32_CRT = $(DEBIAN32_ROOT)/usr/lib/i386-linux-gnu
+DEBIAN32_LIBS = $(DEBIAN32_ROOT)/lib/i386-linux-gnu
+DEBIAN32_GCC = $(DEBIAN32_ROOT)/usr/lib/gcc/i686-linux-gnu/12
+I386_CFLAGS = -m32 -march=i686 -O2 -fno-pie -nostdinc -isystem "$(shell $(HOST_X86_CC) -print-file-name=include)" \
+	-isystem "$(DEBIAN32_ROOT)/usr/include/i386-linux-gnu" -isystem "$(DEBIAN32_ROOT)/usr/include" -Wall -Wextra -Werror
+I386_STATIC_DEPS = $(DEBIAN32_CRT)/crt1.o $(DEBIAN32_CRT)/crti.o $(DEBIAN32_CRT)/crtn.o $(DEBIAN32_CRT)/libc.a \
+	$(DEBIAN32_GCC)/crtbeginT.o $(DEBIAN32_GCC)/crtend.o $(DEBIAN32_GCC)/libgcc.a $(DEBIAN32_GCC)/libgcc_eh.a
+I386_LINK_STATIC = $(HOST_X86_LD) -m elf_i386 -static "$(DEBIAN32_CRT)/crt1.o" "$(DEBIAN32_CRT)/crti.o" \
+	"$(DEBIAN32_GCC)/crtbeginT.o" $< --start-group "$(DEBIAN32_CRT)/libc.a" "$(DEBIAN32_GCC)/libgcc.a" \
+	"$(DEBIAN32_GCC)/libgcc_eh.a" --end-group "$(DEBIAN32_GCC)/crtend.o" "$(DEBIAN32_CRT)/crtn.o" -o $@
+
+.PHONY: debian-sysroot-i386
+debian-sysroot-i386:
+	python3 -I tools/FetchDebian.py --arch i386 "$(DEBIAN32_ROOT)"
+
+$(BUILD)/hello32.o: tests/guest/Hello32.c | $(BUILD)
+	$(HOST_X86_CC) $(I386_CFLAGS) -c $< -o $@
+
+$(BUILD)/hello32-static.elf: $(BUILD)/hello32.o $(I386_STATIC_DEPS)
+	$(I386_LINK_STATIC)
+
+$(BUILD)/hello32.elf: $(BUILD)/hello32.o $(DEBIAN32_CRT)/crt1.o $(DEBIAN32_CRT)/crti.o $(DEBIAN32_CRT)/crtn.o $(DEBIAN32_LIBS)/libc.so.6
+	$(HOST_X86_LD) -m elf_i386 --dynamic-linker /lib/ld-linux.so.2 -rpath-link "$(DEBIAN32_LIBS)" \
+		"$(DEBIAN32_CRT)/crt1.o" "$(DEBIAN32_CRT)/crti.o" $< "$(DEBIAN32_LIBS)/libc.so.6" \
+		"$(DEBIAN32_CRT)/libc_nonshared.a" "$(DEBIAN32_CRT)/crtn.o" -o $@
+
+check-hello32-native: hello32
+	$(BUILD)/hello32-static.elf; test $$? -eq 42
+	$(BUILD)/hello32.elf; test $$? -eq 42
+
+# Stages both programs into the one SD bundle (build/guest/sd/fex/games), next to the other test programs.
+stage-hello32: hello32
+	mkdir -p $(BUILD)/guest/sd/fex/games
+	cp $(BUILD)/hello32-static.elf $(BUILD)/hello32.elf $(BUILD)/guest/sd/fex/games/
+
 .PHONY: check-guest-seccomp
 check-guest-seccomp: $(BUILD)/guest-seccomp-test
 	$<
@@ -1073,7 +1123,7 @@ $(BUILD)/guest-mqueue-test: tests/unit/GuestMqueueTest.cpp GuestMqueue.h | $(BUI
 check-guest-signals: $(BUILD)/guest-signals-test
 	$<
 
-$(BUILD)/guest-signals-test: tests/unit/GuestSignalsTest.cpp GuestSignals.h | $(BUILD)
+$(BUILD)/guest-signals-test: tests/unit/GuestSignalsTest.cpp GuestSignals.h runtime/process/GuestSignalXstate.h | $(BUILD)
 	$(HOST_CXX) -std=c++20 -Wall -Wextra -Werror $(INC) $< -o $@
 
 .PHONY: check-guest-job-control
@@ -1283,3 +1333,78 @@ $(BUILD)/desktop-icons-test: desktop/tests/IconsTest.cpp $(UI_DIR)/desktop/Deskt
 .PHONY: check-desktop-icons
 check-desktop-icons: $(BUILD)/desktop-icons-test
 	$<
+
+.PHONY: check-compat32-suite-native stage-compat32-suite
+
+$(BUILD)/compat32-suite.o: tests/guest/Compat32Suite.c | $(BUILD)
+	$(HOST_X86_CC) $(I386_CFLAGS) -pthread -c $< -o $@
+
+$(BUILD)/compat32-suite.elf: $(BUILD)/compat32-suite.o $(I386_STATIC_DEPS)
+	$(I386_LINK_STATIC)
+
+check-compat32-suite-native: $(BUILD)/compat32-suite.elf
+	$<; test $$? -eq 42
+
+stage-compat32-suite: $(BUILD)/compat32-suite.elf
+	mkdir -p $(BUILD)/guest/sd/fex/games
+	cp $< $(BUILD)/guest/sd/fex/games/
+	printf '1000 1000\n' > $(BUILD)/guest/sd/fex/games/compat32-suite.elf.user
+
+
+.PHONY: check-mixed-mode-native stage-mixed-mode
+
+# Linked against Debian's x86-64 glibc like non-pie-suite-static (the build machine's may use AVX).
+$(BUILD)/mixed-mode.o: tests/guest/MixedMode.c | $(BUILD)
+	$(HOST_X86_CC) -m64 -march=x86-64 -O2 -fno-pie -Wall -Wextra -Werror -c $< -o $@
+
+$(BUILD)/compat32-acceptance.o: tests/guest/Compat32Acceptance.c | $(BUILD)
+	$(HOST_X86_CC) -m64 -march=x86-64 -O2 -fno-pie -Wall -Wextra -Werror -c $< -o $@
+
+$(BUILD)/mixed-mode.elf $(BUILD)/compat32-acceptance.elf $(BUILD)/avx-suite.elf: $(BUILD)/%.elf: $(BUILD)/%.o $(DEBIAN_CRT)/crt1.o $(DEBIAN_CRT)/crti.o $(DEBIAN_CRT)/crtn.o $(DEBIAN_CRT)/libc.a $(DEBIAN_GCC)/crtbeginT.o $(DEBIAN_GCC)/crtend.o $(DEBIAN_GCC)/libgcc.a $(DEBIAN_GCC)/libgcc_eh.a
+	$(HOST_X86_LD) -m elf_x86_64 -static "$(DEBIAN_CRT)/crt1.o" "$(DEBIAN_CRT)/crti.o" \
+		"$(DEBIAN_GCC)/crtbeginT.o" $< --start-group "$(DEBIAN_CRT)/libc.a" "$(DEBIAN_GCC)/libgcc.a" \
+		"$(DEBIAN_GCC)/libgcc_eh.a" --end-group "$(DEBIAN_GCC)/crtend.o" "$(DEBIAN_CRT)/crtn.o" -o $@
+
+check-mixed-mode-native: $(BUILD)/mixed-mode.elf
+	$<; test $$? -eq 42
+
+stage-mixed-mode: $(BUILD)/mixed-mode.elf
+	mkdir -p $(BUILD)/guest/sd/fex/games
+	cp $< $(BUILD)/guest/sd/fex/games/
+	printf '1000 1000\n' > $(BUILD)/guest/sd/fex/games/mixed-mode.elf.user
+
+.PHONY: stage-compat32-acceptance check-compat32-acceptance-native
+stage-compat32-acceptance: $(BUILD)/compat32-acceptance.elf $(BUILD)/compat32-suite.elf
+	python3 tools/StageDebian.py --games "$(DEBIAN_ROOT)" "$(FILESYSTEM_TEST_DIR)" \
+		--compat32-acceptance $< --compat32-suite $(word 2,$^) --i386-sysroot "$(DEBIAN32_ROOT)"
+
+check-compat32-acceptance-native: $(BUILD)/compat32-acceptance.elf $(BUILD)/compat32-suite.elf
+	bash tests/guest/Compat32Acceptance.sh "$(DEBIAN32_ROOT)" "$(abspath $(word 2,$^))"; test $$? -eq 42
+
+.PHONY: check-avx-suite-native check-avx-suite32-native stage-avx-suite
+
+$(BUILD)/avx-suite.o: tests/guest/AvxSuite.c | $(BUILD)
+	$(HOST_X86_CC) -m64 -march=x86-64 -mavx2 -mfma -O2 -fno-pie -ffp-contract=off -Wall -Wextra -Werror -c $< -o $@
+
+$(BUILD)/avx-suite32.o: tests/guest/AvxSuite.c | $(BUILD)
+	$(HOST_X86_CC) $(I386_CFLAGS) -mavx2 -ffp-contract=off -c $< -o $@
+
+$(BUILD)/avx-suite32.elf: $(BUILD)/avx-suite32.o $(I386_STATIC_DEPS)
+	$(I386_LINK_STATIC)
+
+check-avx-suite-native: $(BUILD)/avx-suite.elf
+	$<; test $$? -eq 42
+
+check-avx-suite32-native: $(BUILD)/avx-suite32.elf
+	$<; test $$? -eq 42
+
+stage-avx-suite: $(BUILD)/avx-suite.elf $(BUILD)/avx-suite32.elf $(BUILD)/perf-suite-debian.elf
+	mkdir -p $(BUILD)/guest/sd/fex/games
+	cp $(wordlist 1,2,$^) $(BUILD)/guest/sd/fex/games/
+	printf '1000 1000\n' > $(BUILD)/guest/sd/fex/games/avx-suite.elf.user
+	printf '1000 1000\n' > $(BUILD)/guest/sd/fex/games/avx-suite32.elf.user
+	cp $(word 3,$^) $(BUILD)/guest/sd/fex/games/perf-suite.elf
+	cp $(word 3,$^) $(BUILD)/guest/sd/fex/games/perf-suite-avx.elf
+	printf '%s\n' -d /home/fex -g avx > $(BUILD)/guest/sd/fex/games/perf-suite-avx.elf.args
+	printf '1000 1000\n' > $(BUILD)/guest/sd/fex/games/perf-suite-avx.elf.user
+	touch $(BUILD)/guest/sd/fex/games/perf-suite-avx.elf.log-output

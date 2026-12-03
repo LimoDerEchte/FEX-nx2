@@ -155,7 +155,7 @@ void ShellScreen::Banner(Tab& T) {
   CellColor Focus, Inactive;
   Focus.K = CellColor::Kind::Focus;
   Inactive.K = CellColor::Kind::Inactive;
-  T.Grid.PrintStyled("FEX-Emu " + Be.FexBuild() + " \xC2\xB7 x86-64 guest on ARM64", Focus, true);
+  T.Grid.PrintStyled("FEX-Emu " + Be.FexBuild() + " \xC2\xB7 x86 guest on ARM64", Focus, true);
   const std::string Name = Be.Rootfs().Name.empty() ? std::string("RootFS") : Be.Rootfs().Name;
   T.Grid.PrintStyled("RootFS " + Name + " mounted at /", Inactive, false);
 }

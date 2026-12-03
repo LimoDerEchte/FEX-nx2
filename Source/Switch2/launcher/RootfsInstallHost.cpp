@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: MIT
 // The console side of the RootFS installer (GuestRootfsInstall.h): the SD card paths, free space, plain HTTP over the socket
-// service, the guest filesystem writer, the wipe of an installed RootFS, and the guest run of "dpkg --configure -a" for the extra
-// packages. The Installation screen (ui/screens/install.cpp) drives it through ui::InstallEvents: the installer's log lines, steps
+// service, the guest filesystem writer, the wipe of an installed RootFS, and the guest runs of dpkg and APT. The Installation screen (ui/screens/install.cpp) drives it through ui::InstallEvents: the installer's log lines, steps
 // and progress go to the screen, Pump() draws a frame, Cancelled() is the screen's cancel. A cancelled or failed install removes
 // everything it created.
 #include "GuestRootFS.h"
@@ -139,10 +138,10 @@ bool WipeOnWorker(ui::InstallEvents& Events, std::string& Error, const std::func
   return Ok;
 }
 
-// The guest run of dpkg: its output and the launcher's stage lines go to the install log, and the UI draws frames while it runs.
-class DpkgHost final : public GuestHost {
+// For each guest setup command, its output and the launcher's stage lines go to the install log, and the UI draws frames while it runs.
+class InstallCommandHost final : public GuestHost {
 public:
-  explicit DpkgHost(ui::InstallEvents& Events) : Events {Events} {}
+  explicit InstallCommandHost(ui::InstallEvents& Events) : Events {Events} {}
   void Output(const char* Data, size_t Size) override { Lines.Push(Data, Size); }
   bool Stopped() override { return Stop.load(); }
   bool MainTick() override {
@@ -182,10 +181,9 @@ private:
   bool InEscape {};
 };
 
-// dpkg --configure -a in the guest as root (the extra packages are only unpacked by the installer).
-bool RunDpkgConfigure(ui::InstallEvents& Events, std::string& Detail) {
+bool RunInstallCommand(ui::InstallEvents& Events, const char* Program, const std::vector<std::string>& Arguments, std::string& Detail) {
   ElfImage Image, Interpreter;
-  if (const auto* Error = ReadRootfsElf("/usr/bin/dpkg", Image, Interpreter)) {
+  if (const auto* Error = ReadRootfsElf(Program, Image, Interpreter)) {
     Detail = Error;
     return false;
   }
@@ -194,14 +192,13 @@ bool RunDpkgConfigure(ui::InstallEvents& Events, std::string& Detail) {
   Segments.insert(Segments.end(), InterpreterSegments.begin(), InterpreterSegments.end());
   SetLaunchCredentials(std::pair<uint32_t, uint32_t> {0, 0});
   SetRecoveryTestLaunch(false);
-  DpkgHost Host(Events);
+  InstallCommandHost Host(Events);
   SetGuestHost(&Host);
   SetStageSink([&Host](const char* Text) {
     Host.Lines.Push(Text, std::strlen(Text));
     Host.Lines.Push("\n", 1);
   });
-  const std::vector<std::string> Arguments {"--configure", "-a"};
-  const auto Exit = RunGuest(Interpreter.Entry ? Interpreter.Entry : Image.Entry, Segments, Root, "/usr/bin/dpkg", Arguments, &Image,
+  const auto Exit = RunGuest(Interpreter.Entry ? Interpreter.Entry : Image.Entry, Segments, Root, Program, Arguments, &Image,
                              Interpreter.Base, "/", false, false);
   SetStageSink(nullptr);
   SetGuestHost(nullptr);
@@ -209,11 +206,11 @@ bool RunDpkgConfigure(ui::InstallEvents& Events, std::string& Detail) {
   Host.Flush();
   SetLaunchCredentials(std::nullopt);
   if (!Exit) {
-    Detail = "dpkg did not reach exit";
+    Detail = std::string(Program) + " did not reach exit";
     return false;
   }
   if (*Exit != 0) {
-    Detail = "dpkg exited with status " + std::to_string(*Exit);
+    Detail = std::string(Program) + " exited with status " + std::to_string(*Exit);
     return false;
   }
   return true;
@@ -271,7 +268,9 @@ public:
     return {Primary, Secondary};
   }
   void RandomBytes(uint8_t* Data, size_t Size) override { randomGet(Data, Size); }
-  bool ConfigureExtras(std::string& Detail) override { return RunDpkgConfigure(Events, Detail); }
+  bool RunSetupCommand(const char* Program, const std::vector<std::string>& Arguments, std::string& Detail) override {
+    return RunInstallCommand(Events, Program, Arguments, Detail);
+  }
   int64_t Now() override { return static_cast<int64_t>(std::time(nullptr)); }
 
 private:

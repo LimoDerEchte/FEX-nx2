@@ -139,7 +139,7 @@ std::string InstallScreen::Subtitle() const {
   if (Req.WipeOnly)
     return "Removing " + WipeWhat;
   const RootfsImage& I = Req.Image;
-  std::string S = (I.Name.empty() ? std::string("RootFS") : I.Name) + " \xC2\xB7 x86-64";
+  std::string S = (I.Name.empty() ? std::string("RootFS") : I.Name) + " \xC2\xB7 x86";
   const uint64_t Bytes = InstallDownloadBytes(I, !Req.LocalPath.empty(), Req.Extras);
   if (!Req.LocalPath.empty())
     S += " \xC2\xB7 from the SD card";

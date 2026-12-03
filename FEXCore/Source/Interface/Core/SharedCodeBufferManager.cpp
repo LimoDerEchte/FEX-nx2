@@ -39,12 +39,14 @@ CodeBuffer::CodeBuffer(size_t Size, bool ShouldBeNamed)
   : AllocatedSize(Size) {
 #ifdef __SWITCH2__
   constexpr Result OutOfMemory = MAKERESULT(Module_Libnx, LibnxError_OutOfMemory);
-  Result Status = ExecutableMemory.Create(AllocatedSize);
+  // No staging copy: blocks are published by range from PublishScratch (StoreCode), which halves the heap a code
+  // buffer costs (M9 0.22.16; before, every buffer held its size twice).
+  Result Status = ExecutableMemory.CreatePublishOnly(AllocatedSize);
   // The current code buffer must stay mapped during rollover. If the
   // allocator cannot fit the new buffer, keep a smaller translation cache.
   while (Status == OutOfMemory && AllocatedSize > INITIAL_CODE_SIZE) {
     AllocatedSize /= 2;
-    Status = ExecutableMemory.Create(AllocatedSize);
+    Status = ExecutableMemory.CreatePublishOnly(AllocatedSize);
   }
   if (R_FAILED(Status)) {
     LogMan::Msg::EFmt("Failed to allocate Switch 2 code cache: {:#x}, requested {} bytes, last attempt {} bytes, live {} bytes, created {}, closed {}",
@@ -105,7 +107,11 @@ void CodeBuffer::StoreCode(uint8_t* Destination, const void* Source, size_t Size
 #ifdef __SWITCH2__
   const size_t Offset = Destination - Ptr;
   std::lock_guard Lock {PublicationMutex};
-  auto* Writable = ExecutableMemory.Writable() + Offset;
+  const bool PublishOnly = ExecutableMemory.IsPublishOnly();
+  if (PublishOnly) {
+    PublishScratch.resize(Size);
+  }
+  auto* Writable = PublishOnly ? PublishScratch.data() : ExecutableMemory.Writable() + Offset;
   std::memcpy(Writable, Source, Size);
   // An exit slot is reachable for exactly as long as its published block.
   constexpr size_t SlotsPerChunk = 1024;
@@ -118,7 +124,7 @@ void CodeBuffer::StoreCode(uint8_t* Destination, const void* Source, size_t Size
     const auto Slot = reinterpret_cast<uint64_t>(&LinkSlotChunks.back()[--LinkSlotsLeft]);
     std::memcpy(Writable + SlotOffset, &Slot, sizeof(Slot));
   }
-  const Result Status = ExecutableMemory.PublishRange(Offset, Size);
+  const Result Status = PublishOnly ? ExecutableMemory.PublishFrom(Offset, Writable, Size) : ExecutableMemory.PublishRange(Offset, Size);
   if (R_FAILED(Status)) {
     LogMan::Msg::EFmt("Failed to publish Switch 2 code cache range: {:#x}", Status);
     std::abort();
@@ -173,29 +179,40 @@ fextl::shared_ptr<CodeBuffer> SharedCodeBufferManager::AllocateNew(size_t Size) 
 }
 
 fextl::shared_ptr<CodeBuffer> SharedCodeBufferManager::GetLatest() {
+  std::lock_guard Lock {LatestMutex};
   if (!Latest) {
     AllocateNew(INITIAL_CODE_SIZE);
   }
   return Latest;
 }
 
-fextl::shared_ptr<CodeBuffer> SharedCodeBufferManager::StartLargerCodeBuffer() {
+fextl::shared_ptr<CodeBuffer> SharedCodeBufferManager::StartLargerCodeBuffer(const CodeBuffer* Current) {
+  std::lock_guard Lock {LatestMutex};
   if (!Latest) {
     // Allocate initial CodeBuffer and return it
-    return GetLatest();
+    return AllocateNew(INITIAL_CODE_SIZE);
+  }
+  if (Latest.get() != Current) {
+    // Another thread already replaced the full buffer.
+    return Latest;
   }
 
-  auto NewCodeBufferSize = GetLatest()->TotalAllocationSize();
+  auto NewCodeBufferSize = Latest->TotalAllocationSize();
   NewCodeBufferSize = std::min<size_t>(NewCodeBufferSize * 2, MAX_CODE_SIZE);
   return AllocateNew(NewCodeBufferSize);
 }
 
 fextl::shared_ptr<CodeBuffer> SharedCodeBufferManager::StartMaximalCodeBuffer() {
+  std::lock_guard Lock {LatestMutex};
   return AllocateNew(MAX_CODE_SIZE);
 }
 } // namespace FEXCore::CPU
 
 #ifdef __SWITCH2__
+size_t FEXCore::Switch2::LiveCodeHeapBytes() {
+  return FEXCore::Switch2::JitMemory::LiveHeap();
+}
+
 size_t FEXCore::Switch2::LiveCodeBufferBytes() {
   return CPU::LiveCodeBufferBytes.load();
 }

@@ -927,7 +927,11 @@ FEXCore::CPUID::FunctionResults CPUIDEmu::Function_0Dh(uint32_t Leaf) const {
     Res.edx = 0; // Upper 32-bits of XFeatureSupportedMask
   } else if (Leaf == 1) {
     Res.eax = (1 << 0) | // XSAVEOPT
+#ifdef __SWITCH2__
+              (SupportsAVX() << 1) | // XSAVEC (and XRSTOR)
+#else
               (0 << 1) | // XSAVEC (and XRSTOR)
+#endif
               (0 << 2) | // XGETBV - XGETBV with ECX=1 supported
               (0 << 3);  // XSAVES - XSAVES, XRSTORS, and IA32_XSS supported
 

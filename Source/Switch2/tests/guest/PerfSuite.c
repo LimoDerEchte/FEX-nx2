@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT
 // M8 Perf 0: guest x86-64 performance probes, the counterpart of the native probe
-// (probes/PerfProbe.cpp). Groups: cpu, memory, jit, syscalls, threads, libc, fs, namespace, strings, risky. Each group runs
+// (probes/PerfProbe.cpp). Groups: cpu, memory, jit, syscalls, threads, libc, fs, namespace, strings, risky, avx. Each group runs
 // in a child process, so a guest fault ends only that group. Every result is one line "PERF {json}" on stdout, which
 // the launcher writes to its log (at Standard logging only with the .log-output sidecar); tools/PerfReport.py collects
 // them. docs/perf/README.md describes the runs.
@@ -1418,6 +1418,55 @@ static void GroupLibc(void) {
   munmap(B, Largest + 4096);
 }
 
+// ---- AVX -----------------------------------------------------------------------------------------------------------
+
+static __attribute__((target("avx2"), noinline)) void AvxArithmetic(uint64_t Calls) {
+  __m256i Value = _mm256_setzero_si256();
+  const __m256i Step = _mm256_set1_epi32(1);
+  for (uint64_t I = 0; I < Calls; ++I) {
+    __asm__ volatile("vpaddd %1, %0, %0" : "+x"(Value) : "x"(Step));
+  }
+}
+
+static void GroupAvx(void) {
+  const size_t Size = 1 << 20;
+  const uint64_t Calls = 16;
+  char* Src = AllocPages(Size);
+  char* Dst = AllocPages(Size);
+  if (!Src || !Dst) {
+    if (Src) munmap(Src, Size);
+    if (Dst) munmap(Dst, Size);
+    return;
+  }
+  memset(Src, 'a', Size - 1);
+  Src[Size - 1] = 0;
+  void* (*volatile Copy)(void*, const void*, size_t) = memcpy;
+  size_t (*volatile Length)(const char*) = strlen;
+  Stats S;
+  MEASURE(S, 5, Calls, {
+    for (uint64_t I = 0; I < Calls; ++I) Copy(Dst, Src, Size);
+  });
+  EmitRate("memcpy", "{\"bytes\":1048576}", S, "gb_per_s", (double)Size / S.Median, "ns per call, glibc");
+  MEASURE(S, 5, Calls, {
+    for (uint64_t I = 0; I < Calls; ++I) KEEP(Length(Src));
+  });
+  EmitRate("strlen", "{\"bytes\":1048576}", S, "gb_per_s", (double)Size / S.Median, "ns per call, glibc");
+  munmap(Src, Size);
+  munmap(Dst, Size);
+
+  unsigned A, B, C, D;
+  __cpuid(1, A, B, C, D);
+  if (Features.Avx2 && (C & (1u << 27))) {
+    unsigned XCR0, High;
+    __asm__ volatile("xgetbv" : "=a"(XCR0), "=d"(High) : "c"(0));
+    if ((XCR0 & 6) == 6) {
+      const uint64_t Iterations = 1 << 20;
+      MEASURE(S, 5, Iterations, { AvxArithmetic(Iterations); });
+      EmitRate("vpaddd_ymm", "{}", S, "gops", 1.0 / S.Median, "ns per dependent 256-bit add");
+    }
+  }
+}
+
 // ---- fs ------------------------------------------------------------------------------------------------------------
 
 static void RemoveTree(const char* Path) {
@@ -1934,7 +1983,7 @@ typedef struct {
 static const Group Groups[] = {
   {"cpu", GroupCpu},           {"memory", GroupMemory},       {"jit", GroupJit},     {"syscalls", GroupSyscalls},
   {"threads", GroupThreads},   {"libc", GroupLibc},           {"fs", GroupFs},       {"namespace", GroupNamespace},
-  {"strings", GroupStrings}, {"risky", GroupRisky},
+  {"strings", GroupStrings}, {"risky", GroupRisky}, {"avx", GroupAvx},
 };
 
 static char ProgressPath[PATH_MAX + 32];

@@ -81,7 +81,32 @@ std::string HostHeapReport() {
 
 // The loader reuses its heap for the next NRO, so the heap it set must be back
 // before the launcher returns. Call after the arena has returned its memory.
+extern "C" char* fake_heap_start;
+extern "C" char* fake_heap_end;
+
+// The loader hands the heap to the next NRO as it is, so no page of it may keep a permission FEX gave it (guard
+// pages: compile stacks, pool buffers). Logs and restores any such run; each one is a missing VirtualFree.
+static void RestoreHeapPermissions() {
+  auto Address = reinterpret_cast<uint64_t>(fake_heap_start);
+  const auto End = reinterpret_cast<uint64_t>(fake_heap_end);
+  while (Address < End) {
+    MemoryInfo Info {};
+    u32 Page {};
+    if (R_FAILED(svcQueryMemory(&Info, &Page, Address)) || Info.size == 0) return;
+    const uint64_t RunEnd = std::min<uint64_t>(End, Info.addr + Info.size);
+    if ((Info.type & 0xff) == MemType_Heap && Info.perm != Perm_Rw) {
+      const auto Status = svcSetMemoryPermission(reinterpret_cast<void*>(Address), RunEnd - Address, Perm_Rw);
+      char Message[128];
+      std::snprintf(Message, sizeof(Message), "Heap pages %#llx+%#llx left with permission %u at exit, restored: %#x",
+                    static_cast<unsigned long long>(Address), static_cast<unsigned long long>(RunEnd - Address), Info.perm, Status);
+      WriteLog(Message);
+    }
+    Address = RunEnd;
+  }
+}
+
 bool HostHeapRestore() {
+  RestoreHeapPermissions();
   if (!HeapState.Original) return true;
   void* Out {};
   const auto Status = svcSetHeapSize(&Out, HeapState.Original);
@@ -120,9 +145,13 @@ extern char* fake_heap_end;
 void __libnx_initheap() {
   using namespace Switch2Guest;
   const auto Total = Info(InfoType_TotalMemorySize);
-  // Experiment: give high-memory launches more room for host allocations
-  // during package setup while retaining the old limit on smaller launches.
-  const auto Keep = Total >= (8ULL << 30) ? 3ULL << 30 : HeapKeep;
+  // High-memory launches keep more heap for host allocations; smaller launches keep the old limit. 4 GiB since M9
+  // 0.22.14: with Steam and the desktop portals (13 processes, 22 threads) the 3 GiB heap was down to 1088 MiB free
+  // and falling about 180 MiB/s while the guest arena used 480 MiB. Since 0.22.15-0.22.16 a guest thread costs a
+  // 256 KiB host stack and a lookup cache that grows in 512 KiB chunks, translation runs on pooled compile stacks,
+  // IR buffers are 4 MiB per compiling thread and code buffers have no staging copy (console 0.22.16: Thunar,
+  // Steam and the desktop portals left 1437 MiB of the 4 GiB free).
+  const auto Keep = Total >= (8ULL << 30) ? 4ULL << 30 : HeapKeep;
   const uint64_t HeapBase = Info(InfoType_HeapRegionAddress);
   uint64_t Addr {}, Size {};
   if (envHasHeapOverride()) {

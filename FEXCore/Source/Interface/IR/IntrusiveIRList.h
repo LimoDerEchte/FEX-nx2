@@ -36,7 +36,14 @@ public:
 
   [[nodiscard]]
   void* DataAllocate(size_t Size) {
+#ifdef __SWITCH2__
+    // Smaller buffers on Switch 2 (IREmitter.h): an overflow is a logged fatal error, never a silent overwrite.
+    if (!DataCheckSize(Size)) [[unlikely]] {
+      ERROR_AND_DIE_FMT("IR data buffer full: {} + {} bytes of {}", DataCurrentOffset, Size, MemorySize);
+    }
+#else
     LOGMAN_THROW_A_FMT(DataCheckSize(Size), "Ran out of space in DualIntrusiveAllocator during allocation");
+#endif
     size_t NewOffset = DataCurrentOffset + Size;
     uintptr_t NewPointer = Data + DataCurrentOffset;
     DataCurrentOffset = NewOffset;
@@ -45,7 +52,14 @@ public:
 
   [[nodiscard]]
   void* ListAllocate(size_t Size) {
+#ifdef __SWITCH2__
+    // Smaller buffers on Switch 2 (IREmitter.h): an overflow is a logged fatal error, never a silent overwrite.
+    if (!ListCheckSize(Size)) [[unlikely]] {
+      ERROR_AND_DIE_FMT("IR list buffer full: {} + {} bytes of {}", ListCurrentOffset, Size, MemorySize);
+    }
+#else
     LOGMAN_THROW_A_FMT(ListCheckSize(Size), "Ran out of space in DualIntrusiveAllocator during allocation");
+#endif
     size_t NewOffset = ListCurrentOffset + Size;
     uintptr_t NewPointer = List + ListCurrentOffset;
     ListCurrentOffset = NewOffset;

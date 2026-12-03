@@ -78,6 +78,25 @@ ROOT_SCRATCH = "/root"       # root's home folder
 PERSIST_DIR = "/home/fex/.fex-persistence-01231"
 
 
+def stage_compat32_acceptance(source, games, launcher):
+    tools = {}
+    for name in ("bash", "ls", "cat", "sha256sum", "xz"):
+        candidates = (source / "bin" / name, source / "usr/bin" / name)
+        file = next((path for path in candidates if path.is_file()), None)
+        if file is None:
+            raise SystemExit(f"Missing Debian i386 tool {name}; run make debian-sysroot-i386")
+        info = elf_info(file, "-h", "-l")
+        if "Intel 80386" not in info or "Requesting program interpreter: /lib/ld-linux.so.2]" not in info:
+            raise SystemExit(f"Expected a Debian i386 ELF using /lib/ld-linux.so.2: {file}")
+        tools[name] = file
+    (games / "i386-tools").mkdir(parents=True, exist_ok=True)
+    for name, file in tools.items():
+        shutil.copy(file, games / "i386-tools" / name)
+    shutil.copyfile(GUEST_TESTS / "Compat32Acceptance.sh", games / "compat32-acceptance.sh")
+    shutil.copy(launcher, games / "compat32-acceptance.elf")
+    (games / "compat32-acceptance.elf.user").write_text("1000 1000\n", encoding="utf-8")
+
+
 def stage_games(source, output, programs):
     """Stage the test programs into output/fex/games.
 
@@ -181,12 +200,21 @@ def stage_games(source, output, programs):
         elf("perf_suite", "perf-suite-big.elf", ["-d", HOME_SCRATCH, "-g", "namespace", "--big"], "1000 1000")
         # Only the system call group, for a run with Standard logging (the runtime-lock timing skip acts only there).
         elf("perf_suite", "perf-suite-syscalls.elf", ["-d", HOME_SCRATCH, "-g", "syscalls"], "1000 1000")
+        elf("perf_suite", "perf-suite-avx.elf", ["-d", HOME_SCRATCH, "-g", "avx"], "1000 1000")
         # Their PERF lines reach the launcher log at Standard logging as well.
-        for name in ("perf-suite.elf", "perf-suite-big.elf", "perf-suite-syscalls.elf", "perf-workloads.elf"):
+        for name in ("perf-suite.elf", "perf-suite-big.elf", "perf-suite-syscalls.elf", "perf-suite-avx.elf", "perf-workloads.elf"):
             (games / f"{name}.log-output").write_text("", encoding="utf-8")
         script("perf-workloads.sh", "PerfWorkloads.sh")
         bash("perf-workloads.elf", ["--noprofile", "--norc", "./perf-workloads.sh"])
         (games / "perf-workloads.elf.user").write_text("1000 1000\n", encoding="utf-8")
+
+    if programs.get("compat32_acceptance"):
+        stage_compat32_acceptance(programs["i386_sysroot"], games, programs["compat32_acceptance"])
+    elf("compat32_suite", "compat32-suite.elf", user="1000 1000")
+    elf("mixed_mode", "mixed-mode.elf", user="1000 1000")
+    elf("avx_suite", "avx-suite.elf", user="1000 1000")
+    elf("avx_suite32", "avx-suite32.elf", user="1000 1000")
+
 
     # The final pass of a milestone: every suite above that runs under a plain launch, in one program run as root (it
     # starts each suite as the user of the suite's own .user file). Add a milestone's new suites here.
@@ -194,7 +222,11 @@ def stage_games(source, output, programs):
         FINAL_PASS_SUITES = [name for base in ("proc-suite", "comm-suite", "fs-suite", "pty-suite",
                                              "container-suite", "kernel-files-suite", "display-suite")
                              for name in (base + ".elf", base + "-root.elf")] + [
-                                 "thread-suite.elf", "non-pie-suite-static.elf", "non-pie-suite.elf"]
+                                 "thread-suite.elf", "non-pie-suite-static.elf", "non-pie-suite.elf",
+                                 # compat32-acceptance runs compat32-suite (its counts reach $FEX_SUITE_RESULTS) and then
+                                 # the i386 tool checks; without the i386 tools staged only the suite runs.
+                                 "compat32-acceptance.elf" if (games / "compat32-acceptance.elf").is_file() else "compat32-suite.elf",
+                                 "mixed-mode.elf", "avx-suite.elf", "avx-suite32.elf"]
         elf("final_pass_suite", "final-pass-suite.elf",
             [name for name in FINAL_PASS_SUITES if (games / name).is_file()], "0 0")
         # M8 Perf 5: the user half with every shared translation cache hit compiled again and compared;
@@ -219,9 +251,9 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("source", type=Path, help="Directory containing the unpacked Debian packages")
     parser.add_argument("output", type=Path, help="Directory in which to create fex/")
-    parser.add_argument("probe", type=Path)
-    parser.add_argument("glibc_probe", type=Path)
-    parser.add_argument("process_probe", type=Path)
+    parser.add_argument("probe", type=Path, nargs="?")
+    parser.add_argument("glibc_probe", type=Path, nargs="?")
+    parser.add_argument("process_probe", type=Path, nargs="?")
     parser.add_argument("--games", action="store_true",
                         help="Stage only the test programs into fex/games (no RootFS files)")
     parser.add_argument("--filesystem-probe", type=Path, help="Include filesystem and coreutils tests (--games only)")
@@ -237,12 +269,20 @@ if __name__ == "__main__":
     parser.add_argument("--comm-acceptance", type=Path, help="Include the communication acceptance wrapper and tools (--games only)")
     parser.add_argument("--container-suite", type=Path, help="Include the container and scheduling compatibility suite (--games only)")
     parser.add_argument("--thread-suite", type=Path, help="Include the multithreading suite (--games only)")
+    parser.add_argument("--avx-suite", type=Path, help="Include the static x86-64 AVX suite (--games only)")
+    parser.add_argument("--avx-suite32", type=Path, help="Include the static i386 AVX suite (--games only)")
+    parser.add_argument("--mixed-mode", type=Path, help="Include the mixed-mode syscall suite (--games only)")
+    parser.add_argument("--compat32-acceptance", type=Path, help="Include the compat32 acceptance launcher (--games only)")
+    parser.add_argument("--i386-sysroot", type=Path, help="Debian i386 sysroot for the compat32 acceptance tools")
+    parser.add_argument("--compat32-suite", type=Path, help="Include the static i386 core syscall suite (--games only)")
     parser.add_argument("--final-pass-suite", type=Path, help="Include the final-pass runner of every suite (--games only)")
     parser.add_argument("--perf-suite", type=Path, help="M8 Perf 0: guest performance probes (--games only)")
     parser.add_argument("--op-bench", type=Path, help="EXPERIMENT: include the operation microbenchmark (--games only)")
     parser.add_argument("--pty-suite", type=Path, help="Include the pseudo-terminal compatibility suite (--games only)")
     parser.add_argument("--container-acceptance", type=Path, help="Include the container acceptance wrapper and tools (--games only)")
     args = parser.parse_args()
+    if args.compat32_acceptance and not (args.games and args.i386_sysroot and args.compat32_suite):
+        parser.error("--compat32-acceptance requires --games, --i386-sysroot and --compat32-suite")
     if args.games:
         programs = {"thread_ipc": args.probe, "glibc_probe": args.glibc_probe, "process_probe": args.process_probe}
         programs["filesystem_probe"] = args.filesystem_probe
@@ -262,9 +302,17 @@ if __name__ == "__main__":
         programs["op_bench"] = args.op_bench
         programs["perf_suite"] = args.perf_suite
         programs["final_pass_suite"] = args.final_pass_suite
+        programs["compat32_suite"] = args.compat32_suite
+        programs["compat32_acceptance"] = args.compat32_acceptance
+        programs["i386_sysroot"] = args.i386_sysroot
+        programs["mixed_mode"] = args.mixed_mode
+        programs["avx_suite"] = args.avx_suite
+        programs["avx_suite32"] = args.avx_suite32
         programs["container_acceptance"] = args.container_acceptance
         programs = {role: file.resolve() for role, file in programs.items() if file}
         stage_games(args.source.resolve(), args.output.resolve(), programs)
     else:
+        if not (args.probe and args.glibc_probe and args.process_probe):
+            parser.error("probe, glibc_probe and process_probe are required without --games")
         stage(args.source.resolve(), args.output.resolve(), args.probe.resolve(),
               args.glibc_probe.resolve(), args.process_probe.resolve())

@@ -106,11 +106,11 @@ constexpr size_t RobustListLimit = 2048;
 // list_op_pending}. Read(Address, uint64_t& Out) returns false on a fault.
 // Bit 0 of a list pointer marks a PI futex. Stops after RobustListLimit
 // entries or on a fault; the pending entry follows the list.
-template<typename Read64>
-std::vector<RobustEntry> WalkRobustList(uint64_t Head, Read64 Read) {
+template<typename Word = uint64_t, typename Reader>
+std::vector<RobustEntry> WalkRobustList(uint64_t Head, Reader Read) {
   std::vector<RobustEntry> Result;
   uint64_t Next {}, Offset {}, Pending {};
-  if (!Read(Head, Next) || !Read(Head + 8, Offset) || !Read(Head + 16, Pending)) return Result;
+  if (!Read(Head, Next) || !Read(Head + sizeof(Word), Offset) || !Read(Head + 2 * sizeof(Word), Pending)) return Result;
   uint64_t Entry = Next & ~uint64_t {1};
   bool Pi = Next & 1;
   const uint64_t PendingEntry = Pending & ~uint64_t {1};
@@ -122,13 +122,13 @@ std::vector<RobustEntry> WalkRobustList(uint64_t Head, Read64 Read) {
       Complete = false;
       break;
     }
-    if (Entry != PendingEntry) Result.push_back({Entry + Offset, Pi});
+    if (Entry != PendingEntry) Result.push_back({static_cast<Word>(Entry + Offset), Pi});
     Entry = Following & ~uint64_t {1};
     Pi = Following & 1;
     if (!--Limit) break;
   }
   if (!Complete) return Result; // Linux returns without the pending entry
-  if (PendingEntry) Result.push_back({PendingEntry + Offset, static_cast<bool>(Pending & 1)});
+  if (PendingEntry) Result.push_back({static_cast<Word>(PendingEntry + Offset), static_cast<bool>(Pending & 1)});
   return Result;
 }
 

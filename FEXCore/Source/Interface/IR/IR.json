@@ -534,6 +534,13 @@
         "DestSize": "Size"
       },
 
+      "GPR = LoadHostMemGPR OpSize:#Size, GPR:$Addr, GPR:$Offset": {
+        "Desc": ["Loads from host memory at Addr plus the zero-extended 32-bit Offset, never through the guest memory",
+                 "translation: for runtime-owned tables such as the GDT and LDT that segment_arrays points to."],
+        "HasSideEffects": true,
+        "DestSize": "Size"
+      },
+
       "SSA:$Value1, SSA:$Value2 = LoadMemPair RegisterClass:$Class, OpSize:#Size, GPR:$Addr, u32:$Offset": {
         "Desc": ["Load a pair of values from memory."],
         "DestSize": "Size",

@@ -7,6 +7,8 @@ $end_info$
 
 #pragma once
 
+#include "Interface/IR/IR.h"
+
 #include <FEXCore/Config/Config.h>
 #include <FEXCore/fextl/memory.h>
 #include <FEXCore/fextl/string.h>
@@ -47,6 +49,14 @@ public:
   // If assertions are enabled, this will also run all validation passes.
   void Run(IREmitter* IREmit);
 
+  // The guest GPR size of the code being compiled (32-bit or 64-bit code segment); a context runs both modes.
+  void SetGuestGPRSize(OpSize Size) {
+    GuestGPRSize = Size;
+  }
+  OpSize GetGuestGPRSize() const {
+    return GuestGPRSize;
+  }
+
   // Inserts a new pass into the manager, optionally also assigning a name to it
   // for use in the lookup functions,
   Pass* InsertPass(fextl::unique_ptr<Pass> Pass, const fextl::string& Name = "");
@@ -81,6 +91,7 @@ private:
   PassArrayType::iterator InsertAt(PassArrayType::iterator pos, fextl::unique_ptr<Pass> Pass);
 
   PassArrayType Passes;
+  OpSize GuestGPRSize {OpSize::i64Bit};
   fextl::unordered_map<fextl::string, Pass*> NameToPassMaping;
 
 #if defined(ASSERTIONS_ENABLED) && ASSERTIONS_ENABLED

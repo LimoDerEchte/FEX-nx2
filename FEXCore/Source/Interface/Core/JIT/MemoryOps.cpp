@@ -1256,6 +1256,17 @@ DEF_OP(LoadMem) {
   }
 }
 
+DEF_OP(LoadHostMemGPR) {
+  const auto Op = IROp->C<IR::IROp_LoadHostMemGPR>();
+  const auto Dst = GetReg(Node);
+  const auto MemSrc = ARMEmitter::ExtendedMemOperand(GetReg(Op->Addr).X(), GetReg(Op->Offset).X(), ARMEmitter::ExtendedType::UXTW, 0);
+  switch (IROp->Size) {
+  case IR::OpSize::i32Bit: ldr(Dst.W(), MemSrc); break;
+  case IR::OpSize::i64Bit: ldr(Dst.X(), MemSrc); break;
+  default: LOGMAN_MSG_A_FMT("Unhandled LoadHostMemGPR size: {}", IROp->Size); break;
+  }
+}
+
 DEF_OP(LoadMemPair) {
   const auto Op = IROp->C<IR::IROp_LoadMemPair>();
   const auto Addr = GetReg(Op->Addr);
@@ -1265,7 +1276,14 @@ DEF_OP(LoadMemPair) {
     LoadConstant(ARMEmitter::Size::i64Bit, TMP2, Op->Offset);
     add(ARMEmitter::Size::i64Bit, TMP2, Addr, TMP2);
     sub(ARMEmitter::Size::i64Bit, ARMEmitter::Reg::rsp, ARMEmitter::Reg::rsp, 32);
-    EmitGuestMemoryCall(TMP2, 2 * Size, false);
+    if (Size == 16) {
+      EmitGuestMemoryCall(TMP2, Size, false);
+      LoadConstant(ARMEmitter::Size::i64Bit, TMP2, Op->Offset + Size);
+      add(ARMEmitter::Size::i64Bit, TMP2, Addr, TMP2);
+      EmitGuestMemoryCall(TMP2, Size, false, false, 32, Size);
+    } else {
+      EmitGuestMemoryCall(TMP2, 2 * Size, false);
+    }
     if (Op->Class == IR::RegClass::GPR) {
       const auto Dst1 = GetReg(Op->OutValue1);
       const auto Dst2 = GetReg(Op->OutValue2);
@@ -2601,7 +2619,14 @@ DEF_OP(StoreMemPair) {
       default: FEX_UNREACHABLE;
       }
     }
-    EmitGuestMemoryCall(TMP2, 2 * Size, true);
+    if (Size == 16) {
+      EmitGuestMemoryCall(TMP2, Size, true);
+      LoadConstant(ARMEmitter::Size::i64Bit, TMP2, Op->Offset + Size);
+      add(ARMEmitter::Size::i64Bit, TMP2, Addr, TMP2);
+      EmitGuestMemoryCall(TMP2, Size, true, false, 32, Size);
+    } else {
+      EmitGuestMemoryCall(TMP2, 2 * Size, true);
+    }
     add(ARMEmitter::Size::i64Bit, ARMEmitter::Reg::rsp, ARMEmitter::Reg::rsp, 32);
     return;
   }
@@ -3454,10 +3479,10 @@ DEF_OP(VStoreNonTemporalPair) {
   if (CTX->GuestMemory) {
     LoadConstant(ARMEmitter::Size::i64Bit, TMP2, Offset);
     add(ARMEmitter::Size::i64Bit, TMP2, MemReg, TMP2);
-    sub(ARMEmitter::Size::i64Bit, ARMEmitter::Reg::rsp, ARMEmitter::Reg::rsp, 32);
-    stp<ARMEmitter::IndexType::OFFSET>(ValueLow.Q(), ValueHigh.Q(), ARMEmitter::Reg::rsp, 0);
-    EmitGuestMemoryCall(TMP2, 32, true);
-    add(ARMEmitter::Size::i64Bit, ARMEmitter::Reg::rsp, ARMEmitter::Reg::rsp, 32);
+    GuestStore(TMP2, OpSize, ValueLow);
+    LoadConstant(ARMEmitter::Size::i64Bit, TMP2, Offset + 16);
+    add(ARMEmitter::Size::i64Bit, TMP2, MemReg, TMP2);
+    GuestStore(TMP2, OpSize, ValueHigh);
     return;
   }
 

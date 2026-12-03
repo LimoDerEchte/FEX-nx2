@@ -58,6 +58,10 @@ void OpDispatchBuilder::SyscallOp(OpcodeArgs, bool IsSyscallInst) {
     StoreGPRRegister(X86State::REG_RCX, RIPAfterInst, OpSize::i64Bit);
   }
 
+  if (Is64BitMode) {
+    _StoreContextGPR(OpSize::i8Bit, Constant(IsSyscallInst ? 0 : 1), offsetof(FEXCore::Core::CPUState, SyscallEntry));
+  }
+
   FlushRegisterCache();
   _Syscall();
 }
@@ -4182,7 +4186,7 @@ void OpDispatchBuilder::BeginFunction(uint64_t RIP, const fextl::vector<FEXCore:
                                       uint32_t NumInstructions, bool _Is64BitMode, bool MonoBackpatcherBlock) {
   Entry = RIP;
   Is64BitMode = _Is64BitMode;
-  LOGMAN_THROW_A_FMT(Is64BitMode == CTX->Config.Is64BitMode, "Expected operating mode to not change at runtime!");
+  LOGMAN_THROW_A_FMT(!Is64BitMode || CTX->Config.Is64BitMode, "64-bit code in a context configured for 32-bit mode");
   IsMonoBackpatcherBlock = MonoBackpatcherBlock;
   auto IRHeader = _IRHeader(InvalidNode, RIP, 0, NumInstructions, 0, 0);
   CreateJumpBlocks(Blocks);
@@ -4388,7 +4392,9 @@ void OpDispatchBuilder::UpdatePrefixFromSegment(Ref Segment, uint32_t SegmentReg
   // Fun quirk, if we mask the selector then it is premultiplied by 8 which we need to do for accessing anyway.
   auto SegmentOffset = _And(OpSize::i32Bit, Segment, _Constant(0xfff8));
   Ref SegmentBase = _LoadContextGPRIndexed(GDT, OpSize::i64Bit, offsetof(FEXCore::Core::CPUState, segment_arrays[0]), 8);
-  Ref NewSegment = _LoadMemGPR(OpSize::i64Bit, SegmentBase, SegmentOffset, OpSize::i8Bit, MemOffsetType::UXTW, 1);
+  // The descriptor tables are host memory the runtime owns (segment_arrays), not guest memory: with checked guest memory
+  // a guest load of them would be translated (and fault).
+  Ref NewSegment = _LoadHostMemGPR(OpSize::i64Bit, SegmentBase, SegmentOffset);
   CheckLegacySegmentWrite(NewSegment, SegmentReg);
 
   // Extract the 32-bit base from the GDT segment.
@@ -4997,12 +5003,15 @@ void OpDispatchBuilder::INTOp(OpcodeArgs) {
     if (CTX->HostFeatures.ProcessFeatures.HostType == FEXCore::HostFeatures::HostTypeEnum::Linux) {
       constexpr uint8_t SYSCALL_LITERAL = 0x80;
       if (Literal == SYSCALL_LITERAL) {
+#ifndef __SWITCH2__
+        // Only the Switch 2 runtime reads SyscallEntry and routes an int 0x80 from 64-bit code to the i386 table.
         if (Is64BitMode) [[unlikely]] {
           LogMan::Msg::EFmt("[Unsupported] Trying to execute 32-bit syscall from a 64-bit process.");
           UnhandledOp(Op);
           return;
         }
-        // Syscall on linux
+#endif
+        // Syscall on linux. On Switch 2, from a 64-bit code segment it is still an i386 syscall (SyscallEntry tells the handler).
         SyscallOp(Op, false);
         return;
       }
@@ -5204,7 +5213,11 @@ void OpDispatchBuilder::MemFenceOrXSAVEOPT(OpcodeArgs) {
     // 0xF0 is MFENCE
     _Fence(FenceType::LoadStore);
   } else {
+#ifdef __SWITCH2__
+    XSaveOpImpl(Op, false, true);
+#else
     XSaveOp(Op);
+#endif
   }
 }
 

@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: MIT
-"""Download and unpack the Debian 12 amd64 packages used by the guest tests.
+"""Download and unpack the Debian 12 amd64 (or i386) packages used by the guest tests.
 
 Builds a sysroot suitable for DEBIAN_ROOT. Package indexes come from the
 bookworm, bookworm-updates and bookworm-security archives; each .deb is
@@ -32,6 +32,13 @@ PACKAGES = (
     # Milestone 4 tool acceptance: bwrap, unshare, nsenter, chrt, taskset, ionice.
     # Their libraries (libselinux1, libcap2) are already listed.
     "bubblewrap", "util-linux", "mount", "hostname", "libmount1", "libblkid1",
+)
+# Milestone 9: the i386 test programs are compiled against Debian's i386 headers and linked against its i686 glibc
+# (the build machine's 32-bit glibc may assume AVX, which the guest CPUID does not offer).
+I386_PACKAGES = (
+    "libc6", "libc6-dev", "libgcc-s1", "libgcc-12-dev", "linux-libc-dev",
+    "bash", "coreutils", "xz-utils", "libtinfo6", "liblzma5", "libacl1", "libselinux1", "libpcre2-8-0",
+    "libattr1", "libgmp10", "libstdc++6", "zlib1g",
 )
 
 
@@ -77,27 +84,27 @@ def compare_versions(left, right):
     return (a[0] - b[0]) or _compare_part(a[1], b[1]) or _compare_part(a[2], b[2])
 
 
-def stanzas(cache):
+def stanzas(cache, arch):
     """Yield (base, suite, fields) for every package stanza in the archive indexes."""
     for base, suite in ARCHIVES:
-        name = cache / f"{suite}.Packages.xz"
+        name = cache / (f"{suite}.Packages.xz" if arch == "amd64" else f"{suite}.{arch}.Packages.xz")
         if not name.is_file():
-            name.write_bytes(fetch(f"{base}/dists/{suite}/main/binary-amd64/Packages.xz"))
+            name.write_bytes(fetch(f"{base}/dists/{suite}/main/binary-{arch}/Packages.xz"))
         for stanza in lzma.decompress(name.read_bytes()).decode().split("\n\n"):
             fields = dict(line.split(": ", 1) for line in stanza.splitlines() if ": " in line and not line.startswith(" "))
             if "Package" in fields:
                 yield base, suite, fields
 
 
-def index(cache):
+def index(cache, arch, packages):
     found = {}
-    for base, _, fields in stanzas(cache):
+    for base, _, fields in stanzas(cache, arch):
         package = fields.get("Package")
-        if package in PACKAGES:
+        if package in packages:
             current = found.get(package)
             if not current or compare_versions(fields["Version"], current[3]) > 0:
                 found[package] = (base, fields["Filename"], fields["SHA256"], fields["Version"])
-    missing = set(PACKAGES) - set(found)
+    missing = set(packages) - set(found)
     if missing:
         raise SystemExit(f"Packages not found in the bookworm indexes: {sorted(missing)}")
     return found
@@ -124,6 +131,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("output", type=Path, help="Sysroot directory to create")
     parser.add_argument("--cache", type=Path, help="Directory for indexes and packages")
+    parser.add_argument("--arch", choices=("amd64", "i386"), default="amd64", help="Debian architecture")
     args = parser.parse_args()
     cache = (args.cache or args.output.with_name(args.output.name + "-cache")).resolve()
     cache.mkdir(parents=True, exist_ok=True)
@@ -134,7 +142,8 @@ def main():
     staging = root.with_name(root.name + ".staging")
     shutil.rmtree(staging, ignore_errors=True)
     staging.mkdir(parents=True)
-    for package, (base, filename, digest, _) in sorted(index(cache).items()):
+    packages = PACKAGES if args.arch == "amd64" else I386_PACKAGES
+    for package, (base, filename, digest, _) in sorted(index(cache, args.arch, packages).items()):
         local = cache / Path(filename).name
         if not local.is_file() or hashlib.sha256(local.read_bytes()).hexdigest() != digest:
             local.write_bytes(fetch(f"{base}/{filename}"))

@@ -795,6 +795,10 @@ public:
 
   Ref XSaveBase(X86Tables::DecodedOp Op);
   void XSaveOp(OpcodeArgs);
+#ifdef __SWITCH2__
+  void XSaveCompactOp(OpcodeArgs);
+  void CheckXstateOperand(OpcodeArgs, Ref InvalidBits);
+#endif
 
   void PAlignrOp(OpcodeArgs);
   void UCOMISxOp(OpcodeArgs, IR::OpSize ElementSize);
@@ -1595,7 +1599,7 @@ private:
 
   Ref Vector_CVT_Int_To_FloatImpl(OpcodeArgs, IR::OpSize SrcElementSize, bool Widen);
 
-  void XSaveOpImpl(OpcodeArgs);
+  void XSaveOpImpl(OpcodeArgs, bool Compacted = false, bool Optimized = false);
   void SaveX87State(OpcodeArgs, Ref MemBase);
   void SaveSSEState(Ref MemBase);
   void SaveMXCSRState(Ref MemBase);
@@ -2732,7 +2736,8 @@ private:
     const bool AtomicTSO = IsTSOEnabled(Class) && !A.NonTSO;
 
     // Use ldp if possible, otherwise fallback on two loads.
-    if (!AtomicTSO && !A.Segment && Size >= OpSize::i32Bit && Size <= OpSize::i128Bit) {
+    if (!AtomicTSO && !A.Segment && Size >= OpSize::i32Bit && Size <= OpSize::i128Bit &&
+        !(CTX->GuestMemory && Size == OpSize::i128Bit)) {
       const auto B = SelectPairAddressMode(A, Size);
       return LoadMemPair(Class, Size, B.Base, B.Offset);
     }
@@ -2771,7 +2776,8 @@ private:
     const bool AtomicTSO = IsTSOEnabled(Class) && !A.NonTSO;
 
     // Use stp if possible, otherwise fallback on two stores.
-    if (!AtomicTSO && !A.Segment && Size >= OpSize::i32Bit && Size <= OpSize::i128Bit) {
+    if (!AtomicTSO && !A.Segment && Size >= OpSize::i32Bit && Size <= OpSize::i128Bit &&
+        !(CTX->GuestMemory && Size == OpSize::i128Bit)) {
       const auto B = SelectPairAddressMode(A, Size);
       _StoreMemPair(Class, Size, Value1, Value2, B.Base, B.Offset);
     } else {

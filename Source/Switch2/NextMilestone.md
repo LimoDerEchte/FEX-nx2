@@ -2,8 +2,281 @@
 
 ## Restart checkpoint
 
-- **Current: M8 (performance) committed on nx2 (0.20.77). Next: review the M9 (32-bit guests) plan
-  `docs/Milestone9Plan.md` with the user before starting.**
+- **Current: M9 committed (0.22.22). Next: M10 graphics acceleration; its plan
+  (`docs/Milestone10Plan.md`) needs review with the user before work starts.** The user accepted M9 on
+  2026-12-03: Steam installs its runtime and starts its update with CPU rendering; the multi-core download stall
+  is the first backlog item (see Backlog). 0.22.22 removes the M9 experiments (trace-process, host fault test,
+  2 s memory report (back to 30 s), malloc failure log, host stack fill, socket summary, clock counts, call dump);
+  host build and check-nro-assets ok, not run on the console.
+- **0.22.21 (Steam stall dump fixes) on console; one-core test passed (`taskset -c 1`: downloads complete).** Console
+  0.22.21 (`.superpowers/sdd/console-0.22.21.log`, Steam logs `steam-bootstrap-0.22.21.txt`,
+  `steam-console-linux-0.22.21.txt`): progress stopped at 50,357 KB (runs before: 41,034 and 21,016 KB). Steam keeps
+  each package in memory and writes it only when complete (no package file is created; its stat checks of every
+  package path return ENOENT). The dump 3 s after a socket's last byte: the main thread (242) reads fd 10 in
+  64 KiB recvfrom calls with 1 ms clock_nanosleeps between, growing brk, until the files end; worker 247 (only
+  futex calls: wakes mutex 0x57035aac, FUTEX_WAIT_BITSET on condvar words 0x57035aec/0x57035af0 with a 250 ms
+  timeout) stopped getting work about 3 s before the main thread stopped reading, and only times out from then on.
+  So a handoff between Steam's threads stops at a random point: suspect memory ordering or an atomic in 32-bit JIT
+  code. Next: `taskset -c 1` test (SetAffinity pins host threads); if it passes, look at the i386 atomics/TSO path.
+  Steam also picks `Using update UI: console` (no update window).
+- **0.22.21 (Steam stall dump fixes).** Console 0.22.20
+  (`.superpowers/sdd/console-0.22.20.log`, `steam-bootstrap-0.22.20.txt`): same failure (progress stopped at
+  21,016 KB 2 s in). The records stopped about 68 s before the dump: Steam renames its threads (PR_SET_NAME), so the
+  process-name check stopped matching. No ubuntu12 package file was written (`package/` over FTP holds only the
+  *_all packages from 17:01-17:33). 0.22.21: records keyed on the executable (`…/ubuntu12_32/steam`); the dump
+  also runs from the 2 s report 3 s after a socket's last byte (once per process); identical consecutive records
+  print once with a count.
+  Archive `.superpowers/sdd/fex-switch2-guest-0.22.21.nro`.
+- **0.22.20 (Steam stall call dump, entry records).** Console 0.22.19
+  (`.superpowers/sdd/console-0.22.19.log`): quitting from the main menu works again (no `Heap pages` line: freeing
+  the compile stacks was enough). Steam: the three sockets again read 12.9, 24.1 and 44.0 MB, but the bootstrap
+  log's progress stopped at 41,034 KB 4 s in and fell back by 30.5, 4.4 and 6.1 MB as the packages failed, so Steam
+  processed only about half of what its sockets read; the guest arena grew 342 -> 474 MiB and then stayed flat. The
+  dump at the 60 s timeout: main thread busy-polls one descriptor (timeout 0, POLLOUT only); two workers wake
+  futexes every 250 ms; one thread writes 2056 + 12 bytes to fd 9 every 250 ms; blocking futex waits were missing
+  (they complete on another path). 0.22.20: Steam's threads (process name `steam*`) record each call at entry
+  (shown `pending` until it completes), 1024 per thread, no zero-timeout polls, with the path of open/stat/
+  rename/unlink-type calls.
+  Archive `.superpowers/sdd/fex-switch2-guest-0.22.20.nro`.
+- **0.22.19 (quit fix, Steam stall call dump).** Console 0.22.18
+  (`.superpowers/sdd/console-0.22.18.log`): `vDSO clock: counter 31250000 Hz, TSC scale 5, multiplier 0x100000000`;
+  no clock_gettime system calls any more (the i386 fix works). The three Steam sockets received exactly the
+  package files (bins_codecs 12851097 and bins_sdk 24063512 bytes plus TLS 1.3 overhead), then the host reported
+  nothing readable for 60 s while Steam kept checking (46-51k readiness checks, writable shown to the end): the
+  downloads completed and Steam waited 60 s for something else before reporting "failed after 0 bytes (0 : 200)".
+  Steam's threads were mostly blocked (main thread cpu 10 s of 80 s). The user could not quit FEX properly from the
+  main menu: since 0.22.15 the pooled compile stacks are never freed, so their no-access guard pages stayed in the
+  heap the loader reuses. 0.22.19:
+  - `FEXCore::Switch2::FreeCompileStacks()` at `ShutdownGuestArena`; `HostHeapRestore` restores (and logs) any heap
+    run left with another permission than RW.
+  - EXPERIMENT: every thread keeps its last 128 completed calls; when a TCP socket that received data closes after
+    more than 30 s without data, the next syscall exit dumps every thread of that process once
+    (`EXPERIMENT recent calls of tid …`).
+- **0.22.18 (i386 vDSO clock fix, socket readiness diagnostics).** Console 0.22.17
+  (`.superpowers/sdd/console-0.22.17.log`, Steam's `steam-bootstrap-0.22.17.txt`): Steam's bootstrapper opened
+  three TLS downloads to 199.232.211.82:443 (client-update.steamstatic.com) at 18:39:46; they got 44, 24 and 12.8 MB
+  and all three stopped within 100 ms of each other about 4-9 s in; 60 s later Steam timed them out ("failed after
+  0 bytes (0 : 200)"). At close: 0 EAGAIN, 0 waits, host had 0 unread bytes. The retry sockets connected (connect
+  EINPROGRESS, then connected) but Steam never sent a byte on them and closed them after 60 s. So Steam stopped
+  driving its sockets: guest-side readiness or a Steam thread is stuck, not the console network. The EADDRNOTAVAIL
+  connects are getaddrinfo's source-address probe (port 0). The 2 s clock count: 32-bit Steam makes about 24000
+  clock_gettime(CLOCK_BOOTTIME) system calls a second, 64-bit none. 0.22.18:
+  - i386 vDSO: `(Tick * Multiplier) >> 32` from 32-bit halves for any multiplier (it fell back to the system call
+    when the multiplier exceeded 2^32 - 1, which a counter scaled to exactly 1 GHz gives). Checked against 128-bit
+    math on host. The launcher logs `vDSO clock: counter … Hz, TSC scale …, multiplier …` once.
+  - EXPERIMENT: the socket summary adds readiness checks (count, last, when readable/writable was last shown, when
+    the host last reported readable).
+- **0.22.17 (Steam download stall diagnostics).** Console 0.22.16
+  (`.superpowers/sdd/console-0.22.16.log`): Thunar starts; no allocation failure; heap 1437 MiB free of 4096 MiB with
+  20 processes (JIT 708 MiB, lookup caches 51 MiB, stacks 17 MiB, peak stack use 14 KiB of 256 KiB). Steam starts
+  its downloads, then they stall and time out. Session perf: poll 1.12M calls, clock_gettime 2.57M calls as system
+  calls, mmap 13734 calls 17.7 s; Steam's main thread waited 19.9 s of 60 s for the runtime lock. i386 connect with
+  AF_INET returned EADDRNOTAVAIL (likely getaddrinfo's source-address probe, after its AF_NETLINK socket got
+  EAFNOSUPPORT). 0.22.17 adds EXPERIMENTs (remove once found): a summary per TCP socket at close (peer, bytes,
+  reads, EAGAINs, waits, last byte, host bytes unread), the address of a failed AF_INET connect, and a 2 s count of
+  clock_gettime system calls per clock id. The socketcall label is now only on i386 socketcall lines.
+- **0.22.16 (JIT without staging copy, smaller IR buffers).** Console 0.22.15
+  (`.superpowers/sdd/console-0.22.15.log`): no EAGAIN; Steam did not reopen its update window and its downloads
+  failed; Thunar closed the app right after `EXPERIMENT host allocation failed (#28): aligned_alloc 16777216`
+  from `FEXCore::Allocator::VirtualAlloc` (a 16 MiB IR pool buffer for gvfs-udisks2-volume-monitor's second thread,
+  dereferenced as null). Earlier failures: 16/32 MiB jitCreate allocations with about 1.1 GiB free (fragmentation).
+  Report: JIT 978 MiB (2x live), lookup caches 35 MiB, guest host stacks 44 MiB (peak use 14 KiB of 1024 KiB),
+  compile stacks 24 MiB; 13 processes, 44 threads. 0.22.16:
+  - Code buffers come from `JitMemory::CreatePublishOnly`: kaihen maps the source as code and keeps its own
+    writable alias, so the libounce staging copy is gone; `CodeBuffer::StoreCode` fills a scratch copy (link
+    slots) and publishes it with `kaihenJitPublishRanges` (`PublishFrom`). Half the JIT heap. Dispatchers keep
+    `Create`. The report's JIT figure is now measured (`JitMemory::LiveHeap`).
+  - IR buffers 2 + 2 MiB per compiling thread (were 8 + 8 MiB); overflow is `ERROR_AND_DIE` on Switch 2, not a
+    silent overwrite. Pool `VirtualAlloc` failure is a logged fatal error instead of a null.
+  - Guest host stacks 256 KiB (were 1 MiB).
+  - Failed socket calls log the native call of an i386 socketcall and the domain/option/family.
+  Estimated gain on the 0.22.15 Thunar+Steam load: JIT about 978 -> 490 MiB, IR pools 12 MiB per compiling
+  thread less (about 150-300 MiB at 13 processes), stacks 44 -> 11 MiB: about 650-800 MiB less heap, and no
+  allocation above 16 MiB except new code buffers. Host build ok, check-nro-assets ok; Linux FEX build not run.
+- **0.22.15 (thread slots, host heap per thread, GTK theme).** Console 0.22.14
+  (`.superpowers/sdd/console-0.22.14.log`): no crash and no `EXPERIMENT host allocation failed` line; heap free
+  stayed above 1.5 GiB of 4 GiB. Steam started its download but its update window closed and the downloads failed.
+  Cause: the guest thread table had 32 slots, also the RLIMIT_NPROC default (`RLIMIT_NPROC reached` 13 times from
+  the desktop portals on), so fork and pthread_create returned EAGAIN (xdg-desktop-portal-gtk, dconf, a11y bus,
+  gvfs all died). 0.22.15:
+  - `GuestThreadCount` and `PreemptSlots` 256 (static_assert ties them).
+  - Guest host stacks 1 MiB (was 4 MiB); block translation runs on a pool of 4 MiB compile stacks
+    (`FEXCore/Utils/Switch2/CompileStack.h`, `host/HostCompileStack.cpp`, asm stack switch in
+    `ContextImpl::CompileBlock`; `ReturnToHostLoop` gives a held stack back before its longjmp). Largest
+    GuestRuntime.cpp frames are about 6 KiB (-fstack-usage). EXPERIMENT: each thread's stack is filled with a
+    pattern and the peak use goes into the report.
+  - LookupCache on Switch 2: page backing in 512 KiB chunks on first use (was 4 MiB up front), L1 a separate
+    allocation of the entries in use, reallocated as the dynamic L1 grows or shrinks (was 1 MiB up front); 32-bit
+    contexts keep the 256 MiB indexing window (were 4 GiB: an 8 MiB page table per thread).
+  - The 2 s report adds `Host heap use:` JIT (2x live buffers), lookup caches, guest host stacks (with peak use),
+    compile stacks.
+  - Desktop sessions get the launcher theme: `GTK_THEME=Adwaita:dark|Adwaita`,
+    `ADW_DEBUG_COLOR_SCHEME=prefer-dark|prefer-light`.
+  Estimated heap per guest thread: about 9.5 MiB before (4 MiB stack, 5.5 MiB lookup cache), about 2.5-3.5 MiB now;
+  i386 threads about 17 MiB before. Host build ok, check-nro-assets ok; Linux FEX build not built (no tree).
+- **0.22.14 (4 GiB host heap, allocation-failure log).** Console 0.22.13
+  (`.superpowers/sdd/console-0.22.13.log`): the desktop runs again; Steam got further (setup.sh's steam-runtime
+  readlink loop) and the app closed without a log line while xdg-permission-store and xdg-document-portal started.
+  Last 2 s sample: allocator 1088 MiB free of the 3072 MiB heap (1456 MiB two seconds earlier), live JIT buffers
+  316 MiB, 13 processes, 22 threads, guest arena 480 MiB, non-system memory 3642/9096 MiB, page tables
+  1860/24576 KiB. So the host heap drains while physical memory is idle. 0.22.14 keeps 4 GiB of heap (was 3 GiB) on
+  8 GiB+ launches and adds EXPERIMENT `--wrap` hooks on malloc, calloc, realloc, aligned_alloc, memalign and
+  posix_memalign that log the first 32 failures (`EXPERIMENT host allocation failed`), which shows whether the crash
+  is a NULL from the allocator. Archive `.superpowers/sdd/fex-switch2-guest-0.22.14.nro`.
+- **0.22.13 (code buffer race fix, Steam/desktop crash).** The user wants
+  CPU-rendered Steam before the M9 commit. Console 0.22.12 (`.superpowers/sdd/console-0.22.12.log`): the
+  host-fault test wrote to address 0x8 and the app closed with no `Host fault` line, so the libnx user exception
+  handler never runs on retail HOS: host CPU faults (and SVCs outside the app's SVC mask) close the app with an error
+  screen without a code and leave no log. The desktop then died at its first `HostResourceReport()` sample, which
+  called svcGetResourceLimitCurrentValue/LimitValue; 0.22.13 keeps only the svcGetInfo values.
+  Root-cause candidate for the Steam crash, fixed in 0.22.13: `SharedCodeBufferManager::Latest` (a shared_ptr) was
+  assigned by one compiling thread while others copied it (compiles hold CodeInvalidationMutex only shared), a data
+  race that can free a code buffer still in use. Every access now holds `LatestMutex`. Also, threads that found the
+  same buffer full each allocated their own new buffer (the 0.22.10 log shows two allocations at the same live total
+  within milliseconds); `StartLargerCodeBuffer(Current)` now returns the newer buffer when another thread already
+  replaced Current. On Switch 2 each buffer costs twice its size in host heap (kaihen jitCreate allocates source and
+  staging copies). EXPERIMENTs still in: `sdmc:/fex/trace-process`, `sdmc:/fex/host-fault-test`, 2 s desktop
+  resource samples. Host build ok, check-nro-assets ok; the Linux FEX build was not built (no tree).
+  Archive `.superpowers/sdd/fex-switch2-guest-0.22.13.nro`.
+- **0.22.11 (/dev/fd pipe reopen).** Console 0.22.10
+  (`.superpowers/sdd/console-0.22.10.log`): Final Pass user half 724/0/10 (compat32-suite 444/0/1,
+  compat32-acceptance 9/0/0, mixed-mode 5/0/0, avx 19/0/0 twice); root half not in the log. Steam: setup.sh's
+  `open("/dev/fd/63")` (bash process substitution) returned EACCES: reopening an anonymous pipe through
+  /dev/fd/N or /proc/self/fd/N was not implemented. 0.22.11 adds `ReopenPipeLink` (read or write open shares that
+  pipe end; O_RDWR is EACCES and O_NONBLOCK stays per end: tracked incomplete) and proc-suite
+  `event/pipe_reopen_through_fd_link` (native ok). The trace showed xdg-document-portal exit cleanly (no /dev/fuse,
+  as on Linux without fuse). The HOS crash came later, during xdg-desktop-portal-gtk and the a11y bus start, with
+  six code cache allocation-pressure fallbacks (380 MiB live JIT buffers) and no host fault or abort line: the same
+  signature as the backlogged M7 Thunar HOS crash (0.20.30/0.20.31). Waiting on the user whether to investigate it
+  now. The trace EXPERIMENT stays until that crash is found.
+- **0.22.10 (review fixes + Steam crash trace).** Console 0.22.9 compat32-suite
+  441/0/1 after the oldstat test fix (user report). Sonnet milestone review: `.superpowers/sdd/m9-review.md`, 7 findings.
+  Fixed: (1) `int 0x80` from 64-bit code stays unsupported outside Switch 2 (`#ifndef __SWITCH2__` in INTOp);
+  (2) i386 mmap2 and mremap moves from a 64-bit process place below 4 GiB (`InCompatCall()`; shmat already did),
+  mixed-mode case 5 (native 5/0/0); (3) the i386 setup in the RootFS install warns instead of failing, and a local
+  image installs offline again (check-rootfs-install passes); (4) sigaltstack accepts SS_ONSTACK and
+  SS_DISABLE|SS_AUTODISARM (`MakeSignalStack`, also for sigreturn), compat32-suite native 459/0/0; (5)
+  compat32-acceptance prints `# compat32-acceptance summary` and writes its counts, and replaces compat32-suite in
+  `FINAL_PASS_SUITES` (it runs the suite); `filesystem-runtime` stages it; (7) compat shmat checks the output pointer
+  after attaching. (6) RIP-only block lookup across modes is a documented limitation (Compat32Inventory.md).
+  Steam (`.superpowers/sdd/console-0.22.9-steam.log`): HOS crash; the flushed log ends just after
+  `/usr/libexec/xdg-document-portal` (started by the desktop dbus-daemon for zenity) enabled TSO for its second thread.
+  EXPERIMENT `sdmc:/fex/trace-process` (process names, every session): each syscall of those processes is logged at
+  entry and return (`EXPERIMENT trace` lines). Remove once the crash is found.
+- **0.22.9.** Console 0.22.8
+  (`.superpowers/sdd/console-0.22.8.log`): Final Pass 1737/0/13 (compat32 426/0/1, mixed-mode 4/0/0, avx-suite and
+  avx-suite32 19/0/0), compat32-acceptance `suite 42, tools 42` with no tool errors. 0.22.9 routes the 73 remaining
+  numbers: 48 routed (EPERM/ENOSYS refusals shared with x86-64; mbind, get/set_mempolicy, migrate_pages, move_pages,
+  seccomp and process_madvise read the 32-bit layout via `InCompatCall()`; oldstat/oldfstat/oldlstat and ustat own
+  structures), 25 marked Linux ENOSYS (`Compat32::LinuxEnosys`, not logged). check-guest-compat32 (436 routed, every
+  unrouted number is Linux ENOSYS) passes; compat32-suite native 456/0/0 (15 new `compat_routed` cases; console
+  expects 441/0/1); compat32-acceptance native `suite 42, tools 42`.
+  Console 0.22.9 (`.superpowers/sdd/console-0.22.9.log`): compat32-suite 440/1/1, no unrouted-call log lines. The
+  failure (`oldstat`, errno 75) was the test's reference `stat()`: plain 32-bit stat is EOVERFLOW for the SD inode
+  store's inodes over 32 bits. The test now compares with stat64 and accepts EOVERFLOW only for an inode over 16 bits
+  (native 456/0/0); restaged compat32-suite.elf only, the 0.22.9 NRO is unchanged.
+- **0.22.8 (verified on console 0.22.8).** Console 0.22.7 (`.superpowers/sdd/console-0.22.7.log`): avx-suite 19/0/0,
+  `apt update` (plain and Error-Mode=any) passes: the rep-stos RA fix is verified; i386 libraries installed; hello32
+  (dynamic) exit 42; compat32-acceptance printed `suite 42, tools 42` but i386 `ls -l` printed `Function not implemented`
+  (lgetxattr/getxattr unrouted) and the script only checked exit status. Fixes: 44 more i386 calls routed natively
+  (xattr family, *xattrat, futex2, pkey, mseal, landlock, mount API, statmount/listmount, lsm, cachestat, userfaultfd,
+  memfd_secret, process_mrelease, quotactl_fd); check-guest-compat32 (388 routed) passes; compat32-suite xattr cases
+  (native 441/0/0; console expects 426/0/1); the acceptance now fails on any i386 tool stderr (status 19) and compares
+  `ls -1a /` with the 64-bit ls (native `suite 42, tools 42`). apt EXPERIMENT diagnostics removed.
+- **Current: M9 0.22.7 staged for console (apt fix).** Console 0.22.6 (`.superpowers/sdd/console-0.22.6.log`): the
+  failing select had a valid read set but a write set whose first word was a heap pointer (`0x17582b5d50`, bit 11 set).
+  libapt-pkg `pkgAcquire::Run` clears both sets with `xor %eax,%eax; mov $16,%ecx; rep stosq` twice in one block.
+  Cause (M8 Perf 2 regression): `GuestStringOp` changes RCX/RSI/RDI through the context, but the register allocator
+  still believed the constant 16 lived in the RCX static register and dropped the second `StoreRegister` as trivial,
+  so the second fill ran with RCX 0. Fix: `RegisterAllocationPass` moves values out of those static registers before a
+  `GuestStringOp`; DiskCache FormatVersion 56. Test: avx-suite case `rep stosq twice with the same count` (native 19/0/0).
+  EXPERIMENT apt fd logging still in 0.22.7; remove once apt update passes on the console.
+- **Current: M9 0.22.6 staged for console (apt fd diagnostic).** Console 0.22.5 (`.superpowers/sdd/console-0.22.5.log`):
+  compat32-suite 415/0/1 (the console user has no supplementary groups, so 14 `group_id` cases fewer than native; the
+  skip is rseq). apt again: `select EBADF` on fd 11, which apt itself closed (close from 0x17988bd982) right after
+  forking its sixth method; no method had run yet, the table had one user. 0.22.6 adds `EXPERIMENT fd` lines for
+  apt's pipe/pipe2 (with the returned fds), close, dup*, fcntl, fork/clone/exec and select (first set words).
+  The `0% [Working]` hang happens only with `-o APT::Update::Error-Mode=any` (user); plain `apt update` gives the
+  EBADF error. Likely one cause: with Error-Mode=any apt keeps waiting instead of aborting.
+- **Current: M9 0.22.5 staged for console.** Console 0.22.4 (`.superpowers/sdd/console-0.22.4.log`): fs-suite 84/0/2
+  (sparse write verified), compat32-suite 413/2/1: `lseek` EOVERFLOW (runtime added a compat EOVERFLOW check Linux x86-64
+  does not have; removed) and `pivot_root` EPERM for uid 1000 (Linux 7.x looks the paths up first: ENOENT/ENOTDIR,
+  then EPERM; reordered). `apt update` fails since M8: first run hung (apt in wait4, every http method in pselect6
+  forever), second run `E: Select has failed - select (9: Bad file descriptor)` (apt's pselect6 returned -9 right after
+  forking its last method). Cause not yet known; EXPERIMENT diagnostic in 0.22.5 logs `EXPERIMENT select EBADF` with the
+  fd, open fds, the table's last 16 closes (pid tid syscall rip) and its users. Remove after the fix.
+- **Current: M9 0.22.4 staged for console.** Console 0.22.3 (`.superpowers/sdd/console-0.22.3.log`): hello32-static
+  exit 42, avx-suite 18/0/0, avx-suite32 19/0/0, mixed-mode 4/0/0 (descriptor-load fix verified). compat32-suite hung at
+  case 6 (`pwrite64` at offset 2^32): a write far past EOF of a dense SD file zero-filled the 4 GiB gap
+  (`ZeroDiskRange`) and blocked the runtime. Fix: `SparseExtendingWrite` converts the file to packed extents when the
+  gap is >= 1 MiB and larger than the data, as Linux leaves a hole. New fs-suite case `io/sparse_write_far_past_eof`
+  (native 84/0/2). NRO `.superpowers/sdd/fex-switch2-guest-0.22.4.nro`; fs-suite.elf and fs-suite-root.elf restaged.
+- **Current: M9 0.22.3 staged for console (Tasks 1-5 and 7, descriptor-load fix).** On nx2, uncommitted.
+  Console 0.22.2 (`.superpowers/sdd/console-0.22.2.log`): 64-bit Final Pass passed (exec crash fix verified);
+  every i386 program still died with SIGSEGV at its first segment load (`mov %eax,%gs` in
+  `__libc_setup_tls`, `lcall` in mixed-mode, fault address = host GDT pointer + selector offset). Cause:
+  `UpdatePrefixFromSegment` read the runtime's GDT/LDT through `_LoadMemGPR`, which checked guest memory
+  translates as a guest address. Fix: new IR op `LoadHostMemGPR` (plain host load) used there.
+  Native (outside the sandbox): avx-suite 18/0/0, avx-suite32 19/0/0, compat32-suite 430/0/0,
+  mixed-mode 4/0/0, compat32 acceptance `suite 42, tools 42` (UID 1000 and namespace root),
+  comm 123/0/3, container 50/0/4, fs 83/0/2, kernel-files 27/0/7, non-pie 23/0/0, proc 6/0/0,
+  pty 43/0/0, thread 35/0/1, check-guest-signals/memory/vdso/elf, check-rootfs-install pass;
+  display-suite 1/1/4 (no compositor on the host, as before). NRO 0.22.3 archived as
+  `.superpowers/sdd/fex-switch2-guest-0.22.3.nro`. Codex is near its weekly limit (user, 2026-12-02):
+  no new Codex tasks. Next: console run of 0.22.3; fix every console failure first (user: the Sonnet
+  milestone review waits until everything passes).
+- **Current: M9 Task 7 AVX host build and staging ready.** On nx2. Both AVX
+  suites and the normal launcher build. `cmake --build Source/Switch2/build/guest
+  --target guest_nro -j16` completed with zero warnings. `make -C Source/Switch2
+  check-guest-signals check-avx-suite-native stage-avx-suite` passed. Native
+  x86-64 reported 18/0/0 and exit 42. The i386 ELF built but terminated with
+  SIGSYS here. Run `make -C Source/Switch2 check-avx-suite32-native` as UID 1000
+  outside the sandbox.
+  After the active console run ends, use `build/guest/fex-switch2-guest.nro`
+  and the staged `avx-suite.elf`, `avx-suite32.elf` and `perf-suite-avx.elf`
+  from `build/guest/sd/fex/games` with their sidecars. Expect 18/0/0 and 19/0/0,
+  three AVX performance records, and zero failures in Final Pass Suite.
+  Console launch, glibc resolver execution and M8 performance comparison remain
+  pending. See `.superpowers/sdd/m9-task7-report.md` for hashes and the checklist.
+- **M9 Task 5 code and host builds ready.** On nx2 with Tasks 1–5 in
+  the working tree. New RootFS installs run guest dpkg and APT to enable i386
+  and install the tool libraries. Existing RootFS installs can be upgraded
+  in place from the shell. `make -C Source/Switch2 check-rootfs-install` and
+  `cmake --build Source/Switch2/build/guest --target guest_nro -j16` passed,
+  with zero launcher build warnings. Native Ubuntu dpkg created
+  `amd64\ni386\n`; APT generated i386 index URLs.
+  Next: on a network-enabled host, run
+  `make -C Source/Switch2 debian-sysroot-i386 stage-compat32-acceptance`,
+  then `make -C Source/Switch2 check-compat32-acceptance-native` outside
+  the sandbox. DNS blocks the tool downloads here and i386 syscalls hit SIGSYS.
+  Use `build/guest/fex-switch2-guest.nro` after the active console run ends.
+  On the console, verify fresh setup with extras disabled and run
+  `build/guest/sd/fex/games/compat32-acceptance.elf` as UID/GID 1000.
+  Expect `Compat32 acceptance results: suite 42, tools 42` and exit 42.
+  Commands, artifact paths and console checklist are in
+  `.superpowers/sdd/m9-task5-report.md`.
+- **M9 Task 4 host implementation and staging baseline.** On nx2 at
+  237891a57 with Tasks 1–4 in the working tree. Task 4 adds per-thread GDT TLS,
+  inherited per-process LDT, and compat CPUID controls. Inventory is 337 Routed,
+  7 Partial, 117 Unrouted and 11 Unused. FEXCore still needs LFS/LGS and
+  long-mode FS/GS null-reload support.
+  Host: `cmake --build Source/Switch2/build/guest --target guest_nro -j16` passed
+  with zero warnings. `make -C Source/Switch2 check-guest-compat32 check-guest-memory
+  check-guest-elf check-guest-vdso check-nro-assets stage-compat32-suite stage-mixed-mode`
+  and `git diff --check` passed. All 61 check targets built their prerequisites.
+  Of those, 48 passed execution and 13 hit sandbox or display failures.
+  Native Linux: mixed-mode passed the LDT far-call case under UID 1000. The native
+  `check-hello32-native`, `check-compat32-suite-native` and `check-mixed-mode-native`
+  gates require an unsandboxed UID 1000 session because this sandbox kills i386
+  syscalls with SIGSYS. Console acceptance is pending.
+  Next: finish the active console run before installing the Task 4 NRO at
+  `Source/Switch2/build/guest/fex-switch2-guest.nro`. Run the staged
+  `build/guest/sd/fex/games/compat32-suite.elf` and `mixed-mode.elf` through the
+  launcher under their `.user` identities. Both must exit 42 with zero failures
+  and mixed-mode must print 4/0/0. Proceed to Task 5 in milestone order. Run the
+  final-pass suite and M8 performance checks before the milestone commit.
+  Checklist, artifact hashes and remaining gaps are in
+  `.superpowers/sdd/m9-task4-report.md`.
 - Filesystem work is deferred until after M7. Prior measurements are in
   [RuntimeProfiling.md](docs/RuntimeProfiling.md#package-installation-bottleneck).
 
@@ -4331,6 +4604,15 @@ native Vulkan layer. Steam Big Picture remains the long-term goal.
 
 ## Backlog for future milestone selection
 
+- **IMPORTANT: Steam's update downloads stall with more than one core (M9, user 2026-12-03).** 32-bit Steam's
+  bootstrapper (`ubuntu12_32/steam`) reads all package bytes (sockets got the full files plus TLS overhead), but the
+  handoff from its main thread to worker thread 247 stops at a random point (41, 21, 50 MB in three runs); the
+  worker then only times out on its condvar (mutex 0x57035aac, FUTEX_WAIT_BITSET on 0x57035aec/0x57035af0, 250 ms),
+  and after 60 s every package fails "after 0 bytes (0 : 200)". Started with `taskset -c 1` (all host threads on one
+  core) the downloads complete. So a race that only shows with parallel host threads: suspect x86 memory ordering
+  (TSO) or a locked/atomic instruction in 32-bit JIT code. Evidence: `.superpowers/sdd/console-0.22.19.log` ..
+  `console-0.22.21.log` and the Steam logs next to them; the per-thread call dump that found it was removed with the
+  M9 experiments (git history of M9). Steam also picks `Using update UI: console` (no update window).
 - **Swap support (user, 2026-11-30).** Guest-visible swap: `swapon`/`swapoff`,
   `/proc/swaps`, `SwapTotal`/`SwapFree` in `/proc/meminfo`, backed by a swap file
   on the SD. This lets guests use more memory than the console's RAM. HOS does
@@ -4360,6 +4642,10 @@ native Vulkan layer. Steam Big Picture remains the long-term goal.
   emission. The stock Linux/Windows FEX build has not been rebuilt since M6.
   Gate these behind the Switch 2 build or verify them upstream before any
   upstreaming.
+- **CachyOS optimized repos on an Arch RootFS (user, 2026-12-02).** Arch RootFS support is planned; on it, offer
+  CachyOS's optimized pacman repositories. Their x86-64-v3 builds need AVX/AVX2 (and v4 AVX-512, which FEX does not
+  offer), so this depends on AVX in the guest CPUID (M9 Task 7) and a perf comparison against the baseline repos. Check that pacman picks the
+  `x86-64-v3` repos only when the guest CPUID reports v3 (CachyOS's `cachyos-repo` script tests the CPU).
 
 - **apt-get update closed the app on the console (0.17.13, 0.17.14; HOS error screen, no fault/abort line).** Both times
   while apt was "store"-ing a large Packages file (6.7 / 15 MB). Did not recur on 0.17.15 (2026-11-26). Evidence tools in

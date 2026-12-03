@@ -389,6 +389,12 @@ public:
 private:
   void* Alloc(size_t Size) override {
     auto Result = FEXCore::Allocator::VirtualAlloc(Size);
+#ifdef __SWITCH2__
+    // Horizon has no lazy commit: a pool buffer can fail to allocate. Say so instead of handing out null.
+    if (!Result) [[unlikely]] {
+      ERROR_AND_DIE_FMT("Could not allocate a {} byte {} buffer", Size, Name ? Name : "pool");
+    }
+#endif
     if (Name) {
       FEXCore::Allocator::VirtualName(Name, Result, Size);
     }
@@ -420,6 +426,11 @@ public:
 private:
   void* Alloc(size_t Size) override {
     auto Ptr = FEXCore::Allocator::VirtualAlloc(Size);
+#ifdef __SWITCH2__
+    if (!Ptr) [[unlikely]] {
+      ERROR_AND_DIE_FMT("Could not allocate a {} byte {} buffer", Size, Name ? Name : "pool");
+    }
+#endif
     uintptr_t LastPageAddr = AlignDown(reinterpret_cast<uintptr_t>(Ptr) + Size - 1, FEXCore::Utils::FEX_PAGE_SIZE);
     if (!FEXCore::Allocator::VirtualProtect(reinterpret_cast<void*>(LastPageAddr), FEXCore::Utils::FEX_PAGE_SIZE,
                                             FEXCore::Allocator::ProtectOptions::None)) {

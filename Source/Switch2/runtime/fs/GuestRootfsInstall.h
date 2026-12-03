@@ -214,9 +214,8 @@ public:
       Data[Index] = static_cast<uint8_t>(State >> 24);
     }
   }
-  // Runs "dpkg --configure -a" in the guest for the unpacked extra packages. Returns false with Detail on failure.
-  // The default does nothing (host tests).
-  virtual bool ConfigureExtras(std::string& Detail) { Detail = "not run in this environment"; return false; }
+  // Runs a setup command as guest root and reports any unsuccessful exit.
+  virtual bool RunSetupCommand(const char* Program, const std::vector<std::string>& Arguments, std::string& Detail) = 0;
   virtual int64_t Now() { return static_cast<int64_t>(std::time(nullptr)); }
 };
 
@@ -1200,7 +1199,7 @@ private:
       if (Env.Cancelled()) return "Cancelled";
 
       // 6. Extras
-      Env.Step(5, "Extra packages");
+      Env.Step(5, "Install packages");
       if (Options.Extras) {
         if (const auto* Error = InstallExtras(*Writer, Base, Result)) return Error;
       }
@@ -1209,11 +1208,33 @@ private:
     if (Options.Extras && !ExtrasInstalled.empty()) {
       std::string ConfigureDetail;
       Say(LogKind::Info, "Configuring the extra packages in the guest (dpkg --configure -a)");
-      ExtrasConfigured = Env.ConfigureExtras(ConfigureDetail);
+      ExtrasConfigured = Env.RunSetupCommand("/usr/bin/dpkg", {"--configure", "-a"}, ConfigureDetail);
       if (!ExtrasConfigured) {
         Say(LogKind::Warn, "The extra packages are unpacked but not configured (" + ConfigureDetail + "). Run 'dpkg --configure -a' as root.");
         Result.Warning += "Extra packages not configured. ";
       }
+    }
+
+    // i386 support: dpkg's foreign architecture, then APT's i386 indexes and the base i386 libraries. Without a network
+    // (an install from a local image) or on any failure the 64-bit RootFS is still complete: the install warns and names
+    // the commands to run later, as for the extra packages.
+    Say(LogKind::Info, "Enabling the i386 architecture");
+    std::string I386Detail;
+    bool I386Ready = Env.RunSetupCommand("/usr/bin/dpkg", {"--add-architecture", "i386"}, I386Detail);
+    if (I386Ready) {
+      // APT reads dpkg's foreign architectures and fetches each supported binary
+      // index. It also keeps co-installed Multi-Arch: same versions in sync.
+      Say(LogKind::Info, "Updating APT indexes for amd64 and i386");
+      I386Ready = Env.RunSetupCommand("/usr/bin/apt-get", {"-o", "APT::Update::Error-Mode=any", "update"}, I386Detail);
+    }
+    if (I386Ready) {
+      Say(LogKind::Info, "Installing i386 libraries");
+      I386Ready = Env.RunSetupCommand("/usr/bin/env", RootfsSetup::I386InstallArguments, I386Detail);
+    }
+    if (!I386Ready) {
+      Say(LogKind::Warn, "The i386 libraries are not installed (" + I386Detail + "). With a network, run as root: "
+                         "dpkg --add-architecture i386; apt-get update; apt-get install libc6:i386 libstdc++6:i386");
+      Result.Warning += "i386 libraries not installed. ";
     }
 
     // 7. Finish: marker last.

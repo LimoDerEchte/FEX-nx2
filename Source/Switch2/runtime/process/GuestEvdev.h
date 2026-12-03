@@ -5,6 +5,8 @@
 // drivers/hid/hid-input.c. No Horizon calls: the runtime copies guest memory in and out and feeds the packets.
 #pragma once
 
+#include "GuestCompat32.h"
+
 #include <algorithm>
 #include <array>
 #include <bit>
@@ -387,17 +389,25 @@ public:
   uint64_t Generation() const { return Changes; }
 
   // evdev_read. Returns the bytes copied (whole events), a negative errno, or ReadWait when a blocking read must wait.
-  int64_t Read(uint8_t* Out, size_t Count, bool NonBlocking) {
+  int64_t Read(uint8_t* Out, size_t Count, bool NonBlocking, bool Compat = false) {
     if (Revoked) return Enodev;
-    if (Count != 0 && Count < InputEventSize) return Einval;
+    const auto EventSize = Compat ? sizeof(Compat32::InputEvent32) : InputEventSize;
+    if (Count != 0 && Count < EventSize) return Einval;
     if (PacketHead == Tail && NonBlocking) return Eagain;
     if (Count == 0) return 0;
     if (PacketHead == Tail) return ReadWait;
     size_t Done {};
-    while (Done + InputEventSize <= Count && PacketHead != Tail) {
-      std::memcpy(Out + Done, &Buffer[Tail], InputEventSize);
+    while (Done + EventSize <= Count && PacketHead != Tail) {
+      const auto& Event = Buffer[Tail];
+      if (Compat) {
+        const Compat32::InputEvent32 Small {static_cast<int32_t>(Event.Sec), static_cast<int32_t>(Event.Usec),
+                                            Event.Type, Event.Code, Event.Value};
+        std::memcpy(Out + Done, &Small, EventSize);
+      } else {
+        std::memcpy(Out + Done, &Event, EventSize);
+      }
       Tail = (Tail + 1) & (Size - 1);
-      Done += InputEventSize;
+      Done += EventSize;
     }
     return static_cast<int64_t>(Done);
   }
@@ -489,15 +499,22 @@ inline void Deliver(EvdevDevice& Device, const std::vector<EvdevClient*>& Client
 // everything else is accepted and ignored (evdev forwards it to the driver). A client other than the grabber is ignored
 // while the device is grabbed (input_inject_event). Returns the bytes consumed or a negative errno.
 template<typename SendRumble>
-int64_t Write(EvdevDevice& Device, EvdevClient& Client, const uint8_t* Data, size_t Count, SendRumble Rumble) {
+int64_t Write(EvdevDevice& Device, EvdevClient& Client, const uint8_t* Data, size_t Count, SendRumble Rumble, bool Compat = false) {
   if (Client.Revoked) return Enodev;
-  if (Count != 0 && Count < InputEventSize) return Einval;
+  const auto EventSize = Compat ? sizeof(Compat32::InputEvent32) : InputEventSize;
+  if (Count != 0 && Count < EventSize) return Einval;
   size_t Done {};
   const bool Allowed = !Device.Grab || Device.Grab == &Client;
-  while (Done + InputEventSize <= Count) {
+  while (Done + EventSize <= Count) {
     InputEvent Event;
-    std::memcpy(&Event, Data + Done, InputEventSize);
-    Done += InputEventSize;
+    if (Compat) {
+      Compat32::InputEvent32 Small {};
+      std::memcpy(&Small, Data + Done, EventSize);
+      Event = {Small.Seconds, Small.Microseconds, Small.Type, Small.Code, Small.Value};
+    } else {
+      std::memcpy(&Event, Data + Done, EventSize);
+    }
+    Done += EventSize;
     if (!Allowed || Event.Type != EV_FF || !TestBit(Device.Ev, EV_FF)) continue;
     if (Event.Code == FF_GAIN) {
       if (TestBit(Device.Ff, FF_GAIN) && Event.Value >= 0 && Event.Value <= 0xffff) Device.Gain = static_cast<uint32_t>(Event.Value);
@@ -541,6 +558,7 @@ inline constexpr uint32_t EVIOCGID = Ioc(IocRead, 0x02, 8);
 inline constexpr uint32_t EVIOCGREP = Ioc(IocRead, 0x03, 8);
 inline constexpr uint32_t EVIOCSREP = Ioc(IocWrite, 0x03, 8);
 inline constexpr uint32_t EVIOCSFF = Ioc(IocWrite, 0x80, 48);
+inline constexpr uint32_t EVIOCSFF32 = Ioc(IocWrite, 0x80, 44);
 inline constexpr uint32_t EVIOCRMFF = Ioc(IocWrite, 0x81, 4);
 inline constexpr uint32_t EVIOCGEFFECTS = Ioc(IocRead, 0x84, 4);
 inline constexpr uint32_t EVIOCGRAB = Ioc(IocWrite, 0x90, 4);
@@ -574,8 +592,9 @@ inline int CheckEffectAccess(const EvdevDevice& Device, const EvdevClient& Clien
 }
 
 // bits_to_user: BITS_TO_LONGS(MaxBit) longs, cut to the buffer. Returns the bytes copied.
-inline int64_t BitsToUser(const Bits& Source, uint32_t MaxBit, std::span<uint8_t> Out) {
-  const size_t Wanted = std::min<size_t>((MaxBit + 63) / 64 * 8, Out.size());
+inline int64_t BitsToUser(const Bits& Source, uint32_t MaxBit, std::span<uint8_t> Out, size_t Word) {
+  const size_t BitsPerWord = Word * 8;
+  const size_t Wanted = std::min<size_t>((MaxBit + BitsPerWord - 1) / BitsPerWord * Word, Out.size());
   std::memset(Out.data(), 0, Wanted);
   std::memcpy(Out.data(), Source.data(), std::min(Wanted, Source.size() * 8));
   return static_cast<int64_t>(Wanted);
@@ -618,13 +637,14 @@ inline uint32_t MaskCount(uint32_t Type) {
 // back (the bytes a read request filled). Aux is the memory behind input_mask.codes_ptr, codes_size bytes: read by
 // EVIOCSMASK, written by EVIOCGMASK. Returns 0, a byte count, or a negative errno.
 inline int64_t EvdevIoctl(EvdevDevice& Device, EvdevClient& Client, uint32_t Request, std::span<uint8_t> Arg, size_t* CopyOut = nullptr,
-                          std::span<uint8_t> Aux = {}) {
+                          std::span<uint8_t> Aux = {}, bool Compat = false) {
   size_t Scratch {};
   size_t& Copy = CopyOut ? *CopyOut : Scratch;
   Copy = 0;
   if (Client.Revoked) return Enodev;
   if (IocType(Request) != 'E') return Enotty;
   const uint32_t Size = IocSize(Request);
+  const size_t Word = Compat ? 4 : 8;
   if (Arg.size() < Size) return Einval;
   Arg = Arg.first(Size);
   const auto Done = [&](int64_t Result, size_t Bytes) {
@@ -721,7 +741,7 @@ inline int64_t EvdevIoctl(EvdevDevice& Device, EvdevClient& Client, uint32_t Req
     // evdev_get_mask: a type without a mask reads as all bits set; the rest of the buffer is zeroed.
     if (!Count) return 0;
     if (Aux.size() < Mask.CodesSize) return -14;
-    const size_t Words = (Count + 63) / 64 * 8;
+    const size_t Words = (Count + Word * 8 - 1) / (Word * 8) * Word;
     const size_t Transfer = std::min<size_t>(Mask.CodesSize, Words);
     if (Client.Masks[Mask.Type]) std::memcpy(Aux.data(), Client.Masks[Mask.Type]->data(), Transfer);
     else std::memset(Aux.data(), 0xff, Transfer);
@@ -743,11 +763,11 @@ inline int64_t EvdevIoctl(EvdevDevice& Device, EvdevClient& Client, uint32_t Req
     case 0x06: { const auto R = Detail::StringToUser(Device.Name, Arg); return Done(R, R); }
     case 0x07: { const auto R = Detail::StringToUser(Device.Phys, Arg); return Done(R, R); }
     case 0x08: { const auto R = Detail::StringToUser(Device.Uniq, Arg); return Done(R, R); }
-    case 0x09: { const auto R = Detail::BitsToUser(Device.Prop, INPUT_PROP_MAX, Arg); return Done(R, R); }
-    case 0x18: { const auto R = Detail::BitsToUser(Device.KeyState, KEY_MAX, Arg); return Done(R, R); }
-    case 0x19: { const auto R = Detail::BitsToUser(Device.LedState, LED_MAX, Arg); return Done(R, R); }
-    case 0x1a: { const auto R = Detail::BitsToUser(Device.SndState, SND_MAX, Arg); return Done(R, R); }
-    case 0x1b: { const auto R = Detail::BitsToUser(Device.SwState, SW_MAX, Arg); return Done(R, R); }
+    case 0x09: { const auto R = Detail::BitsToUser(Device.Prop, INPUT_PROP_MAX, Arg, Word); return Done(R, R); }
+    case 0x18: { const auto R = Detail::BitsToUser(Device.KeyState, KEY_MAX, Arg, Word); return Done(R, R); }
+    case 0x19: { const auto R = Detail::BitsToUser(Device.LedState, LED_MAX, Arg, Word); return Done(R, R); }
+    case 0x1a: { const auto R = Detail::BitsToUser(Device.SndState, SND_MAX, Arg, Word); return Done(R, R); }
+    case 0x1b: { const auto R = Detail::BitsToUser(Device.SwState, SW_MAX, Arg, Word); return Done(R, R); }
     default: break;
     }
     if ((Nr & ~uint32_t {EV_MAX}) == 0x20) { // EVIOCGBIT(ev, len)
@@ -765,7 +785,7 @@ inline int64_t EvdevIoctl(EvdevDevice& Device, EvdevClient& Client, uint32_t Req
       case EV_FF: Source = &Device.Ff; MaxBit = FF_MAX; break;
       default: return Einval;
       }
-      const auto R = Detail::BitsToUser(*Source, MaxBit, Arg);
+      const auto R = Detail::BitsToUser(*Source, MaxBit, Arg, Word);
       return Done(R, R);
     }
     if ((Nr & ~uint32_t {ABS_MAX}) == 0x40) { // EVIOCGABS(axis): the size may be smaller than input_absinfo

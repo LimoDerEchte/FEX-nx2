@@ -981,7 +981,7 @@ void TestShellScreen() {
   CHECK(S.GetTab(0).Grid.Cols() == 138 && S.GetTab(0).Grid.Rows() == 25);
   CHECK(T.Sh().Cols == 138 && T.Sh().Rows == 25);
   // The banner: two lines on open.
-  CHECK(Has(S.GetTab(0).Grid.RowText(0), "FEX-Emu 2606") && Has(S.GetTab(0).Grid.RowText(0), "x86-64 guest on ARM64") && Has(S.GetTab(0).Grid.RowText(1), "RootFS Ubuntu_24_04.sqsh mounted at /"));
+  CHECK(Has(S.GetTab(0).Grid.RowText(0), "FEX-Emu 2606") && Has(S.GetTab(0).Grid.RowText(0), "x86 guest on ARM64") && Has(S.GetTab(0).Grid.RowText(1), "RootFS Ubuntu_24_04.sqsh mounted at /"));
   CHECK(S.GetTab(0).Grid.At(0, 0).Fg.K == CellColor::Kind::Focus && S.GetTab(0).Grid.At(0, 0).Bold && S.GetTab(0).Grid.At(0, 1).Fg.K == CellColor::Kind::Inactive);
   // Tab label: a default until the shell sets the title (OSC 0/2).
   CHECK(S.TabTitle(0) == "Shell" && S.Strip().Item(0).Title == "Shell");

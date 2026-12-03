@@ -52,6 +52,9 @@ public:
   bool Unmap(uint64_t Start, size_t Size);
 
   std::optional<Range> Lookup(uint64_t Address) const;
+  // The highest page-aligned free guest range of Size bytes that ends at or below Ceiling and starts at or above Floor
+  // (how Linux places a mapping without a hint: top-down); 0 when none fits.
+  uint64_t FindFreeBelow(size_t Size, uint64_t Ceiling, uint64_t Floor) const;
   // A direct access needs all bytes resident, correctly protected and contiguous
   // within one backing object. Returned pointers are valid while the mapping stays stable.
   uint8_t* Translate(uint64_t Start, size_t Size, uint8_t Need) const;

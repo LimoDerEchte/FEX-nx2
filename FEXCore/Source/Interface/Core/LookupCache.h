@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 #pragma once
+#include <atomic>
 #include <cstring>
 #include "Interface/Context/Context.h"
 #include <FEXCore/Utils/LogManager.h>
@@ -252,15 +253,16 @@ public:
 
       if (AveragePerSecond >= DynamicL1CacheIncreaseCountHeuristic()) {
         if (CurrentL1Entries < MAX_L1_ENTRIES) {
-          // Entries whose address has the new mask bit set would be unreachable by InvalidateCache
 #ifdef __SWITCH2__
-          // and the new upper half was never zeroed (the allocation is not, see the constructor).
-          FEXCore::Allocator::VirtualDontNeed(reinterpret_cast<void*>(L1Pointer), 2 * CurrentL1Entries * sizeof(LookupCacheEntry), false);
+          // A new, zeroed L1 of twice the size (only the entries in use are allocated, see ResizeL1).
+          CurrentL1Entries <<= 1;
+          ResizeL1(Thread);
 #else
+          // Entries whose address has the new mask bit set would be unreachable by InvalidateCache
           FEXCore::Allocator::VirtualDontNeed(reinterpret_cast<void*>(L1Pointer), CurrentL1Entries * sizeof(LookupCacheEntry), false);
-#endif
 
           CurrentL1Entries <<= 1;
+#endif
           L1PointerMask = CurrentL1Entries - 1;
 
           // Update the thread's L1 pointer mask to increase how much cache it uses.
@@ -275,10 +277,14 @@ public:
           CurrentL1Entries >>= 1;
           L1PointerMask = CurrentL1Entries - 1;
 
+#ifdef __SWITCH2__
+          ResizeL1(Thread);
+#else
           // Madvise the entries that we are dropping. Gives the memory back to the OS.
           LookupCacheEntry* FirstZeroL1Entry = &reinterpret_cast<LookupCacheEntry*>(L1Pointer)[CurrentL1Entries];
           size_t ZeroMemorySize = (MAX_L1_ENTRIES - CurrentL1Entries) * sizeof(LookupCacheEntry);
           FEXCore::Allocator::VirtualDontNeed(FirstZeroL1Entry, ZeroMemorySize, false);
+#endif
 
           // Update the thread's L1 pointer mask to increase how much cache it uses.
           // Since we're in C-code, this is safe to update here.
@@ -377,6 +383,10 @@ public:
   void ClearThreadLocalCaches(const LookupCacheWriteLockToken&);
 #ifdef __SWITCH2__
   void ZeroLookupTables();
+  // Replaces the L1 with a zeroed one of CurrentL1Entries and points the thread at it. Owning thread only, with
+  // CodeInvalidationMutex held shared (cross-thread Erase holds it exclusively).
+  void ResizeL1(FEXCore::Core::InternalThreadState* Thread);
+  void FreePageChunks(size_t Keep);
 #endif
 
   uintptr_t GetL1Pointer() const {
@@ -463,9 +473,24 @@ private:
 
     AllocateOffset = NewEnd;
 #ifdef __SWITCH2__
-    memset(reinterpret_cast<void*>(PageMemory + NewBase), 0, SIZE_PER_PAGE);
-#endif
+    // Page backing comes in PAGE_CHUNK_SIZE pieces allocated as code pages are first used (the L2 table holds
+    // absolute pointers, so the pieces need not be contiguous). Up to CODE_SIZE in all, as before.
+    const size_t Chunk = NewBase / PAGE_CHUNK_SIZE;
+    if (Chunk == PageChunks.size()) {
+      auto* Memory = FEXCore::Allocator::VirtualAlloc(PAGE_CHUNK_SIZE, false, false);
+      if (!Memory) {
+        AllocateOffset = NewBase;
+        return 0;
+      }
+      PageChunks.push_back(reinterpret_cast<uintptr_t>(Memory));
+      LiveLookupBytes.fetch_add(PAGE_CHUNK_SIZE, std::memory_order_relaxed);
+    }
+    const auto Backing = PageChunks[Chunk] + NewBase % PAGE_CHUNK_SIZE;
+    memset(reinterpret_cast<void*>(Backing), 0, SIZE_PER_PAGE);
+    return Backing;
+#else
     return PageMemory + NewBase;
+#endif
   }
 
   // Maps from a page index to all blocks in the page that have at some point been fetched into L1/L2
@@ -473,6 +498,10 @@ private:
 
   uintptr_t PagePointer;
   uintptr_t PageMemory;
+#ifdef __SWITCH2__
+  fextl::vector<uintptr_t> PageChunks;
+  size_t L1Bytes {};
+#endif
   uintptr_t L1Pointer;
   uintptr_t L1PointerMask;
 
@@ -490,6 +519,14 @@ private:
   constexpr static size_t CODE_SIZE = 128 * 1024 * 1024;
 #endif
   constexpr static size_t SIZE_PER_PAGE = FEXCore::Utils::FEX_PAGE_SIZE * sizeof(LookupCacheEntry);
+#ifdef __SWITCH2__
+  constexpr static size_t PAGE_CHUNK_SIZE = 8 * SIZE_PER_PAGE; // 512 KiB: backing for 8 guest code pages
+  static_assert(CODE_SIZE % PAGE_CHUNK_SIZE == 0);
+public:
+  // Heap held by all lookup caches (page tables, page backing, L1), for the memory report.
+  static inline std::atomic<size_t> LiveLookupBytes {};
+private:
+#endif
   constexpr static size_t MAX_L1_SIZE = MAX_L1_ENTRIES * sizeof(LookupCacheEntry);
 
   size_t AllocateOffset {};

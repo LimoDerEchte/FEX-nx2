@@ -1867,8 +1867,11 @@ void Decoder::SetupDecodeInstructionsAtEntry(FEXCore::Core::InternalThreadState*
 
   // Decode operating mode from thread's CS segment.
   const auto CSSegment = Core::CPUState::GetSegmentFromIndex(Thread->CurrentFrame->State, Thread->CurrentFrame->State.cs_idx);
+  // Each block takes its mode from CS, so one process can run 32-bit and 64-bit code (far jumps, calls and returns
+  // between code segments 0x23 and 0x33). The context's register maps and address range stay those of the configured
+  // mode; a 64-bit configuration covers 32-bit blocks too.
   BlockInfo.Is64BitMode = CSSegment->L == 1;
-  LOGMAN_THROW_A_FMT(BlockInfo.Is64BitMode == CTX->Config.Is64BitMode, "Expected operating mode to not change at runtime!");
+  LOGMAN_THROW_A_FMT(!BlockInfo.Is64BitMode || CTX->Config.Is64BitMode, "64-bit code in a context configured for 32-bit mode");
 
   EntryPoint = PC;
   BlockInfo.EntryPoints = {PC};

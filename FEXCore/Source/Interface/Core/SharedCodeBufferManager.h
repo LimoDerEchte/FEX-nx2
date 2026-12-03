@@ -6,6 +6,7 @@ tags: backend|shared
 $end_info$
 */
 #pragma once
+#include <mutex>
 
 #include <FEXCore/fextl/memory.h>
 #include <FEXCore/Utils/MathUtils.h>
@@ -108,6 +109,8 @@ private:
 #ifdef __SWITCH2__
   FEXCore::Switch2::JitMemory ExecutableMemory;
   std::mutex PublicationMutex;
+  // Publish-only buffers (no staging copy): a block's bytes with its link slots filled in, then published.
+  std::vector<uint8_t> PublishScratch;
   std::vector<std::unique_ptr<uint64_t[]>> LinkSlotChunks;
   size_t LinkSlotsLeft {};
 #endif
@@ -139,7 +142,10 @@ public:
 
   // Allocate a new CodeBuffer with geometric growth up to an internal maximum.
   // Subsequent calls to GetLatest will point to the returned buffer.
-  fextl::shared_ptr<CodeBuffer> StartLargerCodeBuffer();
+  // Current is the full buffer the calling thread compiles into. When another thread already replaced it, the
+  // latest buffer is returned instead of allocating another one: threads that find the same buffer full at the
+  // same time share one new buffer.
+  fextl::shared_ptr<CodeBuffer> StartLargerCodeBuffer(const CodeBuffer* Current);
 
   // Allocate a new CodeBuffer with maximum internal size.
   // Subsequent calls to GetLatest will point to the returned buffer.
@@ -148,8 +154,13 @@ public:
   virtual void OnCodeBufferAllocated(const std::shared_ptr<CodeBuffer>&) {};
 
 private:
+  // Compiling threads read Latest while another thread replaces it (compiles only hold CodeInvalidationMutex
+  // shared), so every access goes through LatestMutex: a concurrent copy and assignment of a shared_ptr is a data
+  // race that can free a CodeBuffer still in use.
+  std::mutex LatestMutex;
   fextl::shared_ptr<CodeBuffer> Latest;
 
+  // Requires LatestMutex.
   fextl::shared_ptr<CodeBuffer> AllocateNew(size_t Size);
 
   bool NameJITBuffers {true};

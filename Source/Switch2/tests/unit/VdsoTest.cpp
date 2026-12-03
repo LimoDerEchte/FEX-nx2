@@ -147,9 +147,34 @@ void LoadElf(const char* Path, uint64_t& Phdr, uint64_t& Phnum, uint64_t& Entry)
 }
 } // namespace
 
+static void CheckCompatImage() {
+  Elf32_Ehdr Header {};
+  std::memcpy(&Header, GuestVdso32Image, sizeof(Header));
+  assert(std::memcmp(Header.e_ident, ELFMAG, SELFMAG) == 0);
+  assert(Header.e_ident[EI_CLASS] == ELFCLASS32 && Header.e_machine == EM_386);
+  assert(Header.e_phentsize == sizeof(Elf32_Phdr));
+  unsigned Loads = 0;
+  for (unsigned I = 0; I < Header.e_phnum; ++I) {
+    Elf32_Phdr Program {};
+    std::memcpy(&Program, GuestVdso32Image + Header.e_phoff + I * sizeof(Program), sizeof(Program));
+    if (Program.p_type != PT_LOAD) continue;
+    ++Loads;
+    assert(Program.p_offset == 0 && Program.p_vaddr == 0 && Program.p_flags == (PF_R | PF_X));
+    assert(Program.p_filesz <= sizeof(GuestVdso32Image));
+  }
+  assert(Loads == 1 && GuestVdso32VvarSlot + sizeof(uint64_t) <= sizeof(GuestVdso32Image));
+  const uint8_t Vsyscall[] {0xcd, 0x80, 0xc3};
+  const uint8_t Sigreturn[] {0x58, 0xb8, 119, 0, 0, 0, 0xcd, 0x80};
+  const uint8_t RtSigreturn[] {0xb8, 173, 0, 0, 0, 0xcd, 0x80};
+  assert(std::memcmp(GuestVdso32Image + GuestVdso32Vsyscall, Vsyscall, sizeof(Vsyscall)) == 0);
+  assert(std::memcmp(GuestVdso32Image + GuestVdso32Sigreturn, Sigreturn, sizeof(Sigreturn)) == 0);
+  assert(std::memcmp(GuestVdso32Image + GuestVdso32RtSigreturn, RtSigreturn, sizeof(RtSigreturn)) == 0);
+}
+
 // guest-vdso-test [--child] | <ld.so> [library path]...: one run per loader (pairs of loader and library path).
 int main(int Argc, char** Argv) {
   if (Argc == 2 && std::strcmp(Argv[1], "--child") == 0) return Child();
+  CheckCompatImage();
   char Self[4096] {};
   assert(readlink("/proc/self/exe", Self, sizeof(Self) - 1) > 0);
   for (int Index = 1; Index + 1 < Argc; Index += 2) {

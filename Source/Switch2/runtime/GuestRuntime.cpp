@@ -35,6 +35,8 @@
 #include "GuestVdsoData.h"
 #include "GuestVdsoImage.h"
 #include "GuestSeccomp.h"
+#include "GuestCompat32.h"
+#include "GuestSignalXstate.h"
 #include "GuestSignals.h"
 #include "GuestPosixAcl.h"
 #include "GuestProcfs.h"
@@ -64,6 +66,7 @@
 #include <FEXCore/Utils/SHMStats.h>
 #include <switch2/memory/heap.h>
 #include <FEXCore/HLE/SyscallHandler.h>
+#include <FEXCore/Utils/Switch2/CompileStack.h>
 #include <FEXCore/Utils/Switch2/GuestTrace.h>
 
 #include <algorithm>
@@ -72,6 +75,7 @@
 #include <new>
 #include <variant>
 #include <bit>
+#include <bitset>
 #include <cassert>
 #include <charconv>
 #include <csetjmp>
@@ -106,6 +110,10 @@ constexpr uint32_t CapDacReadSearch = 2, CapFowner = 3, CapFsetid = 4, CapNetBin
                    CapSysResource = 24, CapSyslog = 34, CapCheckpointRestore = 40;
 namespace SockOpt = Switch2Guest::SockOpt;
 constexpr size_t GuestPageSize = PageSize;
+constexpr unsigned GuestAtMinSigStackSize = 51;
+constexpr unsigned GuestMinSigStackSize =
+  (sizeof(Compat32::SignalFrame32) + Switch2Guest::SignalCompatFsaveBytes +
+   Switch2Guest::SignalXstateBytes + 63 + 15 + 15) & ~15u;
 
 // Guest memory arena: one reservation in the Horizon alias region, created on
 // first use and kept for the life of the app (HostArena.cpp backend).
@@ -135,6 +143,11 @@ void ShutdownGuestArena() {
   if (GuestArenaInstance) {
     GuestArenaInstance->Decommit(GuestArenaInstance->BaseAddress(), GuestArenaInstance->VirtualSize());
     if (GuestArenaInstance->Committed()) WriteLog("Guest arena: memory still committed at exit.");
+  }
+  if (const auto Held = FEXCore::Switch2::FreeCompileStacks()) {
+    char Message[96];
+    std::snprintf(Message, sizeof(Message), "Compile stacks: %zu still held at exit.", Held);
+    WriteLog(Message);
   }
   HostHeapRestore();
 }
@@ -425,15 +438,23 @@ Result SdReadGuest(FsFile* File, s64 Offset, void* Data, u64 Count, u64* Receive
   return 0;
 }
 constexpr size_t MainStackSize = 1024 * 1024;
-// Host threads that run guest code (Task 1B). The stack holds the JIT's host frames and the syscall handlers; the
-// priority is one below the launcher UI's 0x2c so the UI stays responsive; the watchdog checks every 5 ms.
-constexpr size_t GuestHostStackSize = 4 * 1024 * 1024;
+// Host threads that run guest code (Task 1B). The stack holds the dispatcher and the syscall handlers; block
+// translation runs on a pooled 4 MiB compile stack (FEXCore/Utils/Switch2/CompileStack.h). Horizon commits the whole
+// stack from the heap, so this was 4 MiB per guest thread before M9 0.22.15 (1 MiB in 0.22.15); the largest
+// syscall-handler frames are about 6 KiB (-fstack-usage) and console 0.22.15 measured a 14 KiB peak with Thunar,
+// Steam and the desktop portals. The priority is one below the launcher UI's 0x2c so the UI stays responsive; the
+// watchdog checks every 5 ms.
+constexpr size_t GuestHostStackSize = 256 * 1024;
 constexpr int32_t GuestThreadPriority = 0x2d;
 constexpr uint64_t GuestPreemptCheckNs = 5'000'000;
 // Where a syscall that must leave the JIT jumps to: the buffer of the host thread's own Dispatch. Per host
 // thread, so several threads can run guest code at once.
 thread_local std::jmp_buf* HostReturn {};
-[[noreturn]] void ReturnToHostLoop() { std::longjmp(*HostReturn, 1); }
+// A leave from inside a block translation abandons the pooled compile stack's frames: give the stack back first.
+[[noreturn]] void ReturnToHostLoop() {
+  FEXCore::Switch2::ReleaseCompileStack();
+  std::longjmp(*HostReturn, 1);
+}
 // The cores this process may use. Host threads that run guest code get all of them: a thread created on the default
 // core stays there, one with the full mask starts on an idle core (mtprobe 2, docs/MultithreadingSdk.md).
 uint32_t ProcessCoreMask() {
@@ -457,7 +478,7 @@ constexpr uint64_t LinuxExitSyscall = 60;
 // Generated code polls the word at block entries and backward branches and returns from ExecuteThread.
 // Entries are written with the runtime lock held and read by the watchdog with Lock held, so a Core the
 // watchdog sees is always alive (a thread unregisters before anything may destroy its Core).
-constexpr size_t PreemptSlots = 32;
+constexpr size_t PreemptSlots = 256; // one per guest thread slot (GuestSyscalls::GuestThreadCount)
 // EXPERIMENT (multithreading scaling): this host thread's time waiting for the runtime lock.
 thread_local uint64_t HostLockWaitTicks {};
 // EXPERIMENT (multithreading scaling): the syscall this host thread handles (-1: its host loop), for the hold log.
@@ -616,7 +637,7 @@ uint64_t BuildInitialStack(uint64_t StackBase, std::string_view Program, std::sp
       AT_PHDR, ProgramImage->ProgramHeaders, AT_PHENT, sizeof(Elf64_Phdr), AT_PHNUM, ProgramImage->ProgramHeaderCount,
       AT_PAGESZ, GuestPageSize, AT_BASE, InterpreterBase, AT_ENTRY, ProgramImage->Entry, AT_EXECFN, ProgramAddress,
       AT_RANDOM, reinterpret_cast<uint64_t>(Strings), AT_UID, IDs[0], AT_EUID, IDs[1], AT_GID, IDs[2], AT_EGID, IDs[3],
-      AT_SECURE, IDs[0] != IDs[1] || IDs[2] != IDs[3]});
+      AT_SECURE, IDs[0] != IDs[1] || IDs[2] != IDs[3], GuestAtMinSigStackSize, GuestMinSigStackSize});
   }
   if (Vdso) InitialStack.insert(InitialStack.end(), {AT_SYSINFO_EHDR, Vdso});
   InitialStack.insert(InitialStack.end(), {AT_NULL, 0});
@@ -812,8 +833,10 @@ public:
               .Special = Switch2Guest::Vma::Stack, .GrowsDown = true, .Accounted = true});
   }
 
-  uint64_t CreateStack(size_t Size) {
-    const auto Start = Task->Memory.Allocate(Size, PF_R | PF_W);
+  // A 32-bit process's stack is the top of its 4 GiB: the guest interval just below TASK_SIZE for compat tasks.
+  uint64_t CreateStack(size_t Size, bool Compat = false) {
+    const auto Start = Compat ? Task->Memory.AllocateBelow(Size, PF_R | PF_W, false, Switch2Guest::CompatTaskSize) :
+                                Task->Memory.Allocate(Size, PF_R | PF_W);
     if (Start) TrackStack(Task->Vmas, Start, Size);
     return Start;
   }
@@ -827,8 +850,63 @@ public:
   }
   uint64_t InitialStack(uint64_t Stack, std::string_view Program, std::span<const std::string> Arguments,
                         std::span<const std::string> Environment, const ElfImage* Image, uint64_t InterpreterBase) {
+    if (Image && Image->Is32) {
+      return BuildInitialStack32(Stack, Program, Arguments, Environment, *Image, InterpreterBase, Switch2Guest::AuxvIds(Task->Creds));
+    }
     return BuildInitialStack(Stack, Program, Arguments, Environment, Image, InterpreterBase,
                              Switch2Guest::AuxvIds(Task->Creds), Task->Auxv, Task->EnvironStart, Task->EnvironEnd, MapVdso());
+  }
+
+  // The initial stack of an i386 program (create_elf_tables for a compat task): argc, argv, envp and the auxiliary vector as
+  // 4-byte words, the strings above them. The guest stack is written through its host view.
+  // Returns the guest stack pointer, or 0 when the stack cannot be written.
+  uint64_t BuildInitialStack32(uint64_t StackBase, std::string_view Program, std::span<const std::string> Arguments,
+                               std::span<const std::string> Environment, const ElfImage& ProgramImage, uint64_t InterpreterBase,
+                               std::array<uint32_t, 4> IDs) {
+    auto* const Host = Task->Memory.Borrow(StackBase, MainStackSize, PF_W);
+    if (!Host) return 0;
+    uint64_t Top = StackBase + MainStackSize;
+    const auto PushString = [&](std::string_view Text) {
+      Top -= Text.size() + 1;
+      std::memcpy(Host + (Top - StackBase), Text.data(), Text.size());
+      Host[Top - StackBase + Text.size()] = 0;
+      return static_cast<uint32_t>(Top);
+    };
+    constexpr std::string_view Platform = "i686";
+    const auto ProgramAddress = PushString(Program);
+    const auto PlatformAddress = PushString(Platform);
+    std::vector<uint32_t> Words {static_cast<uint32_t>(Arguments.size())};
+    for (const auto& Argument : Arguments) Words.push_back(PushString(Argument));
+    Words.push_back(0);
+    // Linux places the original environment strings in one range in envp order.
+    Task->EnvironEnd = Top;
+    for (auto It = Environment.rbegin(); It != Environment.rend(); ++It) Words.push_back(PushString(*It));
+    std::reverse(Words.end() - Environment.size(), Words.end());
+    Task->EnvironStart = Top;
+    Words.push_back(0);
+    Top -= 16;
+    randomGet(Host + (Top - StackBase), 16);
+    // The CPUID leaf 1 feature word of the baseline x86 CPU FEX presents (fpu through sse2); glibc reads the real CPUID itself.
+    constexpr uint32_t HardwareCapabilities = 0x078bfbff;
+    const uint32_t Vector[][2] {
+      {AT_PHDR, static_cast<uint32_t>(ProgramImage.ProgramHeaders)}, {AT_PHENT, sizeof(Elf32_Phdr)},
+      {AT_PHNUM, ProgramImage.ProgramHeaderCount}, {AT_PAGESZ, GuestPageSize},
+      {AT_BASE, static_cast<uint32_t>(InterpreterBase)}, {AT_FLAGS, 0}, {AT_ENTRY, static_cast<uint32_t>(ProgramImage.Entry)},
+      {AT_HWCAP, HardwareCapabilities}, {AT_PLATFORM, PlatformAddress}, {AT_EXECFN, ProgramAddress},
+      {AT_RANDOM, static_cast<uint32_t>(Top)}, {AT_UID, IDs[0]}, {AT_EUID, IDs[1]}, {AT_GID, IDs[2]}, {AT_EGID, IDs[3]},
+      {AT_SECURE, IDs[0] != IDs[1] || IDs[2] != IDs[3]}, {GuestAtMinSigStackSize, GuestMinSigStackSize}};
+    for (const auto& Entry : Vector) Words.insert(Words.end(), {Entry[0], Entry[1]});
+    if (const auto Vdso = static_cast<uint32_t>(MapVdso(true))) {
+      Words.insert(Words.end(), {AT_SYSINFO_EHDR, Vdso, AT_SYSINFO, Vdso + static_cast<uint32_t>(GuestVdso32Vsyscall)});
+    }
+    Words.insert(Words.end(), {AT_NULL, 0});
+    // /proc/<pid>/auxv shows the vector as the loader placed it: the words after the environment's NUL.
+    Task->Auxv.assign(Words.begin() + static_cast<std::ptrdiff_t>(3 + Arguments.size() + Environment.size()), Words.end());
+    const size_t Bytes = Words.size() * sizeof(uint32_t);
+    const auto Pointer = (Top - Bytes) & ~uint64_t {15};
+    if (Pointer <= StackBase) return 0;
+    std::memcpy(Host + (Pointer - StackBase), Words.data(), Bytes);
+    return Pointer;
   }
 
   // ---- The guest vDSO (M8 Perf 4) ----------------------------------------------------------------------------------
@@ -852,9 +930,9 @@ public:
   }
 
   // Maps the vDSO into the current process's fresh image; returns its address for AT_SYSINFO_EHDR (0: none).
-  uint64_t MapVdso() {
+  uint64_t MapVdso(bool Compat = false) {
     constexpr size_t VvarSize = GuestPageSize;
-    constexpr size_t VdsoSize = sizeof(GuestVdsoImage);
+    const size_t VdsoSize = Compat ? sizeof(GuestVdso32Image) : sizeof(GuestVdsoImage);
     if (!VvarBlock) {
       auto Vvar = AllocateArenaBlock(VvarSize);
       if (!Vvar) return 0;
@@ -866,22 +944,30 @@ public:
       for (uint64_t Frequency = armGetSystemTickFreq(); Frequency && Frequency < 1'000'000'000; Frequency <<= 1) ++TscScale;
       Data->TickShift = 32;
       Data->TickMultiplier = (armTicksToNs(1ULL << 20) << 12) >> TscScale;
+      char Message[128];
+      std::snprintf(Message, sizeof(Message), "vDSO clock: counter %llu Hz, TSC scale %u, multiplier %#llx",
+                    static_cast<unsigned long long>(armGetSystemTickFreq()), TscScale,
+                    static_cast<unsigned long long>(Data->TickMultiplier));
+      WriteLog(Message);
       VvarBlock = std::move(Vvar);
       PublishVdsoClock();
       std::atomic_ref(static_cast<VdsoData*>(VvarBlock.get())->Version).store(VDSO_DATA_VERSION, std::memory_order_release);
     }
-    const auto Vvar = reinterpret_cast<uint64_t>(VvarBlock.get());
+    const auto VvarHost = reinterpret_cast<uint64_t>(VvarBlock.get());
     // The code is a private copy per process, like a loaded image: the JIT validates code on shared pages on every
     // instruction (another process could write them), which made each vDSO call slower than the system call (0.20.53:
     // 7.4 us against 2.1 us). Fork copies it; a guest mprotect of it changes only this process.
-    const auto Vdso = Task->Memory.Allocate(VdsoSize, PF_R | PF_X);
+    const auto Vdso = Compat ? Task->Memory.AllocateBelow(VdsoSize, PF_R | PF_X, false, Switch2Guest::CompatTaskSize) :
+                               Task->Memory.Allocate(VdsoSize, PF_R | PF_X);
     if (!Vdso) return 0;
-    if (!Task->Memory.RegisterSharedFile(Vvar, VvarSize, PF_R, VvarBlock, false)) {
+    const auto Vvar = Compat ? Task->Memory.FindFreeBelow(VvarSize, Switch2Guest::CompatTaskSize) : VvarHost;
+    auto* const Host = Task->Memory.Borrow(Vdso, VdsoSize, PF_X);
+    if (!Host || !Vvar || !Task->Memory.RegisterSharedFile(Vvar, VvarSize, PF_R, VvarBlock, false, {}, VvarHost)) {
       Task->Memory.Set(Vdso, VdsoSize, Task->Memory.Unmapped, true);
       return 0;
     }
-    std::memcpy(reinterpret_cast<void*>(Vdso), GuestVdsoImage, VdsoSize);
-    std::memcpy(reinterpret_cast<uint8_t*>(Vdso) + GuestVdsoVvarSlot, &Vvar, sizeof(Vvar));
+    std::memcpy(Host, Compat ? GuestVdso32Image : GuestVdsoImage, VdsoSize);
+    std::memcpy(Host + (Compat ? GuestVdso32VvarSlot : GuestVdsoVvarSlot), &Vvar, sizeof(Vvar));
     using Switch2Guest::Vma;
     Task->Vmas.Map({.Start = Vvar, .End = Vvar + VvarSize, .Prot = 1, .Special = Vma::Vvar, .MayWrite = false,
                     .MayExecute = false});
@@ -1235,9 +1321,10 @@ public:
     }
     TrackExecImage(Child, Image);
     FEXCore::Core::CPUState State {};
-    InitializeExecCPU(Child, State);
+    Child.Is32Bit = Image.Program.Is32;
+    InitializeExecCPU(Child, State, Child.Is32Bit);
     State.rip = Image.Interpreter.Entry ? Image.Interpreter.Entry : Image.Program.Entry;
-    const auto Stack = CreateStack(MainStackSize);
+    const auto Stack = CreateStack(MainStackSize, Child.Is32Bit);
     std::vector<std::string> Argv {Image.Path};
     Argv.insert(Argv.end(), Launch.Arguments.begin(), Launch.Arguments.end());
     Child.Profile = Launch.Profile;
@@ -1256,7 +1343,7 @@ public:
 #endif
       State.gregs[FEXCore::X86State::REG_RSP] =
         InitialStack(Stack, Image.Path, Argv, Environment, &Image.Program, Image.Interpreter.Base);
-      Ok = InitializeProcessContext(Child, !Launch.DirectMemoryBench) && AddThread(*Child.Context, State, PID, 0, PID);
+      Ok = State.gregs[FEXCore::X86State::REG_RSP] != 0 && InitializeProcessContext(Child, !Launch.DirectMemoryBench) && AddThread(*Child.Context, State, PID, 0, PID);
     }
 #ifdef FEX_OUNCE_WAYLAND
     if (Ok && Launch.WaylandProbe) {
@@ -1346,13 +1433,19 @@ public:
         NextWaylandMemoryReport = Now + 30'000'000'000ULL;
         const auto LiveProcesses = std::ranges::count_if(Processes, [](const auto& Entry) { return !Entry.second.Exited; });
         const auto LiveThreads = std::ranges::count_if(Threads, [](const auto& Thread) { return Thread.Core && !Thread.Exited; });
-        char Line[192];
+        char Line[256];
         std::snprintf(Line, sizeof(Line), "Desktop memory: guest arena %zu MiB, live JIT code buffers %zu MiB, processes %zu, threads %zu, Wayland connections %zu.",
                       GuestArenaInstance ? GuestArenaInstance->Committed() >> 20 : 0,
                       FEXCore::Switch2::LiveCodeBufferBytes() >> 20,
                       size_t(LiveProcesses), size_t(LiveThreads), WaylandClients.size());
         WriteRunCheckpoint(Line);
         WriteRunCheckpoint(HostHeapReport().c_str());
+        // Host heap by consumer (M9 0.22.15): JIT is all executable memory with any staging copies.
+        std::snprintf(Line, sizeof(Line), "Host heap use: JIT %zu MiB, lookup caches %zu MiB, guest host stacks %zu MiB, compile stacks %zu MiB.",
+                      FEXCore::Switch2::LiveCodeHeapBytes() >> 20, FEXCore::Switch2::LiveLookupCacheBytes() >> 20,
+                      (size_t(LiveThreads) * GuestHostStackSize) >> 20,
+                      FEXCore::Switch2::CompileStackCount() * (FEXCore::Switch2::CompileStackSize >> 20));
+        WriteRunCheckpoint(Line);
       }
       if (Start) {
         ++ProfileWaylandPolls;
@@ -1507,33 +1600,78 @@ public:
                     static_cast<unsigned long long>(Registers[REG_R8]), static_cast<unsigned long long>(Registers[REG_R9]));
       WriteLog(Message);
     }
+    // The i386 table is used for code in a 32-bit code segment and for int 0x80 (Linux does the same). One compat call becomes
+    // either a call of the shared 64-bit handler (Native: its number and widened arguments are used from here on, so the
+    // switch, the hooks and the counters need no second copy), a handler of its own (Own) or -ENOSYS.
+    const auto RawNumber = Registers[REG_RAX];
+    uint64_t Number = RawNumber;
+    uint64_t Arguments[6] {Registers[REG_RDI], Registers[REG_RSI], Registers[REG_RDX], Registers[REG_R10], Registers[REG_R8],
+                           Registers[REG_R9]};
+    Compat32::Handling CompatHandling {};
+    const bool CompatCall = CompatSyscall(Frame->State);
+    if (CompatCall) [[unlikely]] {
+      const uint64_t Raw[6] {Registers[REG_RBX], Registers[REG_RCX], Registers[REG_RDX], Registers[REG_RSI], Registers[REG_RDI],
+                             Registers[REG_RBP]};
+      const auto Route = Compat32::Translate(static_cast<uint32_t>(RawNumber), Raw);
+      CompatHandling = Route.How;
+      Number = Route.Native;
+      std::memcpy(Arguments, Route.Args, sizeof(Arguments));
+      if (CompatHandling == Compat32::Handling::Unrouted) std::memcpy(Arguments, Raw, sizeof(Arguments));
+    }
     // Seccomp runs first, for every syscall (also those that would return ENOSYS and the exits). A value
     // replaces the syscall's result.
-    const auto Denied = SeccompGate(Frame);
-    if (!Denied && (Registers[REG_RAX] == LinuxExitSyscall || Registers[REG_RAX] == 231)) {
+    const auto Denied = SeccompGate(Frame, CompatCall);
+    bool BadCompatMmap = false;
+    if (!Denied && CompatCall && static_cast<uint32_t>(RawNumber) == 90) {
+      uint32_t Map[6] {};
+      BadCompatMmap = !CopyIn(Arguments[0], Map, sizeof(Map));
+      Compat32::DecodeOldMmap(Map, Arguments);
+    }
+    const auto CompatNumber = CompatCall ? static_cast<uint32_t>(RawNumber) : UINT32_MAX;
+    int64_t SocketcallError {};
+    if (!Denied && CompatNumber == 102) {
+      const auto Subcall = Compat32::DecodeSocketSubcall(Arguments[0]);
+      uint32_t Words[6] {};
+      if (!Subcall.Words) SocketcallError = Invalid;
+      else if (!CopyIn(Arguments[1], Words, Subcall.Words * sizeof(Words[0]))) SocketcallError = Fault;
+      else {
+        Number = Subcall.Native;
+        std::copy(std::begin(Words), std::end(Words), Arguments);
+      }
+    }
+    if (!Denied && (Number == LinuxExitSyscall || Number == 231)) {
       // exit ends the thread and, with the last thread, the process;
       // exit_group ends the process.
-      if (Registers[REG_RAX] == LinuxExitSyscall) ExitThread();
-      if (Registers[REG_RAX] == 231 || std::none_of(Threads.begin(), Threads.end(), [&](const auto& Thread) {
+      if (Number == LinuxExitSyscall) ExitThread();
+      if (Number == 231 || std::none_of(Threads.begin(), Threads.end(), [&](const auto& Thread) {
             return Thread.Core && Thread.PID == Task->PID && !Thread.Exited;
           })) {
-        ExitProcess(Registers[REG_RDI] & 0xff, 0);
+        ExitProcess(Arguments[0] & 0xff, 0);
       }
       ReturnToHostLoop();
     }
 
     constexpr int64_t LinuxEnosys = -38;
-    const auto A = Registers[REG_RDI], B = Registers[REG_RSI], C = Registers[REG_RDX];
-    const uint64_t Arguments[] {A, B, C, Registers[REG_R10], Registers[REG_R8], Registers[REG_R9]};
+    const auto A = Arguments[0], B = Arguments[1], C = Arguments[2], D = Arguments[3], E = Arguments[4], F = Arguments[5];
     std::optional<FsHook> Hook;
-    if (!Denied && InotifyWatching()) Hook = BeforeFs(Registers[REG_RAX], Arguments);
+    if (!Denied && !BadCompatMmap && InotifyWatching()) Hook = BeforeFs(Number, Arguments);
     int64_t Result = Denied.value_or(LinuxEnosys);
     bool Redispatch = false;
     const auto PerfStart = armGetSystemTick();
-    const auto PerfNumber = Registers[REG_RAX] & 511;
-    if (!Denied) switch (Registers[REG_RAX]) {
-    case 0: Result = ReadGuest(A, B, C); break;
-    case LinuxWriteSyscall: Result = WriteGuest(A, B, C); break;
+    const auto PerfNumber = Number & 511;
+    if (Denied) {
+    } else if (SocketcallError) {
+      Result = SocketcallError;
+    } else if (BadCompatMmap) {
+      Result = Fault;
+    } else if (CompatCall && CompatHandling == Compat32::Handling::Own) {
+      Redispatch = Task->CheckedMemory && CompatNumber == 117 && ((A & 0xffff) == 21 || (A & 0xffff) == 22);
+      Result = CompatOwn(Frame, static_cast<uint32_t>(RawNumber), Arguments);
+    } else if (CompatCall && CompatHandling == Compat32::Handling::Unrouted) {
+      NoteUnroutedCompat(static_cast<uint32_t>(RawNumber));
+    } else switch (Number) {
+    case 0: Result = ReadGuest(A, B, C, std::nullopt, CompatCall); break;
+    case LinuxWriteSyscall: Result = WriteGuest(A, B, C, std::nullopt, CompatCall); break;
     case 2: Result = OpenGuest(CurrentDirectory, A, static_cast<uint32_t>(B), C); break;
     case 3: Result = CloseGuest(A); break;
     case 4: Result = StatAtGuest(CurrentDirectory, A, B, 0); break;
@@ -1548,76 +1686,77 @@ public:
     case 77: Result = TruncateDescriptor(A, B); break;
     case 319: Result = CreateMemoryFile(A, B); break;
     case 29: Result = ShmGet(A, B, C); break;
-    case 31: Result = ShmControl(A, B, C); break;
+    case 31: Result = ShmControl(A, B, C, CompatCall, false); break;
     case 64: Result = SemGet(A, B, C); break;
     case 65: Result = SemOperate(A, B, C, 0); break;
-    case 66: Result = SemControl(A, B, C, Registers[REG_R10]); break;
-    case 220: Result = SemOperate(A, B, C, Registers[REG_R10]); break;
+    case 66: Result = SemControl(A, B, C, D, CompatCall, false); break;
+    case 220: Result = SemOperate(A, B, C, D); break;
     case 68: Result = MsgGet(A, B); break;
-    case 69: Result = MsgSend(A, B, C, Registers[REG_R10]); break;
-    case 70: Result = MsgReceive(A, B, C, static_cast<int64_t>(Registers[REG_R10]), Registers[REG_R8]); break;
-    case 71: Result = MsgControl(A, B, C); break;
-    case 240: Result = MqueueOpen(A, B, C, Registers[REG_R10]); break;
+    case 69: Result = MsgSend(A, B, C, D, CompatCall); break;
+    case 70: Result = MsgReceive(A, B, C, static_cast<int64_t>(D), E, CompatCall); break;
+    case 71: Result = MsgControl(A, B, C, CompatCall, false); break;
+    case 240: Result = MqueueOpen(A, B, C, D, CompatCall); break;
     case 241: Result = MqueueUnlink(A); break;
-    case 242: Result = MqueueSend(A, B, C, Registers[REG_R10], Registers[REG_R8]); break;
-    case 243: Result = MqueueReceive(A, B, C, Registers[REG_R10], Registers[REG_R8]); break;
-    case 244: Result = MqueueNotifyRegister(A, B); break;
-    case 245: Result = MqueueAttributes(A, B, C); break;
+    case 242: Result = MqueueSend(A, B, C, D, E, CompatNumber == 279); break;
+    case 243: Result = MqueueReceive(A, B, C, D, E, CompatNumber == 280); break;
+    case 244: Result = MqueueNotifyRegister(A, B, CompatCall); break;
+    case 245: Result = MqueueAttributes(A, B, C, CompatCall); break;
     case 9: case 10: case 11: case 12: case 25: case 28: case 30: case 67:
     case 149: case 150: case 151: case 152: case 325: case 329: case 462: {
       Redispatch = Task->CheckedMemory;
-      const auto Changed = RunMappingSyscall(Frame, Registers[REG_RAX], Arguments);
+      const auto Changed = RunMappingSyscall(Frame, Number, Arguments, CompatCall);
       if (!Changed) ReturnToHostLoop();
       Result = *Changed;
       Task->RecentMappings[Task->MappingCount++ % Task->RecentMappings.size()] = {
-        static_cast<uint16_t>(Registers[REG_RAX]), {Arguments[0], Arguments[1], Arguments[2], Arguments[3]}, Result};
+        static_cast<uint16_t>(Number), {Arguments[0], Arguments[1], Arguments[2], Arguments[3]}, Result};
       break;
     }
     case 26: Result = SyncMemory(A, B, C); break;
     case 27: Result = MincoreMemory(A, B, C); break;
     // remap_file_pages (216), userfaultfd (323), memfd_secret (447) and cachestat (451)
     // stay ENOSYS: see CommunicationInventory.md.
-    case 237: Result = BindMemory(A, B, C, Registers[REG_R10], Registers[REG_R8], Registers[REG_R9]); break;
+    case 237: Result = BindMemory(A, B, C, D, E, F); break;
     case 238: Result = SetMemoryPolicy(A, B, C); break;
-    case 239: Result = GetMemoryPolicy(A, B, C, Registers[REG_R10], Registers[REG_R8]); break;
-    case 256: Result = MigratePages(A, B, C, Registers[REG_R10]); break;
-    case 279: Result = MovePages(A, B, C, Registers[REG_R10], Registers[REG_R8], Registers[REG_R9]); break;
+    case 239: Result = GetMemoryPolicy(A, B, C, D, E); break;
+    case 256: Result = MigratePages(A, B, C, D); break;
+    case 279: Result = MovePages(A, B, C, D, E, F); break;
     case 310: case 311:
-      Result = ProcessVm(Registers[REG_RAX] == 311, A, B, C, Registers[REG_R10], Registers[REG_R8], Registers[REG_R9]);
+      Result = ProcessVm(Number == 311, A, B, C, D, E, F, CompatCall);
       break;
     case 324: Result = Membarrier(A, B, C); break;
     case 330: Result = A || (B & ~uint64_t {3}) ? Invalid : -28; break; // pkey_alloc: no PKU in CPUID, ENOSPC
     case 331: Result = Invalid; break; // pkey_free: no key is allocated
-    case 440: Result = ProcessAdvise(A, B, C, Registers[REG_R10], Registers[REG_R8]); break;
+    case 440: Result = ProcessAdvise(A, B, C, D, E); break;
     case 448: Result = ProcessRelease(A, B); break;
-    case 450: Result = SetHomeNode(A, B, C, Registers[REG_R10]); break;
+    case 450: Result = SetHomeNode(A, B, C, D); break;
     case 453: Result = NotSupported; break; // map_shadow_stack: no CET
-    case 13: Result = SignalAction(A, B, C, Registers[REG_R10]); break;
-    case 14: Result = SignalMask(A, B, C, Registers[REG_R10]); break;
+    case 13: Result = SignalAction(A, B, C, D); break;
+    case 14: Result = D == 8 ? SignalMask(A, B, C, D) : Invalid; break;
     case 15:
-      if (ReturnGuestSignal(Frame)) ReturnToHostLoop();
-      Result = Fault;
+      if (CompatCall ? ReturnCompatSignal(Frame, CompatNumber == 173) : ReturnGuestSignal(Frame)) ReturnToHostLoop();
+      TerminateForSignal(SigSegv);
+      ReturnToHostLoop();
       break;
     case 127: Result = PendingSignalsGuest(A, B); break;
     case 34: Result = PauseGuest(); break;
-    case 128: Result = TimedWaitSignal(A, B, C, Registers[REG_R10]); break;
-    case 129: Result = QueueSignalInfo(A, A, B, C, false); break;
+    case 128: Result = TimedWaitSignal(A, B, C, D, CompatCall, CompatNumber == 177); break;
+    case 129: Result = QueueSignalInfo(A, A, B, C, false, CompatCall); break;
     case 130: Result = SuspendGuest(A, B); break;
     case 200: Result = static_cast<int32_t>(A) > 0 ? SignalThread(-1, PidIn(A), B, MakeSigInfo(B, SiTkill, Task->PID, Task->Creds.Uid[0])) : Invalid; break;
     case 219: Result = -4; break; // restart_syscall: no restart block without stopped sleeps (Task 6).
     case 234: Result = TkillGuest(A, B, C); break;
-    case 297: Result = QueueSignalInfo(A, B, C, Registers[REG_R10], true); break;
-    case 16: Result = GetFile(A) && GetFile(A)->NsObject ? NsIoctl(*GetFile(A), B, C) : Ioctl(A, B, C); break;
-    case 17: Result = ReadGuest(A, B, C, Registers[REG_R10]); break;
-    case 18: Result = WriteGuest(A, B, C, Registers[REG_R10]); break;
-    case 19: Result = VectorIO(static_cast<uint32_t>(A), B, static_cast<uint32_t>(C), false); break;
-    case 20: Result = VectorIO(static_cast<uint32_t>(A), B, static_cast<uint32_t>(C), true); break;
+    case 297: Result = QueueSignalInfo(A, B, C, D, true, CompatCall); break;
+    case 16: Result = GetFile(A) && GetFile(A)->NsObject ? NsIoctl(*GetFile(A), B, C) : Ioctl(A, B, C, CompatCall); break;
+    case 17: Result = ReadGuest(A, B, C, D); break;
+    case 18: Result = WriteGuest(A, B, C, D); break;
+    case 19: Result = VectorIO(static_cast<uint32_t>(A), B, static_cast<uint32_t>(C), false, std::nullopt, 0, false, false, CompatCall); break;
+    case 20: Result = VectorIO(static_cast<uint32_t>(A), B, static_cast<uint32_t>(C), true, std::nullopt, 0, false, false, CompatCall); break;
     case 21: Result = AccessGuest(CurrentDirectory, A, B, 0); break;
     case 22: Result = CreatePipe(A, 0); break;
     case 24: Result = 0; YieldRequested = true; break;
     case 32: Result = FileControl(A, 0, 0); break;
     case 33: Result = DuplicateDescriptor(A, B, false); break;
-    case 40: Result = SendFile(A, B, C, Registers[REG_R10]); break;
+    case 40: Result = SendFile(A, B, C, D, CompatNumber == 187); break;
     case 39: Result = PidOut(Task->PID); break;
     case 124: Result = GetSession(A); break;
     case 112: Result = SetSession(); break;
@@ -1627,27 +1766,27 @@ public:
     case 41: Result = CreateSocket(A, B, C); break;
     case 42: Result = ConnectSocket(A, B, C); break;
     case 43: Result = AcceptSocket(A, B, C, 0); break;
-    case 44: case 45: Result = SocketTransfer(Registers[REG_RAX] == 44, A, B, C, Registers[REG_R10],
-                                               Registers[REG_R8], Registers[REG_R9]); break;
-    case 46: case 47: Result = SocketMessage(Registers[REG_RAX] == 46, A, B, C); break;
+    case 44: case 45: Result = SocketTransfer(Number == 44, A, B, C, D,
+                                               E, F); break;
+    case 46: case 47: Result = SocketMessage(Number == 46, A, B, C, CompatCall); break;
     case 48: Result = ShutdownSocket(A, B); break;
     case 49: Result = BindSocket(A, B, C); break;
     case 50: Result = ListenSocket(A, B); break;
-    case 51: case 52: Result = SocketAddressCall(Registers[REG_RAX] == 52, A, B, C); break;
-    case 53: Result = SocketPair(A, B, C, Registers[REG_R10]); break;
-    case 54: Result = SetSocketOptionCall(A, B, C, Registers[REG_R10], Registers[REG_R8]); break;
-    case 55: Result = GetSocketOptionCall(A, B, C, Registers[REG_R10], Registers[REG_R8]); break;
-    case 56: Result = CloneGuest(Frame, A, B, C, Registers[REG_R10], Registers[REG_R8]); break;
+    case 51: case 52: Result = SocketAddressCall(Number == 52, A, B, C); break;
+    case 53: Result = SocketPair(A, B, C, D); break;
+    case 54: Result = SetSocketOptionCall(A, B, C, D, E, CompatCall); break;
+    case 55: Result = GetSocketOptionCall(A, B, C, D, E, CompatCall); break;
+    case 56: Result = CloneGuest(Frame, A, B, C, D, E, CompatCall); break;
     case 57: Result = RequestClone({SigChld}); break;
     case 58: Result = RequestClone({CloneVm | CloneVfork | SigChld}); break;
-    case 435: Result = Clone3(Frame, A, B); break;
-    case 59: Result = ExecGuest(CurrentDirectory, A, B, C, 0); break;
-    case 322: Result = ExecGuest(A, B, C, Registers[REG_R10], Registers[REG_R8]); break;
+    case 435: Result = Clone3(Frame, A, B, CompatCall); break;
+    case 59: Result = ExecGuest(CurrentDirectory, A, B, C, 0, CompatCall); break;
+    case 322: Result = ExecGuest(A, B, C, D, E, CompatCall); break;
     case 434: Result = PidfdOpen(A, B); break;
-    case 424: Result = PidfdSendSignal(A, B, C, Registers[REG_R10]); break;
+    case 424: Result = PidfdSendSignal(A, B, C, D, CompatCall); break;
     case 438: Result = PidfdGetFd(A, B, C); break;
-    case 61: Result = Wait4(A, B, C, Registers[REG_R10]); break;
-    case 247: Result = WaitId(A, B, C, Registers[REG_R10], Registers[REG_R8]); break;
+    case 61: Result = Wait4(A, B, C, D); break;
+    case 247: Result = WaitId(A, B, C, D, E); break;
     case 98: Result = ResourceUsage(A, B); break;
     case 100: Result = ProcessTimes(A); break;
     case 135: Result = SetPersonality(A); break;
@@ -1663,7 +1802,7 @@ public:
     case 171: Result = SetUtsName(true, A, B); break;
     case 272: Result = UnshareGuest(A); break;
     case 308: Result = SetNsGuest(A, B); break;
-    case 72: Result = FileControl(A, B, C); break;
+    case 72: Result = FileControl(A, B, C, CompatCall, CompatNumber == 221); break;
     case 62: Result = SignalProcess(A, B); break;
     case 73: Result = FlockGuest(A, B); break;
     case 74: case 75: Result = SyncDescriptor(A); break;
@@ -1676,11 +1815,11 @@ public:
     case 83: Result = CreateDirectoryGuest(CurrentDirectory, A, B); break;
     case 84: Result = RemoveDirectoryGuest(CurrentDirectory, A); break;
     case 86: Result = LinkGuest(CurrentDirectory, A, CurrentDirectory, B, 0); break;
-    case 265: Result = LinkGuest(A, B, C, Registers[REG_R10], Registers[REG_R8]); break;
+    case 265: Result = LinkGuest(A, B, C, D, E); break;
     case 88: Result = CreateSymlink(A, CurrentDirectory, B); break;
     case 89: Result = ReadSymlink(CurrentDirectory, A, B, C); break;
     case 266: Result = CreateSymlink(A, B, C); break;
-    case 267: Result = ReadSymlink(A, B, C, Registers[REG_R10]); break;
+    case 267: Result = ReadSymlink(A, B, C, D); break;
     case 87: Result = UnlinkGuest(CurrentDirectory, A); break;
     case 85: Result = OpenGuest(CurrentDirectory, A, 01101, B); break; // creat
     case 90: Result = ChangeModeAt(CurrentDirectory, A, B, 0); break;
@@ -1688,11 +1827,11 @@ public:
     case 92: Result = ChangeOwner(CurrentDirectory, A, B, C, 0); break;
     case 93: Result = ChangeOwner(A, 0, B, C, 0x1000, true); break;
     case 94: Result = ChangeOwner(CurrentDirectory, A, B, C, 0x100); break;
-    case 260: Result = ChangeOwner(A, B, C, Registers[REG_R10], Registers[REG_R8]); break;
+    case 260: Result = ChangeOwner(A, B, C, D, E); break;
     case 95: Result = std::exchange(Task->Fs->CreationMask, A & 0777); break;
     case 155: Result = PivotRootGuest(A, B); break;
     case 161: Result = ChrootGuest(A); break;
-    case 165: Result = MountGuest(A, B, C, Registers[REG_R10], Registers[REG_R8]); break;
+    case 165: Result = MountGuest(A, B, C, D, E); break;
     case 166: Result = UmountGuest(A, B); break;
     case 97: Result = PrLimit(0, A, 0, B); break;
     case 160: Result = PrLimit(0, A, B, 0); break;
@@ -1714,17 +1853,17 @@ public:
     case 119: Result = SetIds(5, A, B, C); break;
     case 120: Result = GetGuestIDs(true, A, B, C); break;
     case 317: Result = SeccompCall(static_cast<uint32_t>(A), static_cast<uint32_t>(B), C); break;
-    case 157: Result = GuestPrivilegeControl(A, B, C, Registers[REG_R10], Registers[REG_R8]); break;
-    case 122: Result = SetIds(6, A, 0, 0); break;
-    case 123: Result = SetIds(7, A, 0, 0); break;
+    case 157: Result = GuestPrivilegeControl(A, B, C, D, E); break;
+    case 122: Result = SetIds(6, A, 0, 0); if (CompatNumber == 138 && Result >= 0) Result = Compat32::NarrowId(Result); break;
+    case 123: Result = SetIds(7, A, 0, 0); if (CompatNumber == 139 && Result >= 0) Result = Compat32::NarrowId(Result); break;
     case 109: Result = SetProcessGroup(A, B); break;
     case 133: Result = MakeNode(CurrentDirectory, A, B); break;
     case 259: Result = MakeNode(A, B, C); break;
     case 132: Result = !A ? Fault : UpdateFileTimes(CurrentDirectory, A, B, 0, TimeInput::Seconds); break;
     case 235: Result = !A ? Fault : UpdateFileTimes(CurrentDirectory, A, B, 0, TimeInput::Microseconds); break;
     case 261: Result = UpdateFileTimes(A, B, C, 0, TimeInput::Microseconds); break;
-    case 280: Result = UpdateFileTimes(A, B, C, Registers[REG_R10], TimeInput::Nanoseconds); break;
-    case 131: Result = AltStack(A, B); break;
+    case 280: Result = UpdateFileTimes(A, B, C, D, TimeInput::Nanoseconds); break;
+    case 131: Result = AltStack(Frame, A, B, CompatCall); break;
     case 137: Result = StatFilesystemPath(A, B); break;
     case 138: Result = StatFilesystemDescriptor(A, B); break;
     case 162: {
@@ -1733,27 +1872,28 @@ public:
       break;
     }
     case 306: Result = SyncFilesystemDescriptor(A); break;
-    case 158: Result = ArchPrctl(Frame, A, B); break;
+    case 154: Result = ModifyLDT(A, B, C); break;
+    case 158: Result = ArchPrctl(Frame, A, B, CompatCall); break;
     case 187: Result = ReadaheadGuest(A, B, C); break;
-    case 221: Result = AdviseFile(A, B, C, Registers[REG_R10]); break;
+    case 221: Result = AdviseFile(A, B, C, D); break;
     case 186: Result = PidOut(Current->TID); break;
     case 188: case 189: case 190:
     case 191: case 192: case 193:
     case 194: case 195: case 196:
     case 197: case 198: case 199:
-      Result = LegacyXattr(Registers[REG_RAX], A, B, C, Registers[REG_R10], Registers[REG_R8]); break;
+      Result = LegacyXattr(Number, A, B, C, D, E); break;
     case 463: case 464:
-      Result = XattrWithArgs(Registers[REG_RAX] == 463, A, B, C, Registers[REG_R10], Registers[REG_R8], Registers[REG_R9]); break;
-    case 465: Result = Xattr(XattrOp::List, A, B, C, 0, Registers[REG_R10], Registers[REG_R8], 0); break;
-    case 466: Result = Xattr(XattrOp::Remove, A, B, C, Registers[REG_R10], 0, 0, 0); break;
-    case 202: Result = Futex(A, B, C, Registers[REG_R10], Registers[REG_R8], static_cast<uint32_t>(Registers[REG_R9])); break;
-    case 273: Result = SetRobustList(A, B); break;
-    case 274: Result = GetRobustList(A, B, C); break;
-    case 449: Result = FutexWaitv(A, B, C, Registers[REG_R10], Registers[REG_R8]); break;
-    case 454: Result = Futex2Wake(A, B, C, Registers[REG_R10]); break;
-    case 455: Result = Futex2Wait(A, B, C, Registers[REG_R10], Registers[REG_R8], Registers[REG_R9]); break;
-    case 456: Result = Futex2Requeue(A, B, C, Registers[REG_R10]); break;
-    case 204: Result = GetAffinity(A, B, C); break;
+      Result = XattrWithArgs(Number == 463, A, B, C, D, E, F); break;
+    case 465: Result = Xattr(XattrOp::List, A, B, C, 0, D, E, 0); break;
+    case 466: Result = Xattr(XattrOp::Remove, A, B, C, D, 0, 0, 0); break;
+    case 202: Result = Futex(A, B, C, D, E, static_cast<uint32_t>(F), CompatNumber == 240); break;
+    case 273: Result = SetRobustList(A, B, CompatCall); break;
+    case 274: Result = GetRobustList(A, B, C, CompatCall); break;
+    case 449: Result = FutexWaitv(A, B, C, D, E); break;
+    case 454: Result = Futex2Wake(A, B, C, D); break;
+    case 455: Result = Futex2Wait(A, B, C, D, E, F); break;
+    case 456: Result = Futex2Requeue(A, B, C, D); break;
+    case 204: Result = GetAffinity(A, B, C, CompatCall); break;
     case 203: Result = SetAffinity(A, B, C); break;
     case 142: Result = SchedSetScheduler(A, 0, B, true); break;
     case 143: Result = SchedGetParam(A, B); break;
@@ -1763,10 +1903,10 @@ public:
     case 147: Result = Switch2Guest::Sched::PriorityMin(static_cast<int32_t>(A)); break;
     case 148: Result = SchedRrInterval(A, B); break;
     case 314: Result = SchedSetAttr(A, B, C); break;
-    case 315: Result = SchedGetAttr(A, B, C, Registers[REG_R10]); break;
+    case 315: Result = SchedGetAttr(A, B, C, D); break;
     case 251: Result = IoprioSet(A, B, C); break;
     case 252: Result = IoprioGet(A, B); break;
-    case 312: Result = Kcmp(A, B, C, Registers[REG_R10], Registers[REG_R8]); break;
+    case 312: Result = Kcmp(A, B, C, D, E); break;
     // Machine-wide operations: EPERM for everyone, root included (the guest does not own the machine). Their
     // capabilities are absent from every set (MachineWideCaps). ptrace 101 is EPERM until it is implemented;
     // syslog 103 is dmesg_restrict; the rest are vhangup 153, acct 163, swapon 167, swapoff 168, reboot 169,
@@ -1797,70 +1937,70 @@ public:
     case 37: Result = AlarmGuest(static_cast<uint32_t>(A)); break;
     case 38: Result = SetITimer(A, B, C); break;
     case 222: Result = TimerCreate(A, B, C); break;
-    case 223: Result = TimerSetTime(A, B, C, Registers[REG_R10]); break;
+    case 223: Result = TimerSetTime(A, B, C, D); break;
     case 224: Result = TimerGetTime(A, B); break;
     case 225: Result = TimerGetOverrun(A); break;
     case 226: Result = TimerDelete(A); break;
     case 283: Result = TimerFdCreate(A, B); break;
-    case 286: Result = TimerFdSetTime(A, B, C, Registers[REG_R10]); break;
+    case 286: Result = TimerFdSetTime(A, B, C, D); break;
     case 287: Result = TimerFdGetTime(A, B); break;
     case 284: Result = EventFdCreate(A, 0); break;
     case 290: Result = EventFdCreate(A, B); break;
     case 282: Result = SignalFdCreate(A, B, C, 0); break;
-    case 289: Result = SignalFdCreate(A, B, C, Registers[REG_R10]); break;
-    case 230: Result = SleepGuest(A, B, C, Registers[REG_R10]); break;
+    case 289: Result = SignalFdCreate(A, B, C, D); break;
+    case 230: Result = SleepGuest(A, B, C, D); break;
     case 258: Result = CreateDirectoryGuest(A, B, C); break;
     case 263: Result = C == 0x200 ? RemoveDirectoryGuest(A, B) : C ? Invalid : UnlinkGuest(A, B); break;
-    case 264: Result = RenameSdEntry(A, B, C, Registers[REG_R10], 0); break;
-    case 316: Result = RenameSdEntry(A, B, C, Registers[REG_R10], Registers[REG_R8]); break;
-    case 262: Result = StatAtGuest(A, B, C, Registers[REG_R10]); break;
+    case 264: Result = RenameSdEntry(A, B, C, D, 0); break;
+    case 316: Result = RenameSdEntry(A, B, C, D, E); break;
+    case 262: Result = StatAtGuest(A, B, C, D); break;
     case 268: Result = ChangeModeAt(A, B, C, 0); break;
-    case 452: Result = ChangeModeAt(A, B, C, Registers[REG_R10]); break;
+    case 452: Result = ChangeModeAt(A, B, C, D); break;
     case 269: Result = AccessGuest(A, B, C, 0); break;
     case 253: Result = InotifyInit(0); break;
     case 294: Result = InotifyInit(A); break;
     case 254: Result = InotifyAddWatch(A, B, static_cast<uint32_t>(C)); break;
     case 255: Result = InotifyRemoveWatch(A, B); break;
-    case 23: Result = SelectTimeval(A, B, C, Registers[REG_R10], Registers[REG_R8]); break;
+    case 23: Result = SelectTimeval(A, B, C, D, E); break;
     case 213: Result = static_cast<int32_t>(A) <= 0 ? Invalid : EpollCreate(0); break;
     case 291: Result = EpollCreate(A); break;
-    case 233: Result = EpollCtl(A, B, C, Registers[REG_R10]); break;
-    case 232: Result = EpollWait(A, B, C, static_cast<int32_t>(Registers[REG_R10])); break;
-    case 281: Result = EpollPwait(A, B, C, static_cast<int32_t>(Registers[REG_R10]), Registers[REG_R8], Registers[REG_R9]); break;
-    case 441: Result = EpollPwait2(A, B, C, Registers[REG_R10], Registers[REG_R8], Registers[REG_R9]); break;
-    case 270: Result = SelectGuest(A, B, C, Registers[REG_R10], Registers[REG_R8], Registers[REG_R9]); break;
-    case 271: Result = PollGuestWithTimespec(A, B, C, Registers[REG_R10], Registers[REG_R8]); break;
-    case 275: Result = SpliceGuest(A, B, C, Registers[REG_R10], Registers[REG_R8], Registers[REG_R9]); break;
-    case 276: Result = SpliceGuest(A, 0, B, 0, C, Registers[REG_R10], true); break;
-    case 277: Result = SyncFileRange(A, B, C, Registers[REG_R10]); break;
-    case 285: Result = AllocateFileRange(A, B, C, Registers[REG_R10]); break;
-    case 278: Result = VmspliceGuest(A, B, C, Registers[REG_R10]); break;
-    case 288: Result = AcceptSocket(A, B, C, Registers[REG_R10]); break;
-    case 299: Result = ReceiveMultiple(A, B, C, Registers[REG_R10], Registers[REG_R8]); break;
-    case 307: Result = SendMultiple(A, B, C, Registers[REG_R10]); break;
+    case 233: Result = EpollCtl(A, B, C, D); break;
+    case 232: Result = EpollWait(A, B, C, static_cast<int32_t>(D)); break;
+    case 281: Result = EpollPwait(A, B, C, static_cast<int32_t>(D), E, F); break;
+    case 441: Result = EpollPwait2(A, B, C, D, E, F); break;
+    case 270: Result = SelectGuest(A, B, C, D, E, F, CompatCall, CompatNumber == 308); break;
+    case 271: Result = PollGuestWithTimespec(A, B, C, D, E); break;
+    case 275: Result = SpliceGuest(A, B, C, D, E, F); break;
+    case 276: Result = SpliceGuest(A, 0, B, 0, C, D, true); break;
+    case 277: Result = SyncFileRange(A, B, C, D); break;
+    case 285: Result = AllocateFileRange(A, B, C, D); break;
+    case 278: Result = VmspliceGuest(A, B, C, D, CompatCall); break;
+    case 288: Result = AcceptSocket(A, B, C, D); break;
+    case 299: Result = ReceiveMultiple(A, B, C, D, E, CompatCall, CompatNumber == 337 || CompatNumber == 102); break;
+    case 307: Result = SendMultiple(A, B, C, D, CompatCall); break;
     case 292: Result = A == B || C & ~02000000ULL ? Invalid : DuplicateDescriptor(A, B, (C & 02000000) != 0); break;
     case 293: Result = CreatePipe(A, B); break;
     case 295: case 296: {
-      const auto Offset = Registers[REG_R10];
-      Result = VectorIO(static_cast<uint32_t>(A), B, static_cast<uint32_t>(C), Registers[REG_RAX] == 296, Offset);
+      const auto Offset = D;
+      Result = VectorIO(static_cast<uint32_t>(A), B, static_cast<uint32_t>(C), Number == 296, Offset, 0, false, false, CompatCall);
       break;
     }
-    case 326: Result = CopyFileRange(A, B, C, Registers[REG_R10], Registers[REG_R8], Registers[REG_R9]); break;
+    case 326: Result = CopyFileRange(A, B, C, D, E, F); break;
     case 327: case 328: {
-      const auto Offset = Registers[REG_R10];
-      Result = VectorIO(static_cast<uint32_t>(A), B, static_cast<uint32_t>(C), Registers[REG_RAX] == 328,
-                        Offset == UINT64_MAX ? std::nullopt : std::optional {Offset}, Registers[REG_R9]);
+      const auto Offset = D;
+      Result = VectorIO(static_cast<uint32_t>(A), B, static_cast<uint32_t>(C), Number == 328,
+                        Offset == UINT64_MAX ? std::nullopt : std::optional {Offset}, F, false, false, CompatCall);
       break;
     }
-    case 302: Result = PrLimit(A, B, C, Registers[REG_R10]); break;
+    case 302: Result = PrLimit(A, B, C, D); break;
     case 318: Result = RandomGuest(A, B, C); break;
-    case 332: Result = StatxGuest(A, B, C, Registers[REG_R10], Registers[REG_R8]); break;
+    case 332: Result = StatxGuest(A, B, C, D, E); break;
     case 436: Result = CloseRange(A, B, C); break;
-    case 437: Result = OpenAt2(A, B, C, Registers[REG_R10]); break;
+    case 437: Result = OpenAt2(A, B, C, D); break;
     case 136: Result = UstatGuest(A, B); break;
-    case 303: Result = NameToHandle(A, B, C, Registers[REG_R10], Registers[REG_R8]); break;
+    case 303: Result = NameToHandle(A, B, C, D, E); break;
     case 304: Result = OpenByHandle(A, B, C); break;
-    case 439: Result = AccessGuest(A, B, C, Registers[REG_R10]); break;
+    case 439: Result = AccessGuest(A, B, C, D); break;
     case FEX_NX2_PRESENT_RGBA: Result = PresentGuestFrame(A); break;
     case FEX_NX2_POLL_INPUT: Result = PollGameInput(); break;
     case FEX_NX2_TICKS_MS: Result = armTicksToNs(armGetSystemTick() - StartTick) / 1'000'000; break;
@@ -1870,21 +2010,32 @@ public:
       Result = 0;
       break;
     case 257: // openat
-      Result = OpenGuest(static_cast<uint32_t>(A), B, static_cast<uint32_t>(C), Registers[REG_R10]);
+      Result = OpenGuest(static_cast<uint32_t>(A), B, static_cast<uint32_t>(C), D);
       break;
     }
     if (!Denied && Result > 0) {
       // Bytes the runtime stored into guest memory may land on translated code.
-      switch (Registers[REG_RAX]) {
+      switch (Number) {
       case 0: case 17: case 45: InvalidateExecutableStores(B, Result); break;
-      case 19: case 295: case 327: InvalidateExecutableIovecs(B, C, Result); break;
+      case 19: case 295: case 327: InvalidateExecutableIovecs(B, C, Result, CompatCall); break;
       case 47:
-        if (uint64_t Message[4] {}; CopyIn(B, Message, sizeof(Message))) {
+        if (CompatCall) {
+          CompatMessage Message {};
+          if (ReadStruct(B, Message)) InvalidateExecutableIovecs(Message.Vectors, Message.VectorCount, Result, true);
+        } else if (uint64_t Message[4] {}; CopyIn(B, Message, sizeof(Message))) {
           InvalidateExecutableIovecs(Message[2], Message[3], Result);
         }
         break;
       case 299: // recvmmsg: each message's iovecs, msg_len bytes
         for (int64_t Index = 0; Index < std::min<int64_t>(Result, UioMaxIov); ++Index) {
+          if (CompatCall) {
+            const auto Entry = B + Index * (sizeof(CompatMessage) + sizeof(uint32_t));
+            CompatMessage Message {};
+            uint32_t Length {};
+            if (!ReadStruct(Entry, Message) || !ReadStruct(Entry + sizeof(Message), Length)) break;
+            InvalidateExecutableIovecs(Message.Vectors, Message.VectorCount, Length, true);
+            continue;
+          }
           const auto Entry = B + Index * MultiMessageSize;
           uint64_t Message[4] {};
           uint32_t Length {};
@@ -1896,7 +2047,7 @@ public:
       default: break;
       }
     }
-    if (!Denied && Result >= 0 && Result != RetrySyscall) AfterFs(Hook, Registers[REG_RAX], Arguments, Result);
+    if (!Denied && Result >= 0 && Result != RetrySyscall) AfterFs(Hook, Number, Arguments, Result);
     if (!ClosedFiles.empty() || !ClosedPtys.empty()) DrainClosedFiles();
     ++PerfCounters.SyscallCount[PerfNumber];
     PerfCounters.SyscallTicks[PerfNumber] += armGetSystemTick() - PerfStart;
@@ -1905,7 +2056,7 @@ public:
       if (Task->Profile) LogProfile(*Task);
       NextProfileReport = armGetSystemTick() + armNsToTicks(30'000'000'000ULL);
     }
-    if (!Denied && Result != RetrySyscall) CountIo(Registers[REG_RAX], Result);
+    if (!Denied && Result != RetrySyscall) CountIo(Number, Result);
     if (Result == RetrySyscall || Task->PendingExec) {
       if (Result == RetrySyscall) {
         Current->SeccompRetryRip = Frame->State.rip;
@@ -1913,14 +2064,14 @@ public:
       }
       ReturnToHostLoop();
     }
-    if (Current->SuspendMask && MaskedWait(Registers[REG_RAX]) && Result != -4) {
+    if (Current->SuspendMask && MaskedWait(Number) && Result != -4) {
       Current->SignalMask = *std::exchange(Current->SuspendMask, std::nullopt);
     }
     constexpr uint64_t NoSignal = 0x4000;
-    const auto Call = Registers[REG_RAX];
-    const bool SuppressPipeSignal = (Call == 44 && (Registers[REG_R10] & NoSignal)) ||
-                                    (Call == 46 && (C & NoSignal)) || (Call == 307 && (Registers[REG_R10] & NoSignal)) ||
-                                    (Call == 328 && (Registers[REG_R9] & VectorNoSignal));
+    const auto Call = Number;
+    const bool SuppressPipeSignal = (Call == 44 && (D & NoSignal)) ||
+                                    (Call == 46 && (C & NoSignal)) || (Call == 307 && (D & NoSignal)) ||
+                                    (Call == 328 && (F & VectorNoSignal));
     // Linux send_sig(SIGPIPE, current, 0): SI_USER from the writer itself.
     if (Result == -32 && !SuppressPipeSignal) {
       SendSignal(*Task, Current, MakeSigInfo(SigPipe, SiUser, Task->PID, Task->Creds.Uid[0]));
@@ -1930,8 +2081,10 @@ public:
     Current->WaitSignals = 0;
     Current->SignalRerunDone = false; // the call completed: the next wait may rescan once again
     if (const auto Due = NextTimerDeadline(); Due && MonotonicNs() >= Due) FireTimers();
+    // The native modify_ldt ABI returns a 32-bit int in EAX.
+    const auto GuestResult = !Denied && !CompatCall && Number == 154 ? static_cast<uint32_t>(Result) : Result;
     if (HasActionableSignal(*Current)) {
-      Registers[REG_RAX] = Result;
+      Registers[REG_RAX] = GuestResult;
       Frame->State.rip += 2;
       DeliverSignals(*Current);
       ReturnToHostLoop();
@@ -1939,30 +2092,31 @@ public:
     if (DeliverableSignals(*Current)) DeliverSignals(*Current); // only ignored ones: dropped
     // A futex that changed under the caller (EAGAIN) or timed out is how locks work, not a failure. Threads contend
     // on futexes constantly, and every log line is written to the SD card at once with the runtime lock held.
-    const bool RoutineFutex = Registers[REG_RAX] == 202 && (Result == -11 || Result == -110);
+    const bool RoutineFutex = Number == 202 && (Result == -11 || Result == -110);
     // A name that does not exist is how library searches, PATH lookups and existence checks work. At Detailed each
     // line cost about 1.5 ms (M8 Perf 5: stat of a missing name timed 1.59 ms, without any SD call of its own) and
     // made up 4201 of the 4357 failure lines of a perf-suite run. Trace still logs them.
-    const auto Number = Registers[REG_RAX];
     const bool RoutineLookup = (Result == -2 || Result == -20) &&
                                (Number == 2 || Number == 4 || Number == 6 || Number == 21 || Number == 89 || Number == 257 ||
                                 Number == 262 || Number == 267 || Number == 269 || Number == 332 || Number == 437 || Number == 439);
-    if (Logging == LogLevel::Trace || (Logging == LogLevel::Detailed && Result < 0 && Result >= -4095 && !RoutineFutex && !RoutineLookup)) {
+    if (Logging == LogLevel::Trace ||
+        (Logging == LogLevel::Detailed && Result < 0 && Result >= -4095 && !RoutineFutex && !RoutineLookup)) {
       char Message[160];
-      std::snprintf(Message, sizeof(Message), "Guest syscall %llu at %#llx returned %lld",
-                    static_cast<unsigned long long>(Registers[REG_RAX]), static_cast<unsigned long long>(Frame->State.rip),
+      std::snprintf(Message, sizeof(Message), "Guest syscall %s%llu at %#llx returned %lld", CompatCall ? "i386:" : "",
+                    static_cast<unsigned long long>(RawNumber), static_cast<unsigned long long>(Frame->State.rip),
                     static_cast<long long>(Result));
       std::string Line = Message;
-      Line += FailedPathDetail(Registers[REG_RAX], Registers);
+      Line += FailedPathDetail(Number, Arguments);
+      Line += FailedSocketDetail(CompatNumber == 102, Number, Arguments);
       WriteLog(Line.c_str());
     }
     if (Task->StartupSyscallCheckpoints) {
-      Task->LastStartupSyscall = Registers[REG_RAX] + 1;
-      Registers[REG_RAX] = Result;
+      Task->LastStartupSyscall = RawNumber + 1;
+      Registers[REG_RAX] = GuestResult;
       Frame->State.rip += 2;
       ReturnToHostLoop();
     }
-    Registers[REG_RAX] = Result;
+    Registers[REG_RAX] = GuestResult;
     Frame->State.rip += 2;
     // Other threads of the process run on host threads of their own, so a ready sibling no longer needs this thread
     // to leave the JIT. It leaves when something needs it out: a signal, an exit, a stop request.
@@ -1975,6 +2129,220 @@ public:
     BeginGuest(*Current);
     ReleaseRuntime();
     if (Yield) svcSleepThread(-1);
+  }
+
+  // Linux takes the i386 system call table for a thread whose code segment is a 32-bit one and for any thread that entered
+  // with int 0x80 (the JIT stores CPUState::SyscallEntry = 1 for it in 64-bit code; the syscall instruction stores 0).
+  // The call being handled came from i386 code (int 0x80 or a 32-bit code segment): handlers shared with x86-64 read
+  // the 32-bit layout of their structures then.
+  bool InCompatCall() const {
+    return Current && Current->Core && CompatSyscall(Current->Core->CurrentFrame->State);
+  }
+
+  static bool CompatSyscall(FEXCore::Core::CPUState& State) {
+    return State.SyscallEntry == 1 || !FEXCore::Core::CPUState::GetSegmentFromIndex(State, State.cs_idx)->L;
+  }
+
+  // An i386 call without a route answers -ENOSYS; the first one of each number is named in the log (the table of
+  // Compat32Inventory.md says which numbers are routed).
+  void NoteUnroutedCompat(uint32_t Number) {
+    if (Number >= Compat32::SyscallCount || CompatWarned.test(Number) || Compat32::LinuxEnosys(Number)) return;
+    CompatWarned.set(Number);
+    char Message[128];
+    std::snprintf(Message, sizeof(Message), "Compat32: i386 syscall %u (%s) is not implemented: -ENOSYS", Number, Compat32::NameOf(Number));
+    WriteLog(Message);
+  }
+  std::bitset<Compat32::SyscallCount> CompatWarned;
+
+  // The i386 calls whose structures differ from the x86-64 ones (Compat32::Handling::Own). Args follow the widening rules of
+  // the route table.
+  int64_t CompatOwn(FEXCore::Core::CpuStateFrame* Frame, uint32_t Number, const uint64_t (&Args)[6]) {
+    const auto [A, B, C, D, E, F] = Args;
+    switch (Number) {
+    case 48: return LegacySignal(A, B);
+    case 67: return SignalAction(A, B, C, 8, true, true);
+    case 68: return static_cast<uint32_t>(Current->SignalMask);
+    case 69: {
+      const auto Old = static_cast<uint32_t>(Current->SignalMask);
+      Current->SignalMask = static_cast<uint64_t>(static_cast<int64_t>(static_cast<int32_t>(A))) & ~Unblockable;
+      return Old;
+    }
+    case 72: return SuspendMaskGuest(C);
+    case 73: return PendingSignalsGuest(A, 4);
+    case 126: return SignalMask(A, B, C, 4);
+    case 117: return CompatIpc(Frame, A, B, C, D, E, F);
+    case 174: return SignalAction(Args[0], Args[1], Args[2], Args[3], true);
+    case 18: case 28: case 84: { // oldstat, oldfstat, oldlstat
+      LinuxStat Info {};
+      const auto Status = Number == 28 ? FileStat(Args[0], Info) : GetStatAt(CurrentDirectory, Args[0], Number == 84 ? 0x100 : 0, Info);
+      if (Status) return Status;
+      MungeOwner(Info);
+      Compat32::OldStat Small {};
+      if (!Compat32::MakeOldStat(Info, Small)) return -75;
+      return CopyOut(B, Small);
+    }
+    case 62: return UstatGuest(A, B, true);
+    case 106: case 107: case 108:
+    case 195: case 196: case 197: case 300: {
+      LinuxStat Info {};
+      int64_t Status;
+      if (Number == 197 || Number == 108) Status = FileStat(Args[0], Info);
+      else if (Number == 300) Status = GetStatAt(Args[0], Args[1], Args[3], Info);
+      else Status = GetStatAt(CurrentDirectory, Args[0], (Number == 196 || Number == 107) ? 0x100 : 0, Info);
+      if (Status) return Status;
+      MungeOwner(Info);
+      if (Number <= 108) {
+        Compat32::Stat32 Small {};
+        if (!Compat32::MakeStat32(Info, Small)) return -75;
+        return CopyOut(B, Small);
+      }
+      const auto Out = Compat32::MakeStat64(Info);
+      return CopyOut(Number == 300 ? Args[2] : Args[1], Out);
+    }
+    case 243: return InstallCompatTLS(Args[0], Current->GDT->data() + Compat32::GdtTlsFirst, Frame->State, true);
+    case 244: return CompatGetThreadArea(Args[0]);
+    case 13: return TimeGuest(A, true);
+    case 24: return Compat32::NarrowId(UidOut(Task->Creds.Uid[0]));
+    case 25: {
+      int32_t Seconds {};
+      if (!ReadStruct(A, Seconds)) return Fault;
+      return SetRealtime(Seconds, 0);
+    }
+    case 34: {
+      const auto CurrentNice = GetPriority(0, 0);
+      if (CurrentNice < 0) return CurrentNice;
+      const auto Next = std::clamp<int64_t>(20 - CurrentNice + static_cast<int32_t>(A), -20, 19);
+      const auto Result = SetPriority(0, 0, Next);
+      return Result < 0 ? Result : 0;
+    }
+    case 30: return !A ? Fault : UpdateFileTimes(CurrentDirectory, A, B, 0, TimeInput::Seconds, true);
+    case 43: return ProcessTimes(A, true);
+    case 47: return Compat32::NarrowId(GidOut(Task->Creds.Gid[0]));
+    case 49: return Compat32::NarrowId(UidOut(Task->Creds.Uid[1]));
+    case 50: return Compat32::NarrowId(GidOut(Task->Creds.Gid[1]));
+    case 59: return UnameGuest(A, 9);
+    case 75: return PrLimit(0, A, B, 0, UINT32_MAX);
+    case 76: return B ? PrLimit(0, A, 0, B, INT32_MAX) : Fault;
+    case 77: return ResourceUsage(A, B, true);
+    case 78: return GetTimeOfDay(A, B, true);
+    case 79: return SetTimeOfDay(A, B, true);
+    case 80: return GuestGroups(false, A, B, true);
+    case 81: return GuestGroups(true, A, B, true);
+    case 82: {
+      uint32_t Block[5];
+      if (!CopyIn(A, Block, sizeof(Block))) return Fault;
+      return SelectTimeval(Block[0], Block[1], Block[2], Block[3], Block[4], true);
+    }
+    case 89: return ReadDirents(A, B, C, false, true, true);
+    case 99: return StatFilesystemPath(A, B, StatFsLayout::Compat);
+    case 100: return StatFilesystemDescriptor(A, B, StatFsLayout::Compat);
+    case 104: return SetITimer(A, B, C, true);
+    case 105: return GetITimer(A, B, true);
+    case 109: return UnameGuest(A, 65);
+    case 114: return Wait4(A, B, C, D, true);
+    case 116: return SystemInfo(A, true);
+    case 124: return AdjustTime(A, true);
+    case 140: {
+      const auto Offset = SeekGuest(A, Compat32::Join(C, B), E);
+      return Offset < 0 ? Offset : CopyOut(D, Offset);
+    }
+    case 141: return ReadDirents(A, B, C, false, true);
+    case 142: return SelectTimeval(A, B, C, D, E, true);
+    case 161: return SchedRrInterval(A, B, true);
+    case 162: return SleepGuest(1, 0, A, B, true);
+    case 165: return GetGuestIDs(false, A, B, C, true);
+    case 171: return GetGuestIDs(true, A, B, C, true);
+    case 191: return B ? PrLimit(0, A, 0, B, UINT32_MAX) : Fault;
+    case 259: return TimerCreate(A, B, C, true);
+    case 260: return TimerSetTime(A, B, C, D, true);
+    case 261: return TimerGetTime(A, B, true);
+    case 264: return ClockSetTime(A, B, true);
+    case 265: return ClockGuest(A, B, true);
+    case 266: return ClockResolution(A, B, true);
+    case 267: return SleepGuest(A, B, C, D, true);
+    case 268: return B == sizeof(Compat32::StatFs64) ? StatFilesystemPath(A, C, StatFsLayout::CompatWide) : Invalid;
+    case 269: return B == sizeof(Compat32::StatFs64) ? StatFilesystemDescriptor(A, C, StatFsLayout::CompatWide) : Invalid;
+    case 271: return !A ? Fault : UpdateFileTimes(CurrentDirectory, A, B, 0, TimeInput::Microseconds, true);
+    case 284: return WaitId(A, B, C, D, E, true);
+    case 299: return UpdateFileTimes(A, B, C, 0, TimeInput::Microseconds, true);
+    case 309: return PollGuestWithTimespec(A, B, C, D, E, true);
+    case 320: return UpdateFileTimes(A, B, C, D, TimeInput::Nanoseconds, true);
+    case 325: return TimerFdSetTime(A, B, C, D, true);
+    case 326: return TimerFdGetTime(A, B, true);
+    case 343: return ClockAdjustTime(A, B, true);
+    default: return -38;
+    }
+  }
+
+  using GuestDescriptor = FEXCore::Core::CPUState::gdt_segment;
+  using SegmentTable = std::array<GuestDescriptor, Compat32::SegmentCount>;
+  using TLSDescriptors = std::array<GuestDescriptor, Compat32::GdtTlsCount>;
+  inline static SegmentTable EmptyLDT {};
+
+  static void RefreshSegmentBases(FEXCore::Core::CPUState& State, uint16_t Selector, uint32_t Base, bool TLS) {
+    if (State.ds_idx == Selector) State.ds_cached = Base;
+    if (State.es_idx == Selector) State.es_cached = Base;
+    if (TLS) {
+      if (State.fs_idx == Selector) State.fs_cached = Base;
+      if (State.gs_idx == Selector) State.gs_cached = Base;
+    }
+  }
+
+  int64_t InstallCompatTLS(uint64_t Address, GuestDescriptor* TLS, FEXCore::Core::CPUState& State, bool CanAllocate) {
+    Compat32::UserDesc Desc {};
+    if (!CopyIn(Address, &Desc, sizeof(Desc))) return Fault;
+    if (!Compat32::ValidTLSDesc(Desc)) return Invalid;
+    auto Entry = Desc.EntryNumber;
+    if (Entry == UINT32_MAX && CanAllocate) {
+      const auto Free = Compat32::FreeTLSEntry(TLS);
+      if (Free < 0) return Free;
+      Entry = Free;
+      if (CopyOut(Address, Entry)) return Fault;
+    }
+    if (!Compat32::ValidTLSEntry(Entry)) return Invalid;
+    TLS[Entry - Compat32::GdtTlsFirst] = Compat32::EmptyTLSDesc(Desc) ?
+                                        GuestDescriptor {} : Compat32::EncodeUserDesc<GuestDescriptor>(Desc);
+    RefreshSegmentBases(State, (Entry << 3) | 3, Desc.BaseAddress, true);
+    return 0;
+  }
+
+  int64_t CompatGetThreadArea(uint64_t Address) {
+    uint32_t Entry {};
+    if (!CopyIn(Address, &Entry, sizeof(Entry))) return Fault;
+    if (!Compat32::ValidTLSEntry(Entry)) return Invalid;
+    return CopyOut(Address, Compat32::DecodeUserDesc(Entry, (*Current->GDT)[Entry]));
+  }
+
+  int64_t ModifyLDT(uint32_t Function, uint64_t Address, uint64_t Size) {
+    if (Function == 0 || Function == 2) {
+      const auto Bytes = Compat32::LDTReadSize(Function, Size, bool(Task->LDT));
+      const auto& Table = Function == 0 && Task->LDT ? *Task->LDT : EmptyLDT;
+      return !Bytes || CopyOutBytes(Address, Table.data(), Bytes) ? static_cast<int64_t>(Bytes) : Fault;
+    }
+    if (Function != 1 && Function != 0x11) return -38; // ENOSYS
+    if (!Compat32::ValidLDTWrite(Function, Size)) return Invalid;
+    Compat32::UserDesc Desc {};
+    if (!CopyIn(Address, &Desc, sizeof(Desc))) return Fault;
+    GuestDescriptor Value {};
+    if (!Compat32::DecodeLDTWrite(Function, Desc, Value)) return Invalid;
+
+    // Generated segment loads access this table without the runtime lock.
+    auto* const Self = Current;
+    ProcessStop Hold(*this, Task->PID, Self, 0, true);
+    if (Self->Exited) return -4;
+    if (!Task->LDT) {
+      Task->LDT.reset(new (std::nothrow) SegmentTable {});
+      if (!Task->LDT) return -12;
+    }
+    (*Task->LDT)[Desc.EntryNumber] = Value;
+    const auto Base = FEXCore::Core::CPUState::CalculateGDTBase(Value);
+    for (auto& Thread : Threads) {
+      if (!Thread.Core || Thread.PID != Task->PID) continue;
+      auto& State = Thread.Core->CurrentFrame->State;
+      State.segment_arrays[1] = Task->LDT->data();
+      RefreshSegmentBases(State, (Desc.EntryNumber << 3) | 7, Base, false);
+    }
+    return 0;
   }
 
   // A call that sleeps (a delay of the console probe) must not hold the lock. The process's memory may be taken
@@ -2043,7 +2411,9 @@ private:
   // The thread table; also the RLIMIT_NPROC default. Slots allocate their
   // state on use. A shell pipeline under command substitution and timeout
   // needs about ten processes; 8 was too few for the Debian tool checks.
-  static constexpr size_t GuestThreadCount = 32;
+  // 256 since M9 0.22.15 (was 32): the desktop portals alone reached 32 threads, and Steam then got EAGAIN from
+  // every fork and pthread_create.
+  static constexpr size_t GuestThreadCount = 256;
   static constexpr uint64_t SignalPendingDefault = 4096; // RLIMIT_SIGPENDING default
   struct OpenFile;
   struct DescriptorState {
@@ -2053,10 +2423,6 @@ private:
   struct RecordLockWait {
     uint64_t Inode, Start, End;
     int16_t Type;
-  };
-  struct SavedGuestSignal {
-    uint64_t FrameAddress;
-    std::array<__uint128_t, 16> YMM;
   };
   // The clock a timer counts in. Deadlines are kept in the clock's own
   // domain, so setting the realtime clock moves realtime timers, as Linux
@@ -2107,6 +2473,7 @@ private:
   };
 
   struct GuestThread {
+    std::unique_ptr<SegmentTable> GDT;
     FEXCore::Core::InternalThreadState* Core {};
     FEXCore::SHMStats::ThreadStats JitStats {};
     std::shared_ptr<DescriptorState> Descriptors;
@@ -2134,9 +2501,9 @@ private:
     // ends a half-done stream message counts it with its bytes (Linux).
     uint64_t BatchEntry {};
     bool TimedSocketWait {};
-    std::vector<SavedGuestSignal> SignalFrames;
     std::array<uint64_t, 3> AltStack {0, 2, 0};
     uint64_t Deadline {};
+    bool SleepRemaining32 {};
     uint64_t SleepRemaining {}; // Guest timespec for the unslept time, or 0.
     // A CPU-clock sleep ends when process CpuClockPid has used CpuDeadline ns of CPU time.
     uint64_t CpuDeadline {};
@@ -2160,7 +2527,7 @@ private:
     uint64_t WaitSeq {};
     enum class FutexInterrupt : uint8_t { Linux, Restart, Eintr, Again } WaitInterrupt {};
     uint64_t RobustHead {};
-    size_t RobustLength {};
+    uint64_t RobustCompatHead {};
     uint32_t TID {};
     uint32_t PID {};
     uint64_t SetTidOnStart {};
@@ -2767,7 +3134,7 @@ private:
 
   // Reuse is the slot of the exec'ing thread: its host thread carries on as the new image's main thread.
   bool AddThread(ContextType& Context, FEXCore::Core::CPUState& State, uint32_t TID, uint64_t ClearTid, uint32_t PID,
-                 GuestThread* Reuse = nullptr) {
+                 GuestThread* Reuse = nullptr, const TLSDescriptors& TLS = {}) {
     const auto Found = std::find_if(Threads.begin(), Threads.end(), [](const auto& Thread) { return !Thread.Core && Thread.HostState == GuestThread::HostRun::None; });
     GuestThread* Slot = Reuse;
     if (!Slot) {
@@ -2786,6 +3153,15 @@ private:
     // No JIT call-return shadow stack: the Switch 2 JIT does not use one (FEXCore JIT/BranchOps.cpp,
     // UseCallRetStack), so the thread has no stack for it (CallRetStackBase null). Each thread used to allocate and
     // zero 4 MiB for it, and every code invalidation zeroed it again (VirtualDontNeed is a memset on Horizon).
+    // FEXCore indexes the full selector range without checking the table size.
+    Slot->GDT.reset(new (std::nothrow) SegmentTable {});
+    if (!Slot->GDT) return false;
+    const auto& SharedGDT = InitialGDT();
+    std::copy(SharedGDT.begin(), SharedGDT.end(), Slot->GDT->begin());
+    std::copy(TLS.begin(), TLS.end(), Slot->GDT->begin() + Compat32::GdtTlsFirst);
+    const auto& Process = Processes.at(PID);
+    State.segment_arrays[0] = Slot->GDT->data();
+    State.segment_arrays[1] = Process.LDT ? Process.LDT->data() : EmptyLDT.data();
     State.callret_sp = 0;
     Slot->Core = Context.CreateThread(&State);
     // M8 Perf 5 diagnostic, Detailed logging: diagnostic logging also counts translation per thread (two counter reads per
@@ -3118,9 +3494,29 @@ private:
     return Base + std::min(Duration, MaxDeadline - Base);
   }
 
-  bool ReadTimespec(uint64_t Address, uint64_t& Duration) const {
+  template<size_t N>
+  bool ReadSignedWords(uint64_t Address, int64_t (&Words)[N], bool Narrow) const {
+    if (!Narrow) return CopyIn(Address, Words, sizeof(Words));
+    int32_t Small[N];
+    if (!CopyIn(Address, Small, sizeof(Small))) return false;
+    std::copy(std::begin(Small), std::end(Small), Words);
+    return true;
+  }
+
+  template<typename... Words>
+  int64_t WriteSignedWords(uint64_t Address, bool Narrow, Words... Values) {
+    if (Narrow) {
+      if (!Compat32::FitsSigned32(Values...)) return -75;
+      const int32_t Small[] {static_cast<int32_t>(Values)...};
+      return CopyOut(Address, Small);
+    }
+    const int64_t Wide[] {static_cast<int64_t>(Values)...};
+    return CopyOut(Address, Wide);
+  }
+
+  bool ReadTimespec(uint64_t Address, uint64_t& Duration, bool Narrow = false) const {
     int64_t Time[2];
-    if (!CopyIn(Address, Time, sizeof(Time))) return false;
+    if (!ReadSignedWords(Address, Time, Narrow)) return false;
     if (Time[0] < 0 || Time[1] < 0 || Time[1] >= 1'000'000'000) return false;
     Duration = Time[0] > static_cast<int64_t>((MaxDeadline - Time[1]) / 1'000'000'000)
       ? MaxDeadline : Time[0] * 1'000'000'000ULL + Time[1];
@@ -3214,7 +3610,7 @@ private:
   // and the syscall completes from the scheduler. Absolute CLOCK_REALTIME and
   // CLOCK_TAI deadlines remember their target, so RealtimeClockSet re-arms them.
   // CLOCK_PROCESS_CPUTIME_ID sleeps wait until the process's CPU time reaches the target.
-  int64_t SleepGuest(uint64_t ClockId, uint64_t Flags, uint64_t Request, uint64_t Remaining) {
+  int64_t SleepGuest(uint64_t ClockId, uint64_t Flags, uint64_t Request, uint64_t Remaining, bool Narrow = false) {
     using Switch2Guest::ClockKind;
     constexpr uint64_t AbsoluteTime = 1; // TIMER_ABSTIME; Linux ignores other flag bits.
     const auto Clock = Switch2Guest::DecodeClock(static_cast<int32_t>(ClockId));
@@ -3231,9 +3627,9 @@ private:
       case ClockKind::MonotonicRaw: case ClockKind::RealtimeCoarse: case ClockKind::MonotonicCoarse: return -95;
       case ClockKind::Invalid: return Invalid;
     }
-    if (Available(Request, PF_R) < 16) return Fault;
+    if (Available(Request, PF_R) < (Narrow ? 8 : 16)) return Fault;
     uint64_t Duration {};
-    if (!ReadTimespec(Request, Duration)) return Invalid;
+    if (!ReadTimespec(Request, Duration, Narrow)) return Invalid;
     // CAP_WAKE_ALARM gates the alarm clocks. Horizon has no RTC wakeup source and never suspends a
     // running application, so a permitted alarm sleep is the matching non-alarm sleep.
     if ((Clock.Kind == ClockKind::RealtimeAlarm || Clock.Kind == ClockKind::BoottimeAlarm) &&
@@ -3257,6 +3653,7 @@ private:
       }
       Current->CpuDeadline = CpuDeadline;
       Current->CpuClockPid = Target->PID;
+      Current->SleepRemaining32 = Narrow;
       Current->SleepRemaining = Remaining;
       Current->Waiting = WaitKind::Sleep;
       Current->Core->CurrentFrame->State.rip += 2;
@@ -3276,6 +3673,7 @@ private:
       Deadline = AddDeadline(Now, Duration);
     }
     Current->Deadline = Deadline;
+    Current->SleepRemaining32 = Narrow;
     Current->SleepRemaining = Remaining;
     Current->Waiting = WaitKind::Sleep;
     Current->Core->CurrentFrame->State.rip += 2;
@@ -3299,7 +3697,7 @@ private:
         Left = Thread.Deadline > Now ? Thread.Deadline - Now : 0;
       }
       const int64_t Time[] {static_cast<int64_t>(Left / 1'000'000'000), static_cast<int64_t>(Left % 1'000'000'000)};
-      if (CopyOut(Thread.SleepRemaining, Time)) Result = Fault;
+      if (const auto Error = WriteSignedWords(Thread.SleepRemaining, Thread.SleepRemaining32, Time[0], Time[1])) Result = Error;
     }
     Thread.SleepRemaining = 0;
     Thread.Deadline = 0;
@@ -3307,7 +3705,7 @@ private:
     Thread.RealtimeTarget = 0;
   }
 
-  int64_t CloneThread(CoreFrame* Frame, uint64_t Flags, uint64_t Stack, uint64_t ParentTid, uint64_t ChildTid, uint64_t TLS) {
+  int64_t CloneThread(CoreFrame* Frame, uint64_t Flags, uint64_t Stack, uint64_t ParentTid, uint64_t ChildTid, uint64_t TLS, bool Compat) {
     constexpr uint64_t Shared = 0x10f00; // VM, FS, FILES, SIGHAND, THREAD
     constexpr uint64_t SetTLS = 0x80000, ParentSetTid = 0x100000, ChildClearTid = 0x200000, ChildSetTid = 0x1000000;
     // Threads must share memory, filesystem state, descriptors and handlers.
@@ -3326,12 +3724,19 @@ private:
     State.rip += 2;
     State.gregs[FEXCore::X86State::REG_RAX] = 0;
     State.gregs[FEXCore::X86State::REG_RSP] = Stack;
-    if (Flags & SetTLS) State.fs_cached = TLS;
+    if ((Flags & SetTLS) && !Compat) {
+      State.fs_idx = 0;
+      State.fs_cached = TLS;
+    }
     const auto TID = NextTid;
     if (Current->Sched.Policy == Switch2Guest::Sched::Deadline && !Current->Sched.ResetOnFork) return -11; // sched_fork: EAGAIN
+    auto ChildTLS = CopyTLS();
+    if (Compat && (Flags & SetTLS)) {
+      if (const auto Error = InstallCompatTLS(TLS, ChildTLS.data(), State, false)) return Error;
+    }
     // Before the thread exists: from here on another thread runs against this memory.
     EnableTso(*Task, "second thread");
-    if (!AddThread(*Frame->Thread->CTX, State, TID, Flags & ChildClearTid ? ChildTid : 0, Task->PID)) return -11;
+    if (!AddThread(*Frame->Thread->CTX, State, TID, Flags & ChildClearTid ? ChildTid : 0, Task->PID, nullptr, ChildTLS)) return -11;
     ++NextTid;
     const uint32_t Local = Task->Ns.Pid->Allocate(TID); // the thread's number in its namespace (and the ancestors')
     {
@@ -3444,12 +3849,12 @@ private:
 
   // Absolute or relative timeout. Returns the error, or 0 with Deadline set
   // (0 = none) and Expired true when an absolute time already passed.
-  int64_t FutexDeadline(uint64_t Timeout, bool Absolute, bool Realtime, uint64_t& Deadline, bool& Expired) {
+  int64_t FutexDeadline(uint64_t Timeout, bool Absolute, bool Realtime, uint64_t& Deadline, bool& Expired, bool Narrow = false) {
     Deadline = 0;
     Expired = false;
     if (!Timeout) return 0;
     uint64_t Time {};
-    if (!ReadTimespec(Timeout, Time)) return Available(Timeout, PF_R) < 16 ? Fault : Invalid;
+    if (!ReadTimespec(Timeout, Time, Narrow)) return Available(Timeout, PF_R) < (Narrow ? 8 : 16) ? Fault : Invalid;
     const auto Now = MonotonicNs();
     if (!Absolute) {
       Time = AddDeadline(Now, Time);
@@ -3478,10 +3883,10 @@ private:
     return RetrySyscall;
   }
 
-  int64_t FutexWait(uint64_t Address, bool Private, uint32_t Value, uint32_t Bitset, uint64_t Timeout, bool Absolute, bool Realtime) {
+  int64_t FutexWait(uint64_t Address, bool Private, uint32_t Value, uint32_t Bitset, uint64_t Timeout, bool Absolute, bool Realtime, bool Narrow = false) {
     uint64_t Deadline {};
     bool Expired {};
-    if (const auto Error = FutexDeadline(Timeout, Absolute, Realtime, Deadline, Expired)) return Error;
+    if (const auto Error = FutexDeadline(Timeout, Absolute, Realtime, Deadline, Expired, Narrow)) return Error;
     uint32_t Word {};
     if (!LoadWord(Address, Word)) return Fault;
     if (Word != Value) return -11;
@@ -3522,10 +3927,10 @@ private:
     return Available(Address, PF_R | PF_W) < sizeof(uint32_t) ? Fault : 0;
   }
 
-  int64_t LockPi(uint64_t Address, bool Private, bool Try, uint64_t Timeout, bool Realtime) {
+  int64_t LockPi(uint64_t Address, bool Private, bool Try, uint64_t Timeout, bool Realtime, bool Narrow = false) {
     uint64_t Deadline {};
     bool Expired {};
-    if (const auto Error = FutexDeadline(Timeout, true, Realtime, Deadline, Expired)) return Error;
+    if (const auto Error = FutexDeadline(Timeout, true, Realtime, Deadline, Expired, Narrow)) return Error;
     uint32_t Word {};
     if (!LoadWord(Address, Word) || Available(Address, PF_W) < sizeof(Word)) return Fault;
     const uint32_t Original = Word;
@@ -3611,14 +4016,14 @@ private:
     return Woken + Moved;
   }
 
-  int64_t Futex(uint64_t Address, uint64_t Operation, uint32_t Value, uint64_t Timeout, uint64_t Address2, uint32_t Value3) {
+  int64_t Futex(uint64_t Address, uint64_t Operation, uint32_t Value, uint64_t Timeout, uint64_t Address2, uint32_t Value3, bool Narrow) {
     constexpr uint32_t PrivateFlag = 128, ClockRealtime = 256;
     const auto Op = static_cast<uint32_t>(Operation);
     const auto Command = Op & ~(PrivateFlag | ClockRealtime);
     const bool Private = Op & PrivateFlag, Realtime = Op & ClockRealtime;
     // FUTEX_CLOCK_REALTIME only exists for WAIT_BITSET, WAIT_REQUEUE_PI and LOCK_PI2.
     if (Realtime && Command != 9 && Command != 11 && Command != 13) return -38;
-    if (Command > 13) return -38;
+    if (Command == 2 || Command > 13) return -38;
     // For REQUEUE, CMP_REQUEUE and WAKE_OP the timeout slot carries val2.
     const auto Second = static_cast<int32_t>(Timeout);
     if (Address & 3) return Invalid;
@@ -3628,10 +4033,10 @@ private:
       return Available(Address2, Writable ? PF_R | PF_W : PF_R) < sizeof(uint32_t) ? Fault : 0;
     };
     switch (Command) {
-    case 0: return FutexWait(Address, Private, Value, UINT32_MAX, Timeout, false, false);
+    case 0: return FutexWait(Address, Private, Value, UINT32_MAX, Timeout, false, false, Narrow);
     case 9:
       if (!Value3) return Invalid;
-      return FutexWait(Address, Private, Value, Value3, Timeout, true, Realtime);
+      return FutexWait(Address, Private, Value, Value3, Timeout, true, Realtime, Narrow);
     case 1: return WakeKey(KeyFor(Address, Private), static_cast<int32_t>(Value), UINT32_MAX);
     case 10:
       if (!Value3) return Invalid;
@@ -3661,8 +4066,8 @@ private:
       if (CompareWakeOp(Decoded, Old)) Woken += WakeKey(KeyFor(Address2, Private), Second, UINT32_MAX);
       return Woken;
     }
-    case 6: return LockPi(Address, Private, false, Timeout, true);
-    case 13: return LockPi(Address, Private, false, Timeout, Realtime);
+    case 6: return LockPi(Address, Private, false, Timeout, true, Narrow);
+    case 13: return LockPi(Address, Private, false, Timeout, Realtime, Narrow);
     case 8: return LockPi(Address, Private, true, 0, false);
     case 7: return UnlockPi(Address, Private);
     case 11: {
@@ -3672,7 +4077,7 @@ private:
       if (const auto Error = TwoAddresses(true)) return Error;
       uint64_t Deadline {};
       bool Expired {};
-      if (const auto Error = FutexDeadline(Timeout, true, Realtime, Deadline, Expired)) return Error;
+      if (const auto Error = FutexDeadline(Timeout, true, Realtime, Deadline, Expired, Narrow)) return Error;
       uint32_t Word {};
       LoadWord(Address, Word);
       if (Word != Value) return -11;
@@ -3776,14 +4181,13 @@ private:
   }
 
   // ---- Robust lists ----
-  int64_t SetRobustList(uint64_t Head, uint64_t Length) {
-    if (Length != 24) return Invalid; // sizeof(struct robust_list_head)
-    Current->RobustHead = Head;
-    Current->RobustLength = Length;
+  int64_t SetRobustList(uint64_t Head, uint64_t Length, bool Compat) {
+    if (Length != (Compat ? 12 : 24)) return Invalid; // sizeof(struct robust_list_head)
+    (Compat ? Current->RobustCompatHead : Current->RobustHead) = Head;
     return 0;
   }
 
-  int64_t GetRobustList(uint64_t Pid, uint64_t HeadOut, uint64_t LengthOut) {
+  int64_t GetRobustList(uint64_t Pid, uint64_t HeadOut, uint64_t LengthOut, bool Compat) {
     const GuestThread* Target = Current;
     if (Pid) {
       Target = nullptr;
@@ -3796,6 +4200,11 @@ private:
         if (!Owner || !MayPtrace(*Owner)) return -1;
       }
     }
+    if (Compat) {
+      if (Available(LengthOut, PF_W) < 4 || Available(HeadOut, PF_W) < 4) return Fault;
+      CopyOut(LengthOut, uint32_t {12});
+      return CopyOut(HeadOut, static_cast<uint32_t>(Target->RobustCompatHead));
+    }
     if (Available(LengthOut, PF_W) < sizeof(uint64_t) || Available(HeadOut, PF_W) < sizeof(uint64_t)) return Fault;
     const uint64_t Length = 24, Head = Target->RobustHead;
     CopyOut(LengthOut, Length);
@@ -3806,11 +4215,18 @@ private:
   // Linux exit_robust_list: marks every robust futex the thread still owns as
   // OWNER_DIED and wakes or hands off to a waiter. Reads are bounded and
   // checked against the page table, so a bad list ends the walk quietly.
-  void RunRobustList(GuestThread& Thread) {
-    const auto Head = std::exchange(Thread.RobustHead, 0);
+  void RunRobustList(GuestThread& Thread, bool Compat) {
+    const auto Head = std::exchange(Compat ? Thread.RobustCompatHead : Thread.RobustHead, 0);
     if (!Head) return;
     const auto Read = [this](uint64_t Address, uint64_t& Out) { return CopyIn(Address, &Out, sizeof(Out)); };
-    for (const auto& Entry : WalkRobustList(Head, Read)) {
+    const auto ReadCompat = [this](uint64_t Address, uint64_t& Out) {
+      uint32_t Word {};
+      if (!ReadStruct(Address, Word)) return false;
+      Out = Word;
+      return true;
+    };
+    const auto Entries = Compat ? WalkRobustList<uint32_t>(Head, ReadCompat) : WalkRobustList(Head, Read);
+    for (const auto& Entry : Entries) {
       if ((Entry.WordAddress & 3) || Available(Entry.WordAddress, PF_R | PF_W) < sizeof(uint32_t)) continue;
       uint32_t Word {};
       LoadWord(Entry.WordAddress, Word);
@@ -3837,7 +4253,8 @@ private:
 
   // mm_release: robust futexes first, then clear_child_tid.
   void ReleaseThreadMemory(GuestThread& Thread) {
-    RunRobustList(Thread);
+    RunRobustList(Thread, false);
+    RunRobustList(Thread, true);
     if (Thread.ClearTid && CopyOut(Thread.ClearTid, uint32_t {}) == 0) {
       WakeFutex(Thread.ClearTid, 1, UINT32_MAX);
     }
@@ -4167,7 +4584,7 @@ private:
       [&](const ShmSegment& Old) -> int64_t { return Old.Size < Size ? Invalid : 0; });
   }
 
-  int64_t ShmAttachGuest(uint64_t IdArgument, uint64_t Address, uint64_t Flags) {
+  int64_t ShmAttachGuest(CoreFrame* Frame, uint64_t IdArgument, uint64_t Address, uint64_t Flags, bool Compat) {
     constexpr uint64_t ReadOnly = 010000, Round = 020000, Remap = 040000, Execute = 0100000;
     ReapShm();
     // SHMLBA is one page on x86-64.
@@ -4185,15 +4602,26 @@ private:
     if (!Segment) return Invalid;
     const uint16_t Wanted = (Flags & ReadOnly ? 4 : 6) | (Flags & Execute ? 1 : 0);
     if (!IpcAllowed(Segment->Perm, IpcCredentials(), Wanted)) return -13;
-    // One address per segment: the SDK cannot map a physical page twice.
-    const auto Base = reinterpret_cast<uint64_t>(Segment->Storage.get());
-    if (Fixed && Address != Base) return Invalid;
-    for (const auto& Attach : Task->ShmAttached) {
-      if (Attach.Storage == Segment->Storage && Task->Memory.AnyMapped(Attach.Address, Attach.Size)) return -12;
-    }
+    const auto Host = reinterpret_cast<uint64_t>(Segment->Storage.get());
     const size_t Rounded = PagesOf(Segment->Size) * GuestPageSize;
+    const auto Base = Compat ? (Fixed ? Address : Task->Memory.FindFreeBelow(Rounded, Switch2Guest::CompatTaskSize)) : Host;
+    if (!Base) return -12;
+    if (Compat && (Base >= Switch2Guest::CompatTaskSize || Rounded > Switch2Guest::CompatTaskSize - Base)) return Invalid;
+    if (!Compat && Fixed && Address != Base) return Invalid;
+    for (const auto& Attach : Task->ShmAttached) {
+      if (!Compat && Attach.Storage == Segment->Storage && Task->Memory.AnyMapped(Attach.Address, Attach.Size)) return -12;
+    }
     const uint8_t Access = PF_R | (Flags & ReadOnly ? 0 : PF_W) | (Flags & Execute ? PF_X : 0);
-    if (!Task->Memory.RegisterSharedFile(Base, Rounded, Access, Segment->Storage, !(Flags & ReadOnly))) return -12;
+    const bool Replace = Compat && Fixed && (Flags & Remap);
+    if (Compat && Fixed && !Replace && Task->Memory.AnyMapped(Base, Rounded)) return Invalid;
+    if (Replace) {
+      InvalidateExecutableRange(Frame, Base, Rounded, Access);
+      if (!Task->Memory.ReplaceWithSharedFile(Base, Rounded, Access, Segment->Storage, !(Flags & ReadOnly), Host)) return -12;
+      Task->Vmas.Unmap(Base, Rounded);
+      PruneSharedFileViews();
+    } else if (!Task->Memory.RegisterSharedFile(Base, Rounded, Access, Segment->Storage, !(Flags & ReadOnly), {}, Host)) {
+      return -12;
+    }
     char Name[14];
     std::snprintf(Name, sizeof(Name), "/SYSV%08x", static_cast<uint32_t>(Segment->Perm.Key));
     using Switch2Guest::Vma;
@@ -4230,7 +4658,101 @@ private:
     return Switch2Guest::ToLinux(Segment.Perm, (Segment.Destroyed ? 01000 : 0) | (Segment.Locked ? 02000 : 0));
   }
 
-  int64_t ShmControl(uint64_t IdArgument, uint64_t Command, uint64_t Buffer) {
+  template<typename Layout>
+  bool ReadCompatIpc(uint64_t Address, Switch2Guest::LinuxIpc64Perm& Perm, uint64_t* Limit = nullptr) {
+    Layout In {};
+    if (!ReadStruct(Address, In)) return false;
+    Perm.Uid = In.Perm.Uid;
+    Perm.Gid = In.Perm.Gid;
+    Perm.Mode = In.Perm.Mode;
+    if constexpr (std::is_same_v<Layout, Compat32::Msqid32>) *Limit = In.Limit ? In.Limit : In.LongLimit;
+    if constexpr (std::is_same_v<Layout, Compat32::Msqid64>) *Limit = In.Limit;
+    return true;
+  }
+
+  static Compat32::IpcPerm32 LegacyIpcPerm(const Switch2Guest::LinuxIpc64Perm& Perm) {
+    return {Perm.Key, Compat32::NarrowId(Perm.Uid), Compat32::NarrowId(Perm.Gid), Compat32::NarrowId(Perm.Cuid),
+            Compat32::NarrowId(Perm.Cgid), static_cast<uint16_t>(Perm.Mode), Perm.Seq};
+  }
+
+  static Compat32::IpcPerm64 WideIpcPerm(const Switch2Guest::LinuxIpc64Perm& Perm) {
+    return {Perm.Key, Perm.Uid, Perm.Gid, Perm.Cuid, Perm.Cgid, Perm.Mode, Perm.Seq, 0, {}};
+  }
+
+  template<typename Native>
+  bool WriteCompatIpc(uint64_t Address, const Native& In, bool Legacy) {
+    using namespace Compat32;
+    const auto U32 = [](uint64_t Value) { return static_cast<uint32_t>(Value); };
+    const auto U16 = [](uint64_t Value) { return static_cast<uint16_t>(std::min<uint64_t>(UINT16_MAX, Value)); };
+    if constexpr (std::is_same_v<Native, Switch2Guest::LinuxSemidDs>) {
+      if (Legacy) return WriteStruct(Address, Semid32 {LegacyIpcPerm(In.Perm), U32(In.Otime), U32(In.Ctime), {}, U16(In.Nsems), 0});
+      return WriteStruct(Address, Semid64 {WideIpcPerm(In.Perm), SplitIpcTime(In.Otime), SplitIpcTime(In.Ctime), U32(In.Nsems), {}});
+    } else if constexpr (std::is_same_v<Native, Switch2Guest::LinuxShmidDs>) {
+      if (Legacy) {
+        return WriteStruct(Address, Shmid32 {LegacyIpcPerm(In.Perm), U32(In.SegSz), U32(In.Atime), U32(In.Dtime), U32(In.Ctime),
+                                           U16(In.Cpid), U16(In.Lpid), U16(In.Nattch), 0, {}});
+      }
+      return WriteStruct(Address, Shmid64 {WideIpcPerm(In.Perm), U32(In.SegSz), SplitIpcTime(In.Atime), SplitIpcTime(In.Dtime),
+                                         SplitIpcTime(In.Ctime), U32(In.Cpid), U32(In.Lpid), U32(In.Nattch), {}});
+    } else {
+      if (Legacy) {
+        return WriteStruct(Address, Msqid32 {LegacyIpcPerm(In.Perm), 0, 0, U32(In.Stime), U32(In.Rtime), U32(In.Ctime),
+                                           U32(In.Cbytes), U32(In.Qbytes), U16(In.Cbytes), U16(In.Qnum),
+                                           U16(In.Qbytes), U16(In.Lspid), U16(In.Lrpid), 0});
+      }
+      return WriteStruct(Address, Msqid64 {WideIpcPerm(In.Perm), SplitIpcTime(In.Stime), SplitIpcTime(In.Rtime), SplitIpcTime(In.Ctime),
+                                         U32(In.Cbytes), U32(In.Qnum), U32(In.Qbytes), U32(In.Lspid), U32(In.Lrpid), {}});
+    }
+  }
+
+  int64_t CompatIpc(CoreFrame* Frame, uint32_t Call, uint32_t First, uint32_t Second, uint32_t Third, uint32_t Pointer, uint32_t Fifth) {
+    constexpr uint32_t Ipc64 = 0x100;
+    switch (Call & 0xffff) {
+    case 1: return SemOperate(First, Pointer, Second, 0);
+    case 2: return SemGet(First, Second, Third);
+    case 3: {
+      uint32_t Argument {};
+      if (!ReadStruct(Pointer, Argument)) return Fault;
+      return SemControl(First, Second, Third, Argument, true, !(Third & Ipc64));
+    }
+    case 4: return SemOperate(First, Pointer, Second, Fifth, true);
+    case 11: return MsgSend(First, Pointer, Second, Third, true);
+    case 12: {
+      int32_t Type = Fifth;
+      if (!(Call >> 16)) {
+        uint32_t Kludge[2] {};
+        if (!Pointer) return Invalid;
+        if (!ReadStruct(Pointer, Kludge)) return Fault;
+        Pointer = Kludge[0];
+        Type = Kludge[1];
+      }
+      return MsgReceive(First, Pointer, Second, Type, Third, true);
+    }
+    case 13: return MsgGet(First, Second);
+    case 14: return MsgControl(First, Second, Pointer, true, !(Second & Ipc64));
+    case 21: {
+      if (Call >> 16 == 1) return Invalid;
+      // do_shmat first, then put_user of the address: a bad id is EINVAL, and a bad output pointer is EFAULT with the
+      // segment left attached, as on Linux.
+      const uint64_t Args[6] {First, Pointer, Second};
+      const auto Result = RunMappingSyscall(Frame, 30, Args, true);
+      if (!Result) ReturnToHostLoop();
+      if (*Result < 0) return *Result;
+      return CopyOut(Third, static_cast<uint32_t>(*Result));
+    }
+    case 22: {
+      const uint64_t Args[6] {Pointer};
+      const auto Result = RunMappingSyscall(Frame, 67, Args, true);
+      if (!Result) ReturnToHostLoop();
+      return *Result;
+    }
+    case 23: return ShmGet(First, Second, Third);
+    case 24: return ShmControl(First, Second, Pointer, true, !(Second & Ipc64));
+    default: return -38;
+    }
+  }
+
+  int64_t ShmControl(uint64_t IdArgument, uint64_t Command, uint64_t Buffer, bool Compat, bool Legacy) {
     constexpr int IpcRmid = 0, IpcSet = 1, IpcStat = 2, IpcInfo = 3, ShmLock = 11, ShmUnlock = 12, ShmStat = 13, ShmInfo = 14,
                   ShmStatAny = 15;
     ReapShm();
@@ -4242,7 +4764,12 @@ private:
       if (Id < 0) return Invalid;
       const Switch2Guest::LinuxShminfo Info {Switch2Guest::ShmMax, Switch2Guest::ShmMin, Switch2Guest::ShmMni, Switch2Guest::ShmSeg,
                                               Switch2Guest::ShmMax, {}};
-      if (!WriteStruct(Buffer, Info)) return Fault;
+      if (Compat) {
+        const uint32_t Words[] {static_cast<uint32_t>(Info.Shmmax), static_cast<uint32_t>(Info.Shmmin),
+                                static_cast<uint32_t>(Info.Shmmni), static_cast<uint32_t>(Info.Shmseg),
+                                static_cast<uint32_t>(Info.Shmall), 0, 0, 0, 0};
+        if (!CopyOutBytes(Buffer, Words, (Legacy ? 5 : 9) * sizeof(uint32_t))) return Fault;
+      } else if (!WriteStruct(Buffer, Info)) return Fault;
       return MaxIndex();
     }
     case ShmInfo: {
@@ -4250,7 +4777,10 @@ private:
       uint64_t Pages {};
       for (const auto& [Index, Segment] : Ipc().ShmTable.All()) Pages += PagesOf(Segment.Size);
       const Switch2Guest::LinuxShmInfo Info {static_cast<int32_t>(Ipc().ShmTable.Count()), 0, Pages, Pages, 0, 0, 0};
-      if (!WriteStruct(Buffer, Info)) return Fault;
+      if (Compat) {
+        const uint32_t Words[] {static_cast<uint32_t>(Info.UsedIds), static_cast<uint32_t>(Pages), static_cast<uint32_t>(Pages), 0, 0, 0};
+        if (CopyOut(Buffer, Words)) return Fault;
+      } else if (!WriteStruct(Buffer, Info)) return Fault;
       return MaxIndex();
     }
     case IpcStat: case ShmStat: case ShmStatAny: {
@@ -4266,12 +4796,15 @@ private:
       Out.Cpid = Segment->Cpid;
       Out.Lpid = Segment->Lpid;
       Out.Nattch = ShmAttachCount(*Segment);
-      if (!WriteStruct(Buffer, Out)) return Fault;
+      if (!(Compat ? WriteCompatIpc(Buffer, Out, Legacy) : WriteStruct(Buffer, Out))) return Fault;
       return Cmd == IpcStat ? 0 : Segment->Perm.Seq * Switch2Guest::IpcMni + Id;
     }
     case IpcSet: {
       Switch2Guest::LinuxShmidDs In {};
-      if (!ReadStruct(Buffer, In)) return Fault;
+      if (Compat) {
+        if (!(Legacy ? ReadCompatIpc<Compat32::Shmid32>(Buffer, In.Perm) :
+                       ReadCompatIpc<Compat32::Shmid64>(Buffer, In.Perm))) return Fault;
+      } else if (!ReadStruct(Buffer, In)) return Fault;
       auto* Segment = Ipc().ShmTable.Find(Id);
       if (!Segment) return Invalid;
       if (!IpcOwner(Segment->Perm)) return -1;
@@ -4351,7 +4884,7 @@ private:
     }
   }
 
-  int64_t SemOperate(uint64_t IdArgument, uint64_t OpsAddress, uint64_t Count, uint64_t Timeout) {
+  int64_t SemOperate(uint64_t IdArgument, uint64_t OpsAddress, uint64_t Count, uint64_t Timeout, bool Narrow = false) {
     const auto Id = static_cast<int32_t>(IdArgument);
     const bool Rerun = IpcRerun(1, Id);
     if (Count < 1 || Id < 0) return Invalid;
@@ -4366,7 +4899,7 @@ private:
     uint64_t Relative {};
     if (Timeout) {
       if (Available(Timeout, PF_R) < 2 * sizeof(int64_t)) return Fault;
-      if (!ReadTimespec(Timeout, Relative)) return Invalid;
+      if (!ReadTimespec(Timeout, Relative, Narrow)) return Available(Timeout, PF_R) < (Narrow ? 8 : 16) ? Fault : Invalid;
     }
     auto* Set = Ipc().SemTable.Find(Id);
     if (!Set) return Rerun ? -43 : Invalid; // EIDRM for a waiter whose set was removed
@@ -4413,7 +4946,7 @@ private:
     }
   }
 
-  int64_t SemControl(uint64_t IdArgument, uint64_t Number, uint64_t Command, uint64_t Argument) {
+  int64_t SemControl(uint64_t IdArgument, uint64_t Number, uint64_t Command, uint64_t Argument, bool Compat, bool Legacy) {
     constexpr int IpcRmid = 0, IpcSet = 1, IpcStat = 2, IpcInfo = 3, GetPid = 11, GetVal = 12, GetAll = 13, GetNcnt = 14, GetZcnt = 15,
                   SetVal = 16, SetAll = 17, SemStat = 18, SemInfo = 19, SemStatAny = 20;
     const auto Id = static_cast<int32_t>(IdArgument);
@@ -4444,12 +4977,15 @@ private:
       Out.Otime = Set->Otime;
       Out.Ctime = Set->Ctime;
       Out.Nsems = Set->Values.size();
-      if (!WriteStruct(Argument, Out)) return Fault;
+      if (!(Compat ? WriteCompatIpc(Argument, Out, Legacy) : WriteStruct(Argument, Out))) return Fault;
       return Cmd == IpcStat ? 0 : Set->Perm.Seq * Switch2Guest::IpcMni + Id;
     }
     case IpcSet: {
       Switch2Guest::LinuxSemidDs In {};
-      if (!ReadStruct(Argument, In)) return Fault;
+      if (Compat) {
+        if (!(Legacy ? ReadCompatIpc<Compat32::Semid32>(Argument, In.Perm) :
+                       ReadCompatIpc<Compat32::Semid64>(Argument, In.Perm))) return Fault;
+      } else if (!ReadStruct(Argument, In)) return Fault;
       auto* Set = Ipc().SemTable.Find(Id);
       if (!Set) return Invalid;
       if (!IpcOwner(Set->Perm)) return -1;
@@ -4537,14 +5073,19 @@ private:
       [](const MsgQueue&) -> int64_t { return 0; });
   }
 
-  int64_t MsgSend(uint64_t IdArgument, uint64_t Address, uint64_t Size, uint64_t Flags) {
+  int64_t MsgSend(uint64_t IdArgument, uint64_t Address, uint64_t Size, uint64_t Flags, bool Compat) {
     const auto Id = static_cast<int32_t>(IdArgument);
     const bool Rerun = IpcRerun(2, Id);
     if (Size > static_cast<uint64_t>(Switch2Guest::MsgMax) || static_cast<int64_t>(Size) < 0 || Id < 0) return Invalid;
     int64_t Type {};
-    if (!ReadStruct(Address, Type)) return Fault;
+    const auto Header = Compat ? sizeof(int32_t) : sizeof(int64_t);
+    if (Compat) {
+      int32_t Small {};
+      if (!ReadStruct(Address, Small)) return Fault;
+      Type = Small;
+    } else if (!ReadStruct(Address, Type)) return Fault;
     if (Type < 1) return Invalid;
-    if (AccessiblePrefix(Address + sizeof(Type), Size, PF_R) < Size) return Fault;
+    if (AccessiblePrefix(Address + Header, Size, PF_R) < Size) return Fault;
     auto* Queue = Ipc().MsgTable.Find(Id);
     if (!Queue) return Rerun ? -43 : Invalid;
     if (!IpcAllowed(Queue->Perm, IpcCredentials(), 2)) return -13;
@@ -4554,7 +5095,7 @@ private:
       return BlockIpc(2, Id);
     }
     Switch2Guest::Message Entry {Type, std::vector<uint8_t>(Size)};
-    if (!CopyIn(Address + sizeof(Type), Entry.Text.data(), Size)) return Fault;
+    if (!CopyIn(Address + Header, Entry.Text.data(), Size)) return Fault;
     Queue->Messages.push_back(std::move(Entry));
     Queue->Bytes += Size;
     Queue->Lspid = Task->PID;
@@ -4563,7 +5104,7 @@ private:
     return 0;
   }
 
-  int64_t MsgReceive(uint64_t IdArgument, uint64_t Address, uint64_t Size, int64_t Type, uint64_t Flags) {
+  int64_t MsgReceive(uint64_t IdArgument, uint64_t Address, uint64_t Size, int64_t Type, uint64_t Flags, bool Compat) {
     constexpr uint64_t NoError = 010000, Except = 020000, Copy = 040000;
     const auto Id = static_cast<int32_t>(IdArgument);
     const bool Rerun = IpcRerun(3, Id);
@@ -4587,11 +5128,12 @@ private:
     if (Size < Entry.Text.size() && !(Flags & NoError)) return -7; // E2BIG; the message stays queued
     const auto Copied = std::min<uint64_t>(Size, Entry.Text.size());
     // do_msgrcv unlinks the message before store_msg: on EFAULT it is lost.
-    const bool Writable = AccessiblePrefix(Address, sizeof(int64_t) + Copied, PF_W) >= sizeof(int64_t) + Copied;
+    const auto Header = Compat ? sizeof(int32_t) : sizeof(int64_t);
+    const bool Writable = AccessiblePrefix(Address, Header + Copied, PF_W) >= Header + Copied;
     if (Writable) {
-      CopyOutBytes(Address, &Entry.Type, sizeof(int64_t));
-      if (Copied && !CopyOutBytes(Address + sizeof(int64_t), Entry.Text.data(), Copied)) return Fault;
-      InvalidateExecutableStores(Address, sizeof(int64_t) + Copied);
+      CopyOutBytes(Address, &Entry.Type, Header);
+      if (Copied && !CopyOutBytes(Address + Header, Entry.Text.data(), Copied)) return Fault;
+      InvalidateExecutableStores(Address, Header + Copied);
     }
     if (!(Flags & Copy)) {
       Queue->Bytes -= Entry.Text.size();
@@ -4603,7 +5145,7 @@ private:
     return Writable ? static_cast<int64_t>(Copied) : Fault;
   }
 
-  int64_t MsgControl(uint64_t IdArgument, uint64_t Command, uint64_t Buffer) {
+  int64_t MsgControl(uint64_t IdArgument, uint64_t Command, uint64_t Buffer, bool Compat, bool Legacy) {
     constexpr int IpcRmid = 0, IpcSet = 1, IpcStat = 2, IpcInfo = 3, MsgStat = 11, MsgInfo = 12, MsgStatAny = 13;
     const auto Id = static_cast<int32_t>(IdArgument);
     const int Cmd = static_cast<int32_t>(Command) & ~0x100;
@@ -4642,13 +5184,16 @@ private:
       Out.Qbytes = Queue->Qbytes;
       Out.Lspid = Queue->Lspid;
       Out.Lrpid = Queue->Lrpid;
-      if (!WriteStruct(Buffer, Out)) return Fault;
+      if (!(Compat ? WriteCompatIpc(Buffer, Out, Legacy) : WriteStruct(Buffer, Out))) return Fault;
       return Cmd == IpcStat ? 0 : Queue->Perm.Seq * Switch2Guest::IpcMni + Id;
     }
     case IpcSet: {
       if (Id < 0) return Invalid;
       Switch2Guest::LinuxMsqidDs In {};
-      if (!ReadStruct(Buffer, In)) return Fault;
+      if (Compat) {
+        if (!(Legacy ? ReadCompatIpc<Compat32::Msqid32>(Buffer, In.Perm, &In.Qbytes) :
+                       ReadCompatIpc<Compat32::Msqid64>(Buffer, In.Perm, &In.Qbytes))) return Fault;
+      } else if (!ReadStruct(Buffer, In)) return Fault;
       auto* Queue = Ipc().MsgTable.Find(Id);
       if (!Queue) return Invalid;
       if (!IpcOwner(Queue->Perm)) return -1;
@@ -4719,7 +5264,15 @@ private:
   }
 
   // mq_open. glibc has already removed the leading '/' from the name.
-  int64_t MqueueOpen(uint64_t NameAddress, uint64_t OpenFlags, uint64_t Mode, uint64_t AttributeAddress) {
+  bool ReadMqAttributes(uint64_t Address, std::array<int64_t, 8>& Out, bool Compat) {
+    if (!Compat) return ReadStruct(Address, Out);
+    Compat32::MqAttr32 Small {};
+    if (!ReadStruct(Address, Small)) return false;
+    std::copy(std::begin(Small.Words), std::end(Small.Words), Out.begin());
+    return true;
+  }
+
+  int64_t MqueueOpen(uint64_t NameAddress, uint64_t OpenFlags, uint64_t Mode, uint64_t AttributeAddress, bool Compat) {
     constexpr uint64_t Create = 0100;
     const auto Name = GuestString(NameAddress, Switch2Guest::MqNameMax + 1, -36);
     if (!Name) return Name.Error;
@@ -4730,7 +5283,7 @@ private:
     bool HasAttr {};
     if ((OpenFlags & Create) && AttributeAddress) {
       std::array<int64_t, 8> Raw {};
-      if (!ReadStruct(AttributeAddress, Raw)) return Fault;
+      if (!ReadMqAttributes(AttributeAddress, Raw, Compat)) return Fault;
       Attr = {Raw[0], Raw[1], Raw[2], Raw[3]};
       HasAttr = true;
     }
@@ -4825,12 +5378,12 @@ private:
     SendSignal(*Target, nullptr, Info);
   }
 
-  int64_t MqueueSend(uint64_t FD, uint64_t Address, uint64_t Length, uint64_t Priority, uint64_t Timeout) {
+  int64_t MqueueSend(uint64_t FD, uint64_t Address, uint64_t Length, uint64_t Priority, uint64_t Timeout, bool Narrow) {
     if (static_cast<uint32_t>(Priority) >= Switch2Guest::MqPrioMax) return Invalid;
     uint64_t Deadline {};
     bool Expired {};
     // The timeout is parsed whether or not the call blocks (native Linux 7.3).
-    if (const auto Error = FutexDeadline(Timeout, true, true, Deadline, Expired)) return Error;
+    if (const auto Error = FutexDeadline(Timeout, true, true, Deadline, Expired, Narrow)) return Error;
     auto* File = MqueueFile(FD);
     if (!File || !WriteAccess(File->StatusFlags)) return BadFile;
     auto& State = *File->Mqueue;
@@ -4852,11 +5405,11 @@ private:
     return 0;
   }
 
-  int64_t MqueueReceive(uint64_t FD, uint64_t Address, uint64_t Length, uint64_t PriorityAddress, uint64_t Timeout) {
+  int64_t MqueueReceive(uint64_t FD, uint64_t Address, uint64_t Length, uint64_t PriorityAddress, uint64_t Timeout, bool Narrow) {
     Current->MqWait = nullptr;
     uint64_t Deadline {};
     bool Expired {};
-    if (const auto Error = FutexDeadline(Timeout, true, true, Deadline, Expired)) return Error;
+    if (const auto Error = FutexDeadline(Timeout, true, true, Deadline, Expired, Narrow)) return Error;
     auto* File = MqueueFile(FD);
     if (!File || !ReadAccess(File->StatusFlags)) return BadFile;
     auto& State = *File->Mqueue;
@@ -4882,14 +5435,15 @@ private:
     return Received;
   }
 
-  int64_t MqueueNotifyRegister(uint64_t FD, uint64_t EventAddress) {
+  int64_t MqueueNotifyRegister(uint64_t FD, uint64_t EventAddress, bool Compat) {
     std::array<uint8_t, 64> Event {};
     if (EventAddress && !ReadStruct(EventAddress, Event)) return Fault;
     uint64_t Value {};
     int32_t Signal {}, Kind {};
-    std::memcpy(&Value, Event.data(), sizeof(Value));
-    std::memcpy(&Signal, Event.data() + 8, sizeof(Signal));
-    std::memcpy(&Kind, Event.data() + 12, sizeof(Kind));
+    const size_t Word = Compat ? 4 : 8;
+    std::memcpy(&Value, Event.data(), Word);
+    std::memcpy(&Signal, Event.data() + Word, sizeof(Signal));
+    std::memcpy(&Kind, Event.data() + Word + 4, sizeof(Kind));
     // SIGEV_THREAD reaches the kernel as a netlink cookie from glibc, which
     // needs AF_NETLINK: not available, so it is rejected like a bad kind.
     if (EventAddress && Kind != SigevNone && Kind != SigevSignal) return Invalid;
@@ -4910,9 +5464,9 @@ private:
     return 0;
   }
 
-  int64_t MqueueAttributes(uint64_t FD, uint64_t NewAddress, uint64_t OldAddress) {
+  int64_t MqueueAttributes(uint64_t FD, uint64_t NewAddress, uint64_t OldAddress, bool Compat) {
     std::array<int64_t, 8> New {};
-    if (NewAddress && !ReadStruct(NewAddress, New)) return Fault;
+    if (NewAddress && !ReadMqAttributes(NewAddress, New, Compat)) return Fault;
     if (NewAddress && (New[0] & ~int64_t {04000})) return Invalid;
     auto* File = MqueueFile(FD);
     if (!File) return BadFile;
@@ -4921,6 +5475,11 @@ private:
     Old = {int64_t {File->StatusFlags & 04000}, State.Queue.Maximum(), State.Queue.MessageSize(),
            static_cast<int64_t>(State.Queue.Pending())};
     if (NewAddress) File->StatusFlags = (File->StatusFlags & ~04000U) | (New[0] & 04000);
+    if (OldAddress && Compat) {
+      Compat32::MqAttr32 Small {};
+      std::copy(Old.begin(), Old.end(), Small.Words);
+      return CopyOut(OldAddress, Small);
+    }
     if (OldAddress && !WriteStruct(OldAddress, Old)) return Fault;
     return 0;
   }
@@ -5160,7 +5719,10 @@ private:
     GuestAddressSpace& Memory {*Mm};
     Switch2Guest::VmaList Vmas;
     std::vector<std::pair<uint64_t, std::weak_ptr<StreamSocket::PinnedPage>>> PrivatePipePages;
-    std::array<FEXCore::Core::CPUState::gdt_segment, 32> GDT {};
+    std::unique_ptr<SegmentTable> LDT;
+    // The program is an i386 image (ELFCLASS32): its stack, brk and mappings are below 4 GiB. Fork keeps it, exec sets it from
+    // the new program's ELF class. 64-bit code in the same process stays possible (Task 6).
+    bool Is32Bit {};
     // Only fork descendants can share a private host address view. Exec
     // builds a fresh address space with independently owned backing.
     std::shared_ptr<MemoryView> ForkView {std::make_shared<MemoryView>()};
@@ -5899,14 +6461,16 @@ private:
     if (!NewName) return NewName.Error;
     const auto OldName = GuestString(OldAddress);
     if (!OldName) return OldName.Error;
-    const bool Capable = NsCapableOver(*Task->Ns.Mnt->Owner, CapSysAdmin);
-    if (!Capable) return -1;
+    // Linux 7.x looks both paths up before may_mount(): for an unprivileged caller a missing path is ENOENT and a
+    // non-directory ENOTDIR (checked on this build host), only then EPERM.
     const auto New = LookupForMount(*NewName);
     if (New.Error) return New.Error;
     if (!New.Directory) return -20;
     const auto Old = LookupForMount(*OldName);
     if (Old.Error) return Old.Error;
     if (!Old.Directory) return -20;
+    const bool Capable = NsCapableOver(*Task->Ns.Mnt->Owner, CapSysAdmin);
+    if (!Capable) return -1;
     const auto OldRoot = RootOf(*Task);
     auto Result = Mn::PivotRoot(MntTable(), OldRoot, New.At, Old.At, Capable);
     if (const auto* Error = std::get_if<int64_t>(&Result)) return *Error;
@@ -6012,15 +6576,42 @@ private:
     return Owner == Processes.end() ? Thread.TID : Owner->second.Ns.Pid->ToLocal(Thread.TID);
   }
 
-  static void InitializeExecCPU(GuestProcess& Process, FEXCore::Core::CPUState& State) {
-    using CPUState = FEXCore::Core::CPUState;
-    Process.GDT = {};
-    State.segment_arrays[CPUState::SEGMENT_ARRAY_INDEX_GDT] = Process.GDT.data();
-    State.segment_arrays[CPUState::SEGMENT_ARRAY_INDEX_LDT] = Process.GDT.data();
-    State.cs_idx = CPUState::DEFAULT_USER_CS << 3;
-    auto* Code = CPUState::GetSegmentFromIndex(State, State.cs_idx);
-    CPUState::SetGDTLimit(Code, 0xF'FFFFU);
-    Code->L = 1;
+  // The descriptor table and selectors Linux gives every x86-64 task: GDT 4 is the 32-bit user code segment (selector 0x23),
+  // GDT 5 the user data segment (0x2b) and GDT 6 the 64-bit user code segment (0x33), all DPL 3 with base 0 and a 4 GiB
+  // limit in pages. A 32-bit program starts in the 32-bit code segment, a 64-bit one in the 64-bit segment. TLS entries 12 to
+  // 14 stay empty until set_thread_area fills one.
+  static const std::array<GuestDescriptor, 32>& InitialGDT() {
+    static const auto Table = [] {
+      std::array<GuestDescriptor, 32> Entries {};
+      const auto Describe = [&](uint32_t Index, uint8_t Type, bool Long, bool Default32) {
+        auto& Entry = Entries[Index];
+        FEXCore::Core::CPUState::SetGDTLimit(&Entry, 0xF'FFFFU);
+        Entry.Type = Type; // 0xB: code, execute/read, accessed; 0x3: data, read/write, accessed
+        Entry.S = 1;
+        Entry.DPL = 3;
+        Entry.P = 1;
+        Entry.L = Long;
+        Entry.D = Default32;
+        Entry.G = 1;
+      };
+      Describe(Compat32::GdtUser32Code, 0xB, false, true);
+      Describe(Compat32::GdtUserData, 0x3, false, true);
+      Describe(Compat32::GdtUser64Code, 0xB, true, false);
+      return Entries;
+    }();
+    return Table;
+  }
+
+  TLSDescriptors CopyTLS() const {
+    TLSDescriptors TLS;
+    std::copy_n(Current->GDT->begin() + Compat32::GdtTlsFirst, TLS.size(), TLS.begin());
+    return TLS;
+  }
+
+  static void InitializeExecCPU(GuestProcess& Process, FEXCore::Core::CPUState& State, bool Is32 = false) {
+    Process.LDT.reset();
+    State.cs_idx = Is32 ? Compat32::SelectorUser32Code : Compat32::SelectorUser64Code;
+    State.ss_idx = State.ds_idx = State.es_idx = Compat32::SelectorUserData;
   }
 
   // The one description of the console CPU every FEX context gets (exec, fork, spawn). The ID registers are not readable
@@ -6033,9 +6624,13 @@ private:
   static FEXCore::HostFeatures ConsoleHostFeatures() {
     FEXCore::HostFeatures Features {};
     Features.ProcessFeatures.Is64BitMode = true;
+    // The guest sees Linux: FEXCore then treats `int 0x80` as a syscall (i386 table, also from 64-bit code), emulates the
+    // x86-64 vsyscall page, and runs rdtscp/rdpid (their processor number comes from svcGetCurrentProcessorNumber).
+    Features.ProcessFeatures.HostType = FEXCore::HostFeatures::HostTypeEnum::Linux;
     // CTR_EL0.DminLine (log2 of 4-byte words): 64-byte lines on the console (PerfProbe cpu.ctr_el0 = 0x9444c004).
     Features.DCacheLineLog2 = 4;
     Features.SupportsAtomics = true;
+    Features.SupportsAVXInst = true;
     Features.SupportsRCPC = true;
     Features.SupportsTSOImm9 = true;
     Features.SupportsCRC = true;
@@ -6309,21 +6904,22 @@ private:
     uint64_t Stack {};
     uint64_t TLS {};
     uint32_t ExitSignal {SigChld};
+    bool CompatTLS {};
   };
   std::optional<ForkRequest> PendingFork;
   GuestThread* PendingForkBy {}; // the slot whose clone is pending: its host loop completes it, with the lock held all along
 
-  int64_t CloneGuest(CoreFrame* Frame, uint64_t Flags, uint64_t Stack, uint64_t ParentTid, uint64_t ChildTid, uint64_t TLS) {
+  int64_t CloneGuest(CoreFrame* Frame, uint64_t Flags, uint64_t Stack, uint64_t ParentTid, uint64_t ChildTid, uint64_t TLS, bool Compat) {
     if ((Flags & ClonePidfd) && (Flags & CloneThread_)) return Invalid;
     if (Flags & CloneThread_) {
       if (!(Flags & CloneSighand)) return Invalid;
-      return CloneThread(Frame, Flags, Stack, ParentTid, ChildTid, TLS);
+      return CloneThread(Frame, Flags, Stack, ParentTid, ChildTid, TLS, Compat);
     }
     // clone(2) passes the pidfd slot in parent_tid; it excludes PARENT_SETTID
     // and CLONE_DETACHED.
     if ((Flags & ClonePidfd) && (Flags & (CloneParentSettid | CloneDetached))) return Invalid;
     return RequestClone({Flags & ~0xffULL, ChildTid, ParentTid, Flags & ClonePidfd ? ParentTid : 0, Stack, TLS,
-                         static_cast<uint32_t>(Flags & 0xff)});
+                         static_cast<uint32_t>(Flags & 0xff), Compat});
   }
 
   // struct clone_args, CLONE_ARGS_SIZE_VER2.
@@ -6332,7 +6928,7 @@ private:
   };
   static_assert(sizeof(CloneArgs) == 88);
 
-  int64_t Clone3(CoreFrame* Frame, uint64_t Address, uint64_t Size) {
+  int64_t Clone3(CoreFrame* Frame, uint64_t Address, uint64_t Size, bool Compat) {
     if (Size < 64) return Invalid;
     if (Size > 4096) return -7; // E2BIG
     CloneArgs Args {};
@@ -6358,10 +6954,10 @@ private:
     if ((Args.Flags & ClonePidfd) && (Args.Flags & CloneThread_)) return Invalid;
     if (Args.Flags & CloneThread_) {
       if (!(Args.Flags & CloneSighand)) return Invalid;
-      return CloneThread(Frame, Args.Flags, Top, Args.ParentTid, Args.ChildTid, Args.TLS);
+      return CloneThread(Frame, Args.Flags, Top, Args.ParentTid, Args.ChildTid, Args.TLS, Compat);
     }
     return RequestClone({Args.Flags, Args.ChildTid, Args.ParentTid, Args.Flags & ClonePidfd ? Args.Pidfd : 0, Top, Args.TLS,
-                         static_cast<uint32_t>(Args.ExitSignal)});
+                         static_cast<uint32_t>(Args.ExitSignal), Compat});
   }
 
   // Linux copy_process checks for a process clone. Processes cannot share
@@ -6399,7 +6995,7 @@ private:
     if ((Flags & CloneParentSettid) && Available(Request.ParentTid, PF_W) < sizeof(uint32_t)) return Fault;
     if ((Flags & (CloneChildSettid | CloneChildCleartid)) && Available(Request.ChildTid, PF_W) < sizeof(uint32_t)) return Fault;
     if ((Flags & ClonePidfd) && Available(Request.PidfdAddress, PF_W) < sizeof(int32_t)) return Fault;
-    if ((Flags & CloneSettls) && !IsGuestUserRange(Request.TLS, 1)) return -1;
+    if ((Flags & CloneSettls) && !Request.CompatTLS && !IsGuestUserRange(Request.TLS, 1)) return -1;
     if (NprocExceeded()) return -11;
     // Reaped entries linger until their retirement finishes; they hold no slot.
     if (static_cast<size_t>(std::count_if(Processes.begin(), Processes.end(), [](const auto& Item) { return !Item.second.Reaped; })) >=
@@ -6433,6 +7029,22 @@ private:
   int64_t ForkGuest(CoreFrame* Frame, const ForkRequest& Request) {
     const auto Flags = Request.Flags, ChildTid = Request.ChildTid;
     constexpr uint64_t ChildSetTid = CloneChildSettid, ChildClearTid = CloneChildCleartid;
+    auto ChildTLS = CopyTLS();
+    std::unique_ptr<SegmentTable> ChildLDT;
+    if (Task->LDT) {
+      ChildLDT.reset(new (std::nothrow) SegmentTable(*Task->LDT));
+      if (!ChildLDT) return -12;
+    }
+    FEXCore::Core::CPUState State {};
+    std::memcpy(&State, &Frame->State, sizeof(State));
+    if (Flags & CloneSettls) {
+      if (Request.CompatTLS) {
+        if (const auto Error = InstallCompatTLS(Request.TLS, ChildTLS.data(), State, false)) return Error;
+      } else {
+        State.fs_idx = 0;
+        State.fs_cached = Request.TLS;
+      }
+    }
     std::optional<GuestAddressSpace> Independent;
     // M8 Perf 5 diagnostic, Detailed logging: where a fork's time goes (0.20.59: fork + _exit + wait 16 ms).
     const auto ForkStart = armGetSystemTick();
@@ -6499,7 +7111,8 @@ private:
     // Segments stay attached in the child. The undo list is shared only under CLONE_SYSVSEM.
     Child.ShmAttached = Task->ShmAttached;
     if (Flags & 0x40000) Child.SemUndo = Task->SemUndo;
-    Child.GDT = Task->GDT;
+    Child.LDT = std::move(ChildLDT);
+    Child.Is32Bit = Task->Is32Bit;
     if (Independent) Child.ForkView->Resident = PID;
     else Child.ForkView = Task->ForkView; // Resident stays the parent until the first swap to the child
     Child.IndependentFork = Task->IndependentFork;
@@ -6526,19 +7139,14 @@ private:
     Child.ExecutableInode = Task->ExecutableInode;
     Child.ExecutablePath = Task->ExecutablePath;
     if (Task->Image) Child.InheritedImages.push_back(Task->Image);
-    FEXCore::Core::CPUState State {};
-    std::memcpy(&State, &Frame->State, sizeof(State));
-    State.segment_arrays[FEXCore::Core::CPUState::SEGMENT_ARRAY_INDEX_GDT] = Child.GDT.data();
-    State.segment_arrays[FEXCore::Core::CPUState::SEGMENT_ARRAY_INDEX_LDT] = Child.GDT.data();
     State.rip += 2;
     State.gregs[FEXCore::X86State::REG_RAX] = 0;
     if (Request.Stack) State.gregs[FEXCore::X86State::REG_RSP] = Request.Stack;
-    if (Flags & CloneSettls) State.fs_cached = Request.TLS;
     ProcessCheckpoint("Fork request, creating child FEX context");
     const auto ForkContextStart = armGetSystemTick();
     const bool ContextReady = InitializeProcessContext(Child, Task->CheckedMemory);
     const auto ForkThreadStart = armGetSystemTick();
-    if (!ContextReady || !AddThread(*Child.Context, State, PID, Flags & ChildClearTid ? ChildTid : 0, PID)) {
+    if (!ContextReady || !AddThread(*Child.Context, State, PID, Flags & ChildClearTid ? ChildTid : 0, PID, nullptr, ChildTLS)) {
       ChildNs.Pid->Release(PID);
       Processes.erase(PID);
       return -11;
@@ -6581,11 +7189,17 @@ private:
 
   // struct rusage: only ru_utime is measured (guest CPU time); the
   // runtime has no system time, page faults or context switches.
-  int64_t CopyUsage(uint64_t Address, uint64_t Ticks) {
+  int64_t CopyUsage(uint64_t Address, uint64_t Ticks, bool Narrow = false) {
     std::array<uint64_t, 18> Usage {};
     const auto Microseconds = TicksToMicroseconds(Ticks);
     Usage[0] = Microseconds / 1'000'000;
     Usage[1] = Microseconds % 1'000'000;
+    if (Narrow) {
+      if (!Compat32::FitsSigned32(Usage[0])) return -75;
+      Compat32::Rusage32 Small {};
+      std::copy(Usage.begin(), Usage.end(), Small.Fields);
+      return CopyOut(Address, Small);
+    }
     return CopyOut(Address, Usage);
   }
 
@@ -6639,11 +7253,11 @@ private:
     return WaitForIO();
   }
 
-  int64_t Wait4(uint64_t PID, uint64_t Status, uint64_t Options, uint64_t Usage) {
+  int64_t Wait4(uint64_t PID, uint64_t Status, uint64_t Options, uint64_t Usage, bool Narrow = false) {
     if (const auto Error = ValidateWait4Options(Options)) return Error;
     if (static_cast<int32_t>(PID) == INT32_MIN) return -3;
     if (Status && Available(Status, PF_W) < 4) return Fault;
-    if (Usage && Available(Usage, PF_W) < 144) return Fault;
+    if (Usage && Available(Usage, PF_W) < (Narrow ? sizeof(Compat32::Rusage32) : 144)) return Fault;
     // wait4 always reports exited children.
     auto Selector = SelectorFromWait4(static_cast<int32_t>(PID), Task->Group);
     // A pid or group number names a process of the caller's PID namespace (the caller's own group is global).
@@ -6654,13 +7268,15 @@ private:
     if (const auto* Error = std::get_if<int64_t>(&Result)) return *Error;
     const auto& Report = std::get<WaitReport>(Result);
     if (Status) CopyOut(Status, Report.Status);
-    if (Usage) CopyUsage(Usage, Report.Ticks);
+    if (Usage) {
+      if (const auto Error = CopyUsage(Usage, Report.Ticks, Narrow)) return Error;
+    }
     return PidOut(Report.PID);
   }
 
   // waitid writes si_signo, si_errno, si_code, si_pid, si_uid and si_status.
   static constexpr size_t WaitIdInfoBytes = offsetof(SigInfo, Child) + 12;
-  int64_t WaitId(uint64_t Type, uint64_t ID, uint64_t InfoAddress, uint64_t Options, uint64_t Usage) {
+  int64_t WaitId(uint64_t Type, uint64_t ID, uint64_t InfoAddress, uint64_t Options, uint64_t Usage, bool Narrow = false) {
     if (const auto Error = ValidateWaitIdOptions(Options)) return Error;
     WaitSelector Selector {};
     switch (Type) {
@@ -6682,13 +7298,14 @@ private:
     default: return Invalid;
     }
     if (InfoAddress && Available(InfoAddress, PF_W) < sizeof(SigInfo)) return Fault;
-    if (Usage && Available(Usage, PF_W) < 144) return Fault;
+    if (Usage && Available(Usage, PF_W) < (Narrow ? sizeof(Compat32::Rusage32) : 144)) return Fault;
     const auto Result = WaitGeneric(Selector, Options, true);
     if (const auto* Error = std::get_if<int64_t>(&Result)) {
       // WNOHANG with nothing to report clears the reported fields.
       if (*Error == 0 && InfoAddress) {
         const std::array<uint8_t, WaitIdInfoBytes> Zero {};
-        if (!CopyOutBytes(InfoAddress, Zero.data(), Zero.size())) return Fault;
+        if (Narrow ? CopyOut(InfoAddress, Compat32::SigInfo32 {}) :
+                     !CopyOutBytes(InfoAddress, Zero.data(), Zero.size())) return Fault;
       }
       return *Error;
     }
@@ -6696,9 +7313,13 @@ private:
     if (InfoAddress) {
       SigInfo Info = MakeSigInfo(SigChld, Report.Code, PidOut(Report.PID), UidOut(Report.Uid));
       Info.Child.Status = Report.Value;
-      CopyOutBytes(InfoAddress, &Info, WaitIdInfoBytes);
+      if (Narrow) {
+        if (CopyOut(InfoAddress, CompatSignalInfo(Info))) return Fault;
+      } else if (!CopyOutBytes(InfoAddress, &Info, WaitIdInfoBytes)) return Fault;
     }
-    if (Usage) CopyUsage(Usage, Report.Ticks);
+    if (Usage) {
+      if (const auto Error = CopyUsage(Usage, Report.Ticks, Narrow)) return Error;
+    }
     return 0;
   }
 
@@ -6986,7 +7607,7 @@ private:
 
   // Flags: PIDFD_SIGNAL_THREAD 1, PIDFD_SIGNAL_THREAD_GROUP 2,
   // PIDFD_SIGNAL_PROCESS_GROUP 4; at most one.
-  int64_t PidfdSendSignal(uint64_t FD, uint64_t Signal, uint64_t InfoAddress, uint64_t Flags) {
+  int64_t PidfdSendSignal(uint64_t FD, uint64_t Signal, uint64_t InfoAddress, uint64_t Flags, bool Compat) {
     if ((Flags & ~uint64_t {7}) || std::popcount(Flags) > 1) return Invalid;
     const auto* File = GetFile(FD);
     if (!File) return BadFile;
@@ -6995,8 +7616,7 @@ private:
     if (!Target) return -3;
     SigInfo Info = MakeSigInfo(Signal, SiUser, Task->PID, Task->Creds.Uid[0]);
     if (InfoAddress) {
-      if (Available(InfoAddress, PF_R) < sizeof(Info)) return Fault;
-      if (!CopyIn(InfoAddress, &Info, sizeof(Info))) return Fault;
+      if (!ReadSignalInfo(InfoAddress, Info, Compat)) return Fault;
       if (static_cast<uint32_t>(Info.Signo) != Signal) return Invalid;
       if (Target != Task && (Info.Code >= 0 || Info.Code == SiTkill)) return -1;
     }
@@ -7031,7 +7651,7 @@ private:
     return New;
   }
 
-  int64_t ResourceUsage(uint64_t Who, uint64_t Address) {
+  int64_t ResourceUsage(uint64_t Who, uint64_t Address, bool Narrow = false) {
     uint64_t Ticks {};
     switch (static_cast<int32_t>(Who)) {
     case 0: Ticks = ProcessTicks(*Task); break;  // RUSAGE_SELF
@@ -7039,15 +7659,18 @@ private:
     case 1: Ticks = ThreadTicks(*Current); break; // RUSAGE_THREAD
     default: return Invalid;
     }
-    return CopyUsage(Address, Ticks) ? Fault : 0;
+    return CopyUsage(Address, Ticks, Narrow);
   }
 
   // times(2): clock ticks at USER_HZ 100; the result counts ticks since boot.
-  int64_t ProcessTimes(uint64_t Address) {
+  int64_t ProcessTimes(uint64_t Address, bool Narrow = false) {
     const auto Ticks = [](uint64_t CpuTicks) { return static_cast<int64_t>(armTicksToNs(CpuTicks) / 10'000'000); };
     const int64_t Times[4] {Ticks(ProcessTicks(*Task)), 0, Ticks(Task->ChildTicks), 0};
-    if (Address && CopyOut(Address, Times)) return Fault;
-    return static_cast<int64_t>(MonotonicNs() / 10'000'000);
+    if (Address) {
+      if (const auto Error = WriteSignedWords(Address, Narrow, Times[0], Times[1], Times[2], Times[3])) return Error;
+    }
+    const auto Elapsed = static_cast<int64_t>(MonotonicNs() / 10'000'000);
+    return Narrow ? static_cast<int32_t>(Elapsed) : Elapsed;
   }
 
   // personality(2): the value is stored and reported; ADDR_NO_RANDOMIZE and
@@ -7104,15 +7727,16 @@ private:
     return Result ? Result : Error;
   }
 
-  int64_t CopyExecVector(uint64_t Address, std::vector<std::string>& Strings, size_t& Budget) {
+  int64_t CopyExecVector(uint64_t Address, std::vector<std::string>& Strings, size_t& Budget, bool Compat) {
     if (!Address) return 0;
-    for (uint64_t Slot = Address;; Slot += sizeof(uint64_t)) {
+    const size_t PointerBytes = Compat ? sizeof(uint32_t) : sizeof(uint64_t);
+    for (uint64_t Slot = Address;; Slot += PointerBytes) {
       uint64_t StringAddress {};
-      if (!CopyIn(Slot, &StringAddress, sizeof(StringAddress))) return Fault;
+      if (!CopyIn(Slot, &StringAddress, PointerBytes)) return Fault;
       if (!StringAddress) return 0;
       const auto Text = GuestString(StringAddress, 32 * 4096, -7); // MAX_ARG_STRLEN
       if (!Text) return Text.Error;
-      const size_t Bytes = Text->size() + 1 + sizeof(uint64_t);
+      const size_t Bytes = Text->size() + 1 + PointerBytes;
       if (Bytes > Budget) return -7;
       Budget -= Bytes;
       Strings.emplace_back(*Text);
@@ -7120,7 +7744,7 @@ private:
   }
 
   // execve and execveat (AT_EMPTY_PATH 0x1000, AT_SYMLINK_NOFOLLOW 0x100).
-  int64_t ExecGuest(uint64_t Directory, uint64_t PathAddress, uint64_t Argv, uint64_t Envp, uint64_t Flags) {
+  int64_t ExecGuest(uint64_t Directory, uint64_t PathAddress, uint64_t Argv, uint64_t Envp, uint64_t Flags, bool Compat) {
     const auto ExecRequested = armGetSystemTick();
     if (Flags & ~uint64_t {0x1100}) return Invalid;
     const auto Text = GuestString(PathAddress);
@@ -7151,8 +7775,8 @@ private:
     // The initial stack has fixed backing. Use Linux's quarter-stack
     // budget and 128 KiB floor, bounded by that backing.
     size_t Budget = std::clamp<uint64_t>(Task->Limits[ResourceStack][0] / 4, 128 * 1024, MainStackSize / 4);
-    if (const auto Result = CopyExecVector(Argv, Request.Arguments, Budget); Result < 0) return Result;
-    if (const auto Result = CopyExecVector(Envp, Request.Environment, Budget); Result < 0) return Result;
+    if (const auto Result = CopyExecVector(Argv, Request.Arguments, Budget, Compat); Result < 0) return Result;
+    if (const auto Result = CopyExecVector(Envp, Request.Environment, Budget, Compat); Result < 0) return Result;
 
     // binfmt_script: a "#!" file runs its interpreter, which may itself be a
     // script, up to ScriptMaxRewrites times.
@@ -7219,7 +7843,8 @@ private:
     // the caller and its sibling threads retain their current address space.
     GuestAddressSpace Memory;
     if (!InstallExecMappings(Memory, Request)) return -12;
-    const auto Stack = Memory.Allocate(MainStackSize, PF_R | PF_W);
+    const auto Stack = Request.Program.Is32 ? Memory.AllocateBelow(MainStackSize, PF_R | PF_W, false, Switch2Guest::CompatTaskSize) :
+                                              Memory.Allocate(MainStackSize, PF_R | PF_W);
     if (!Stack) return -12;
     Task->PendingExec = PendingExecutable {std::move(Request), std::move(Memory), Stack, ExecRequested, armGetSystemTick()};
     Task->ExecBy = Current;
@@ -7290,7 +7915,8 @@ private:
     ResetSlotKeepHost(*Self);
     Current = nullptr;
     SuspendPipePages(*Task, 0, UINT64_MAX, true);
-    InitializeExecCPU(*Task, State);
+    Task->Is32Bit = Task->PendingExec->Image.Program.Is32; // the mode follows the ELF class of the new program
+    InitializeExecCPU(*Task, State, Task->Is32Bit);
     FlushViewsMappedBy(Task->Memory);
     auto Candidate = std::move(*Task->PendingExec);
     Task->Memory = std::move(Candidate.Memory);
@@ -7314,6 +7940,9 @@ private:
     }
     Task->PendingExec.reset();
     Task->ExecBy = nullptr;
+    // Current is null here (the old core is gone); this host thread's slot becomes the new image's main thread. Its signal
+    // frames belong to the old image, and execve resets the alternate signal stack, as Linux does.
+    Self->AltStack = {0, 2, 0};
     Task->InheritedImages.clear();
     for (size_t FD = 0; FD < Descriptors().Files.size(); ++FD) {
       if (Descriptors().Flags[FD]) CloseGuest(FD);
@@ -7336,7 +7965,7 @@ private:
     ++Task->ExecGeneration;
     State.gregs[FEXCore::X86State::REG_RSP] =
       InitialStack(Candidate.Stack, Image.Path, Image.Arguments, Image.Environment, &Image.Program, Image.Interpreter.Base);
-    if (!AddThread(*Task->Context, State, PID, 0, PID, Self)) {
+    if (!State.gregs[FEXCore::X86State::REG_RSP] || !AddThread(*Task->Context, State, PID, 0, PID, Self)) {
       Self->Exited = true;
       return false;
     }
@@ -7816,17 +8445,19 @@ private:
     return {ToGuestTimeval(Left.IntervalNs), ToGuestTimeval(Left.ValueNs)};
   }
 
-  int64_t GetITimer(uint64_t Which, uint64_t Address) {
+  int64_t GetITimer(uint64_t Which, uint64_t Address, bool Narrow = false) {
     if (Which > 2) return Invalid;
-    return CopyOut(Address, ReadITimer(Which));
+    const auto Time = ReadITimer(Which);
+    return WriteSignedWords(Address, Narrow, Time.Interval.Seconds, Time.Interval.Microseconds, Time.Value.Seconds, Time.Value.Microseconds);
   }
 
   // setitimer: a null new value disarms the timer, as Linux 7.3 does.
-  int64_t SetITimer(uint64_t Which, uint64_t NewAddress, uint64_t OldAddress) {
+  int64_t SetITimer(uint64_t Which, uint64_t NewAddress, uint64_t OldAddress, bool Narrow = false) {
     GuestITimerval New {};
     if (NewAddress) {
-      if (Available(NewAddress, PF_R) < sizeof(New)) return Fault;
-      if (!CopyIn(NewAddress, &New, sizeof(New))) return Fault;
+      int64_t Words[4];
+      if (!ReadSignedWords(NewAddress, Words, Narrow)) return Fault;
+      New = {{Words[0], Words[1]}, {Words[2], Words[3]}};
     }
     if (Which > 2) return Invalid;
     auto Valid = [](const GuestTimeval& Time) {
@@ -7838,7 +8469,8 @@ private:
     const auto Value = Switch2Guest::FromTimeval(New.Value.Seconds, New.Value.Microseconds);
     if (Value) Timer.Arm(AddDeadline(ITimerNow(Which), Value), Switch2Guest::FromTimeval(New.Interval.Seconds, New.Interval.Microseconds));
     else Timer.Disarm();
-    return OldAddress ? CopyOut(OldAddress, Old) : 0;
+    return OldAddress ? WriteSignedWords(OldAddress, Narrow, Old.Interval.Seconds, Old.Interval.Microseconds,
+                                          Old.Value.Seconds, Old.Value.Microseconds) : 0;
   }
 
   int64_t AlarmGuest(uint32_t Seconds) {
@@ -7861,7 +8493,7 @@ private:
     return 0;
   }
 
-  int64_t TimerCreate(uint64_t ClockId, uint64_t EventAddress, uint64_t IdAddress) {
+  int64_t TimerCreate(uint64_t ClockId, uint64_t EventAddress, uint64_t IdAddress, bool Compat = false) {
     struct GuestSigevent {
       uint64_t Value;
       int32_t Signal, Notify, Tid;
@@ -7870,8 +8502,11 @@ private:
     static_assert(sizeof(GuestSigevent) == 64);
     GuestSigevent Event {};
     if (EventAddress) {
-      if (Available(EventAddress, PF_R) < sizeof(Event)) return Fault;
-      if (!CopyIn(EventAddress, &Event, sizeof(Event))) return Fault;
+      if (Compat) {
+        Compat32::Sigevent32 Small {};
+        if (!ReadStruct(EventAddress, Small)) return Fault;
+        Event = {Small.Value, Small.Signal, Small.Notify, Small.Tid, {}};
+      } else if (!ReadStruct(EventAddress, Event)) return Fault;
     }
     using Switch2Guest::ClockKind;
     const auto Clock = Switch2Guest::DecodeClock(static_cast<int32_t>(ClockId));
@@ -7937,11 +8572,11 @@ private:
     Timer.Arm(Absolute ? Value : AddDeadline(Now, Value), TimespecNs(New.Interval));
   }
 
-  int64_t TimerSetTime(uint64_t Id, uint64_t Flags, uint64_t NewAddress, uint64_t OldAddress) {
+  int64_t TimerSetTime(uint64_t Id, uint64_t Flags, uint64_t NewAddress, uint64_t OldAddress, bool Narrow = false) {
     if (!NewAddress) return Invalid;
-    GuestITimerspec New {};
-    if (Available(NewAddress, PF_R) < sizeof(New)) return Fault;
-    if (!CopyIn(NewAddress, &New, sizeof(New))) return Fault;
+    int64_t Words[4];
+    if (!ReadSignedWords(NewAddress, Words, Narrow)) return Fault;
+    const GuestITimerspec New {{Words[0], Words[1]}, {Words[2], Words[3]}};
     if (!ValidTimespec(New.Interval) || !ValidTimespec(New.Value)) return Invalid;
     auto* Timer = FindTimer(Id);
     if (!Timer) return Invalid;
@@ -7949,13 +8584,14 @@ private:
     // A signal queued by the previous arming is stale and never delivered.
     ++Timer->Sequence;
     ArmTimer(Timer->Clock, Timer->Timer, New, Flags & TimerAbsolute);
-    return OldAddress ? CopyOut(OldAddress, Old) : 0;
+    return OldAddress ? WriteSignedWords(OldAddress, Narrow, Old.Interval.Seconds, Old.Interval.Nanoseconds, Old.Value.Seconds, Old.Value.Nanoseconds) : 0;
   }
 
-  int64_t TimerGetTime(uint64_t Id, uint64_t Address) {
+  int64_t TimerGetTime(uint64_t Id, uint64_t Address, bool Narrow = false) {
     const auto* Timer = FindTimer(Id);
     if (!Timer) return Invalid;
-    return CopyOut(Address, TimerValue(Timer->Clock, Timer->Timer));
+    const auto Time = TimerValue(Timer->Clock, Timer->Timer);
+    return WriteSignedWords(Address, Narrow, Time.Interval.Seconds, Time.Interval.Nanoseconds, Time.Value.Seconds, Time.Value.Nanoseconds);
   }
 
   int64_t TimerGetOverrun(uint64_t Id) {
@@ -8018,11 +8654,11 @@ private:
     return 0;
   }
 
-  int64_t TimerFdSetTime(uint64_t FD, uint64_t Flags, uint64_t NewAddress, uint64_t OldAddress) {
+  int64_t TimerFdSetTime(uint64_t FD, uint64_t Flags, uint64_t NewAddress, uint64_t OldAddress, bool Narrow = false) {
     constexpr uint64_t CancelOnSet = 2;
-    GuestITimerspec New {};
-    if (Available(NewAddress, PF_R) < sizeof(New)) return Fault;
-    if (!CopyIn(NewAddress, &New, sizeof(New))) return Fault;
+    int64_t Words[4];
+    if (!ReadSignedWords(NewAddress, Words, Narrow)) return Fault;
+    const GuestITimerspec New {{Words[0], Words[1]}, {Words[2], Words[3]}};
     if ((Flags & ~(TimerAbsolute | CancelOnSet)) || !ValidTimespec(New.Interval) || !ValidTimespec(New.Value)) return Invalid;
     TimerFdState* State {};
     if (const auto Error = TimerFdOf(FD, State)) return Error;
@@ -8035,13 +8671,14 @@ private:
     ++State->Changes;
     ArmTimer(State->Clock, State->Timer, New, Flags & TimerAbsolute);
     ++IOEpoch;
-    return OldAddress ? CopyOut(OldAddress, Old) : 0;
+    return OldAddress ? WriteSignedWords(OldAddress, Narrow, Old.Interval.Seconds, Old.Interval.Nanoseconds, Old.Value.Seconds, Old.Value.Nanoseconds) : 0;
   }
 
-  int64_t TimerFdGetTime(uint64_t FD, uint64_t Address) {
+  int64_t TimerFdGetTime(uint64_t FD, uint64_t Address, bool Narrow = false) {
     TimerFdState* State {};
     if (const auto Error = TimerFdOf(FD, State)) return Error;
-    return CopyOut(Address, TimerValue(State->Clock, State->Timer));
+    const auto Time = TimerValue(State->Clock, State->Timer);
+    return WriteSignedWords(Address, Narrow, Time.Interval.Seconds, Time.Interval.Nanoseconds, Time.Value.Seconds, Time.Value.Nanoseconds);
   }
 
   int64_t ReadTimerFd(OpenFile& File, char* Buffer, uint64_t Count) {
@@ -8755,7 +9392,41 @@ private:
   // TooLong (ENAMETOOLONG for paths).
   // The path argument of a failed path system call for the detailed log (" path=..."), with the PID namespace
   // view for /proc paths and the source, type and flags for mount.
-  std::string FailedPathDetail(uint64_t Number, const decltype(CoreFrame::State.gregs)& Registers) const {
+  // The arguments of a failed socket call for the detailed log: the native call an i386 socketcall became, and the
+  // family, type and protocol of socket, the level and option of setsockopt and getsockopt, and the address family of
+  // connect, bind and sendto.
+  std::string FailedSocketDetail(bool FromSocketcall, uint64_t Number, const uint64_t (&Arguments)[6]) const {
+    char Text[96] {};
+    const auto U = [](uint64_t Value) { return static_cast<unsigned long long>(Value); };
+    switch (Number) {
+    case 41: case 53:
+      std::snprintf(Text, sizeof(Text), " domain=%llu type=%#llx protocol=%llu", U(Arguments[0]), U(Arguments[1]), U(Arguments[2]));
+      break;
+    case 54: case 55:
+      std::snprintf(Text, sizeof(Text), " fd=%llu level=%llu option=%llu", U(Arguments[0]), U(Arguments[1]), U(Arguments[2]));
+      break;
+    case 42: case 44: case 49: {
+      const auto AddressArgument = Number == 44 ? Arguments[4] : Arguments[1];
+      uint16_t Family {};
+      uint8_t Inet[8] {};
+      if (AddressArgument && CopyIn(AddressArgument, &Family, sizeof(Family)) && Family == 2 && CopyIn(AddressArgument, Inet, sizeof(Inet))) {
+        std::snprintf(Text, sizeof(Text), " fd=%llu family=2 address=%u.%u.%u.%u:%u", U(Arguments[0]), Inet[4], Inet[5], Inet[6], Inet[7],
+                      static_cast<unsigned>(Inet[2] << 8 | Inet[3]));
+      } else if (AddressArgument && CopyIn(AddressArgument, &Family, sizeof(Family))) {
+        std::snprintf(Text, sizeof(Text), " fd=%llu family=%u", U(Arguments[0]), Family);
+      } else {
+        std::snprintf(Text, sizeof(Text), " fd=%llu", U(Arguments[0]));
+      }
+      break;
+    }
+    default: break;
+    }
+    std::string Out;
+    if (FromSocketcall) Out = " (socketcall: syscall " + std::to_string(Number) + ")";
+    return Out + Text;
+  }
+
+  std::string FailedPathDetail(uint64_t Number, const uint64_t (&Arguments)[6]) const {
     int Index = -1;
     switch (Number) {
     case 2: case 4: case 6: case 21: case 83: case 84: case 87: case 89: case 90: case 92: case 133: case 155: case 161: case 166:
@@ -8764,15 +9435,14 @@ private:
       Index = 1; break;
     default: return {};
     }
-    static constexpr int ArgRegs[] = {FEXCore::X86State::REG_RDI, FEXCore::X86State::REG_RSI};
-    const auto Path = GuestString(Registers[ArgRegs[Index]]);
+    const auto Path = GuestString(Arguments[Index]);
     if (!Path) return " path=<unreadable>";
     std::string Out = " path=" + std::string(Path->substr(0, 200));
     if (Number == 165) {
-      const auto Source = GuestString(Registers[FEXCore::X86State::REG_RDI]);
-      const auto Type = GuestString(Registers[FEXCore::X86State::REG_RDX]);
+      const auto Source = GuestString(Arguments[0]);
+      const auto Type = GuestString(Arguments[2]);
       char Flags[32];
-      std::snprintf(Flags, sizeof(Flags), " flags=%#llx", static_cast<unsigned long long>(Registers[FEXCore::X86State::REG_R10]));
+      std::snprintf(Flags, sizeof(Flags), " flags=%#llx", static_cast<unsigned long long>(Arguments[3]));
       Out += " source=" + (Source ? std::string(Source->substr(0, 80)) : std::string("<null>"));
       Out += " type=" + (Type ? std::string(Type->substr(0, 32)) : std::string("<null>"));
       Out += Flags;
@@ -8868,7 +9538,8 @@ private:
   // The seccomp filter of the current thread, run at syscall entry. Returns the result that replaces the
   // syscall (ERRNO, TRACE and USER_NOTIF without a listener, TRAP), or nothing to run it. Kill actions end the
   // thread or process here.
-  std::optional<int64_t> SeccompGate(CoreFrame* Frame) {
+  // Compat is an i386 call (seccomp_data.arch = AUDIT_ARCH_I386, the number in eax, the arguments in ebx, ecx, edx, esi, edi, ebp).
+  std::optional<int64_t> SeccompGate(CoreFrame* Frame, bool Compat = false) {
     namespace Sc = Switch2Guest::Seccomp;
     using namespace FEXCore::X86State;
     auto& State = Current->Seccomp;
@@ -8876,21 +9547,31 @@ private:
     // A syscall that blocked runs again from its instruction: its filter has allowed it already.
     if (const auto Rip = std::exchange(Current->SeccompRetryRip, 0); Rip && Rip == Frame->State.rip) return std::nullopt;
     if (State.Mode == Sc::ModeDisabled) return std::nullopt;
-    const uint64_t Number = Registers[REG_RAX];
+    const uint64_t Number = Compat ? static_cast<uint32_t>(Registers[REG_RAX]) : Registers[REG_RAX];
     if (State.Mode == Sc::ModeStrict) {
-      if (Sc::StrictAllows(Number)) return std::nullopt;
+      if (Compat ? Compat32::StrictAllows(Number) : Sc::StrictAllows(Number)) return std::nullopt;
       SeccompKill(SigKill, false); // __secure_computing_strict: do_exit(SIGKILL)
     }
     Sc::Data Input {};
     Input.Nr = static_cast<int32_t>(Number);
-    Input.Arch = Sc::AuditArchX8664;
+    Input.Arch = Compat ? Compat32::AuditArchI386 : Sc::AuditArchX8664;
     Input.InstructionPointer = Frame->State.rip + 2; // after the syscall instruction
-    Input.Args[0] = Registers[REG_RDI];
-    Input.Args[1] = Registers[REG_RSI];
-    Input.Args[2] = Registers[REG_RDX];
-    Input.Args[3] = Registers[REG_R10];
-    Input.Args[4] = Registers[REG_R8];
-    Input.Args[5] = Registers[REG_R9];
+    if (Compat) {
+      // The registers' low halves, zero-extended (the kernel's compat syscall wrappers read them as unsigned int).
+      Input.Args[0] = static_cast<uint32_t>(Registers[REG_RBX]);
+      Input.Args[1] = static_cast<uint32_t>(Registers[REG_RCX]);
+      Input.Args[2] = static_cast<uint32_t>(Registers[REG_RDX]);
+      Input.Args[3] = static_cast<uint32_t>(Registers[REG_RSI]);
+      Input.Args[4] = static_cast<uint32_t>(Registers[REG_RDI]);
+      Input.Args[5] = static_cast<uint32_t>(Registers[REG_RBP]);
+    } else {
+      Input.Args[0] = Registers[REG_RDI];
+      Input.Args[1] = Registers[REG_RSI];
+      Input.Args[2] = Registers[REG_RDX];
+      Input.Args[3] = Registers[REG_R10];
+      Input.Args[4] = Registers[REG_R8];
+      Input.Args[5] = Registers[REG_R9];
+    }
     const auto Ret = Sc::Evaluate(State.Filters, Input).Ret;
     switch (static_cast<uint32_t>(Ret & Sc::RetActionFull)) {
     case Sc::RetAllow:
@@ -8963,12 +9644,13 @@ private:
     auto& State = Current->Seccomp;
     constexpr uint32_t Supported = Sc::FlagTsync | Sc::FlagLog | Sc::FlagSpecAllow | Sc::FlagTsyncEsrch;
     if (Flags & ~Supported) return Invalid;
-    // struct sock_fprog: u16 len, pad, pointer.
-    if (Available(Address, PF_R) < 16) return Fault;
+    // struct sock_fprog: u16 len, pad, pointer. An i386 caller's struct compat_sock_fprog has a 32-bit pointer at 4.
+    const bool Compat = InCompatCall();
+    if (Available(Address, PF_R) < (Compat ? 8u : 16u)) return Fault;
     uint16_t Length {};
     uint64_t Pointer {};
     if (!CopyIn(Address, &Length, sizeof(Length))) return Fault;
-    if (!CopyIn(Address + 8, &Pointer, sizeof(Pointer))) return Fault;
+    if (!CopyIn(Address + (Compat ? 4 : 8), &Pointer, Compat ? 4 : 8)) return Fault;
     if (!Length || Length > Sc::MaxProgram) return Invalid;
     if (!Task->NoNewPrivileges && !Task->Creds.OwnCapable(CapSysAdmin)) return -13; // EACCES
     if (Available(Pointer, PF_R) < Length * sizeof(Sc::Insn)) return Fault;
@@ -9080,17 +9762,22 @@ private:
     return Group == Task->Creds.Gid[Real ? 0 : 3] || std::binary_search(Extra.begin(), Extra.end(), Group);
   }
 
-  int64_t GuestGroups(bool Set, uint32_t Count, uint64_t Address) {
+  int64_t GuestGroups(bool Set, uint32_t Count, uint64_t Address, bool Narrow = false) {
     auto& Groups = Task->SupplementaryGroups;
     // may_setgroups: CAP_SETGID in the caller's namespace, and no "deny" or missing gid map there.
     if (Set && (!Task->Creds.OwnCapable(Switch2Guest::CapSetgid) || !Switch2Guest::Ns::MaySetgroups(*Task->Ns.User))) return -1;
     if (!Set && !Count) return Groups.size();
     if (Count > INT32_MAX || (Set ? Count > 65536 : Count < Groups.size())) return Invalid;
-    const size_t Bytes = sizeof(uint32_t) * (Set ? Count : Groups.size());
+    const size_t Word = Narrow ? sizeof(uint16_t) : sizeof(uint32_t);
+    const size_t Bytes = Word * (Set ? Count : Groups.size());
     if (Bytes && AccessiblePrefix(Address, Bytes, Set ? PF_R : PF_W) < Bytes) return Fault;
     if (Set) {
       std::vector<uint32_t> New(Count);
-      if (!CopyIn(Address, New.data(), Bytes)) return Fault;
+      if (Narrow) {
+        std::vector<uint16_t> Small(Count);
+        if (!CopyIn(Address, Small.data(), Bytes)) return Fault;
+        std::transform(Small.begin(), Small.end(), New.begin(), Compat32::WidenId);
+      } else if (!CopyIn(Address, New.data(), Bytes)) return Fault;
       if (std::ranges::find(New, UINT32_MAX) != New.end()) return Invalid;
       for (auto& Group : New) {
         const auto Kernel = KgidIn(Group);
@@ -9104,16 +9791,21 @@ private:
     if (Bytes) {
       for (size_t Index = 0; Index < Groups.size(); ++Index) {
         const uint32_t Value = GidOut(Groups[Index]);
-        if (CopyOut(Address + Index * sizeof(Value), Value)) return Fault;
+        const auto Slot = Address + Index * Word;
+        if (Narrow ? CopyOut(Slot, Compat32::NarrowId(Value)) : CopyOut(Slot, Value)) return Fault;
       }
     }
     return Groups.size();
   }
 
-  int64_t GetGuestIDs(bool Group, uint64_t Real, uint64_t Effective, uint64_t Saved) {
+  int64_t GetGuestIDs(bool Group, uint64_t Real, uint64_t Effective, uint64_t Saved, bool Narrow = false) {
     const auto& IDs = Group ? Task->Creds.Gid : Task->Creds.Uid;
     const auto Out = [&](uint32_t Id) { return Group ? GidOut(Id) : UidOut(Id); };
-    if (CopyOut(Real, Out(IDs[0])) || CopyOut(Effective, Out(IDs[1])) || CopyOut(Saved, Out(IDs[2]))) return Fault;
+    const auto Store = [&](uint64_t Address, uint32_t Id) {
+      const auto Value = Out(Id);
+      return Narrow ? CopyOut(Address, Compat32::NarrowId(Value)) : CopyOut(Address, Value);
+    };
+    if (Store(Real, IDs[0]) || Store(Effective, IDs[1]) || Store(Saved, IDs[2])) return Fault;
     return 0;
   }
 
@@ -9963,21 +10655,21 @@ private:
     return !(Requested & ~(User == 0 || User == AclUser || InGuestGroup(Gid, Real) ? 6u : 0u));
   }
 
-  int64_t ReadEvdev(OpenFile& File, void* Buffer, uint64_t Count) {
-    const auto Result = File.InputClient->Read(static_cast<uint8_t*>(Buffer), Count, File.Nonblocking());
+  int64_t ReadEvdev(OpenFile& File, void* Buffer, uint64_t Count, bool Compat = false) {
+    const auto Result = File.InputClient->Read(static_cast<uint8_t*>(Buffer), Count, File.Nonblocking(), Compat);
     return Result == Switch2Guest::Evdev::ReadWait ? WaitForIO() : Result;
   }
 
-  int64_t WriteEvdev(OpenFile& File, const void* Buffer, uint64_t Count) {
+  int64_t WriteEvdev(OpenFile& File, const void* Buffer, uint64_t Count, bool Compat = false) {
     auto& Node = *File.InputNode;
     const auto SendRumble = [&](const auto& Request) {
       Switch2Guest::InputFeed().PushRumble(Node.Pad, Request, Node.Connection.Generation);
     };
     return Switch2Guest::Evdev::Write(Node.Device, *File.InputClient, static_cast<const uint8_t*>(Buffer), Count,
-                                     SendRumble);
+                                     SendRumble, Compat);
   }
 
-  int64_t InputIoctl(OpenFile& File, uint32_t Command, uint64_t Argument) {
+  int64_t InputIoctl(OpenFile& File, uint32_t Command, uint64_t Argument, bool Compat) {
     using namespace Switch2Guest::Evdev;
     auto& Node = *File.InputNode;
     auto& Client = *File.InputClient;
@@ -9986,14 +10678,17 @@ private:
     // evdev_do_ioctl tests dev->absinfo before copying the new axis parameters from the caller.
     if (IsSetAbsIoctl(Command) && !TestBit(Node.Device.Ev, EV_ABS)) return Einval;
 
+    const bool Upload32 = Compat && Command == EVIOCSFF32;
+    const auto GuestSize = IocSize(Command);
+    if (Upload32) Command = EVIOCSFF;
     std::vector<uint8_t> Arg(IocSize(Command));
     // These three commands receive scalar values despite their _IOW encodings (evdev_do_ioctl).
     if (Command == EVIOCGRAB || Command == EVIOCREVOKE || Command == EVIOCRMFF) {
       const auto Value = Command == EVIOCRMFF ? static_cast<int32_t>(Argument) : int32_t {Argument != 0};
       std::memcpy(Arg.data(), &Value, sizeof(Value));
     } else if ((IocDir(Command) & IocWrite) || Command == EVIOCGMASK) {
-      if (AccessiblePrefix(Argument, Arg.size(), PF_R) < Arg.size()) return Fault;
-      if (!CopyIn(Argument, Arg.data(), Arg.size())) return Fault;
+      if (AccessiblePrefix(Argument, GuestSize, PF_R) < GuestSize) return Fault;
+      if (!CopyIn(Argument, Arg.data(), GuestSize)) return Fault;
     }
 
     InputMask Mask {};
@@ -10005,8 +10700,9 @@ private:
       const bool Get = Command == EVIOCGMASK;
       if (Mask.CodesSize && (Get || MaxCode)) {
         CodesSize = Mask.CodesSize;
-        if (!Get && CodesSize % sizeof(uint64_t)) return Invalid;
-        Mask.CodesSize = std::min<uint32_t>(CodesSize, ((MaxCode + 63) / 64) * 8);
+        const uint32_t Word = Compat ? 4 : 8;
+        if (!Get && CodesSize % Word) return Invalid;
+        Mask.CodesSize = std::min<uint32_t>(CodesSize, (MaxCode + Word * 8 - 1) / (Word * 8) * Word);
         const auto Size = Get ? CodesSize : Mask.CodesSize;
         if (AccessiblePrefix(Mask.CodesPtr, Size, Get ? PF_W : PF_R) < Size) return Fault;
         Codes.resize(Mask.CodesSize);
@@ -10023,7 +10719,7 @@ private:
 
     size_t Copy {};
     const auto Before = Client.Generation();
-    const auto Result = EvdevIoctl(Node.Device, Client, Command, Arg, &Copy, Codes);
+    const auto Result = EvdevIoctl(Node.Device, Client, Command, Arg, &Copy, Codes, Compat);
     if (Result < 0) return Result;
     if (Client.Generation() != Before) ++IOEpoch;
     if (Command == EVIOCREVOKE) File.StopInputEffects();
@@ -10550,7 +11246,17 @@ private:
     if (File == "comm") return std::string(P.Name[0] ? P.Name.data() : "fex-guest") + "\n";
     if (File == "cgroup") return "0::/\n";
     if (File == "environ") return std::string {}; // environ_read copies the original stack range at read time.
-    if (File == "auxv") return P.Exited ? std::string {} : std::string(reinterpret_cast<const char*>(P.Auxv.data()), P.Auxv.size() * 8);
+    if (File == "auxv") {
+      if (P.Exited) return std::string {};
+      if (!P.Is32Bit) return std::string(reinterpret_cast<const char*>(P.Auxv.data()), P.Auxv.size() * 8);
+      // An i386 process's vector has 4-byte words.
+      std::string Words;
+      for (const auto Word : P.Auxv) {
+        const auto Small = static_cast<uint32_t>(Word);
+        Words.append(reinterpret_cast<const char*>(&Small), sizeof(Small));
+      }
+      return Words;
+    }
     if (File == "limits") {
       uint64_t Limits[16][2];
       for (size_t I = 0; I < 16; ++I) {
@@ -11531,19 +12237,20 @@ private:
     return PathStat(FD, *Name, Info, nullptr, !(Flags & 0x100));
   }
 
-  int64_t UpdateFileTimes(uint64_t FD, uint64_t Address, uint64_t Values, uint32_t Flags, TimeInput Format) {
+  int64_t UpdateFileTimes(uint64_t FD, uint64_t Address, uint64_t Values, uint32_t Flags, TimeInput Format, bool Narrow = false) {
     constexpr int64_t Now = 0x3fffffff, Omit = 0x3ffffffe;
     FileTimestamp Times[2] {{0, Now}, {0, Now}};
     if (Values) {
       if (Format == TimeInput::Seconds) {
         int64_t Seconds[2];
-        if (AccessiblePrefix(Values, sizeof(Seconds), PF_R) != sizeof(Seconds)) return Fault;
-        if (!CopyIn(Values, Seconds, sizeof(Seconds))) return Fault;
+        if (!ReadSignedWords(Values, Seconds, Narrow)) return Fault;
         Times[0] = {Seconds[0], 0};
         Times[1] = {Seconds[1], 0};
       } else {
-        if (AccessiblePrefix(Values, sizeof(Times), PF_R) != sizeof(Times)) return Fault;
-        if (!CopyIn(Values, Times, sizeof(Times))) return Fault;
+        int64_t Words[4];
+        if (!ReadSignedWords(Values, Words, Narrow)) return Fault;
+        Times[0] = {Words[0], Words[1]};
+        Times[1] = {Words[2], Words[3]};
         for (auto& Stamp : Times) {
           if (Format == TimeInput::Microseconds) {
             if (Stamp.Nanoseconds < 0 || Stamp.Nanoseconds >= 1'000'000) return Invalid;
@@ -11620,7 +12327,7 @@ private:
     return CopyOut(Output, Out);
   }
 
-  int64_t ReadDirents(uint64_t FD, uint64_t Output, uint64_t Count, bool Is64BitRecord) {
+  int64_t ReadDirents(uint64_t FD, uint64_t Output, uint64_t Count, bool Is64BitRecord, bool Narrow = false, bool Old = false) {
     auto* File = GetFile(FD);
     if (!File || File->PathOnly()) return BadFile;
     if (!File->Directory) return -20;
@@ -11737,9 +12444,12 @@ private:
       const auto& Entry = Entries[File->Offset];
       // Both LP64 records have two 64-bit words and a 16-bit length.
       // getdents64 puts d_type before the name. getdents puts it last.
-      constexpr size_t FixedHeaderSize = 18;
+      const size_t FixedHeaderSize = Narrow ? sizeof(Compat32::Dirent32) : 18;
       const size_t NameOffset = FixedHeaderSize + (Is64BitRecord ? 1 : 0);
-      const uint16_t Length = (FixedHeaderSize + Entry.Name.size() + 2 + 7) & ~7;
+      const size_t Alignment = Narrow ? 4 : 8;
+      const uint16_t Length = Old ? FixedHeaderSize + Entry.Name.size() + 1 :
+        (FixedHeaderSize + Entry.Name.size() + 2 + Alignment - 1) & ~(Alignment - 1);
+      if (Old) Count = Length; // old_readdir ignores its count argument and returns one record.
       if (Length > Count - Used) {
         if (!Used) return Invalid;
         break;
@@ -11760,6 +12470,26 @@ private:
       const auto Inode = Entry.Inode ? Entry.Inode :
                          ShmEntry && ShmFiles.contains(*ShmEntry) ? ShmFiles.find(*ShmEntry)->second.Inode :
                          VirtualMount(Path) ? VirtualInode(std::string_view(Path).substr(RootPath.size())) : SdInode(Path);
+      if (Narrow) {
+        if (Inode > UINT32_MAX || static_cast<uint64_t>(File->Offset) + !Old > UINT32_MAX) {
+          if (!Used) return -75;
+          break;
+        }
+        const Compat32::Dirent32 Header {static_cast<uint32_t>(Inode), static_cast<uint32_t>(File->Offset + !Old),
+                                       Old ? static_cast<uint16_t>(Entry.Name.size()) : Length};
+        std::vector<char> Record(Length, 0);
+        std::memcpy(Record.data(), &Header, sizeof(Header));
+        std::memcpy(Record.data() + NameOffset, Entry.Name.c_str(), Entry.Name.size() + 1);
+        if (!Old) Record.back() = Entry.SpecialType ? Entry.SpecialType : Entry.IsDirectory ? 4 : Entry.IsSymlink ? 10 : 8;
+        if (!CopyOutBytes(Output + Used, Record.data(), Record.size())) {
+          if (!Used) return Fault;
+          break;
+        }
+        ++File->Offset;
+        Used += Length;
+        if (Old) break;
+        continue;
+      }
       auto* EntryBytes = Task->CheckedMemory
         ? reinterpret_cast<char*>(Task->Memory.Borrow(Output + Used, Length, PF_W))
         : reinterpret_cast<char*>(Output + Used);
@@ -11777,9 +12507,11 @@ private:
       Used += Length;
     }
     if (Used && !(File->StatusFlags & NoAtimeFlag)) MarkInodeAccessed(File->Inode);
-    return Used;
+    return Old ? (Used != 0) : Used;
   }
 
+  // An i386 lseek (compat_sys_lseek) shares this path: on an x86-64 kernel ksys_lseek computes in a 64-bit off_t, so a
+  // position at or above 2 GiB is not EOVERFLOW; the caller sees its low 32 bits, as on Linux.
   int64_t SeekGuest(uint64_t FD, int64_t Offset, uint64_t Origin) {
     auto* File = GetFile(FD);
     if (!File || File->PathOnly()) return BadFile;
@@ -13623,7 +14355,7 @@ private:
     return false;
   }
 
-  int64_t FileRecordLock(uint64_t FD, uint64_t Command, uint64_t Address) {
+  int64_t FileRecordLock(uint64_t FD, uint64_t Command, uint64_t Address, bool Compat, bool Wide) {
     Current->PendingRecordLock.reset();
     struct LinuxFlock {
       int16_t Type, Whence;
@@ -13636,8 +14368,15 @@ private:
     const bool OFD = Command >= 36;
     const bool Query = Command == 5 || Command == 36;
     const bool Blocking = Command == 7 || Command == 38;
-    if (AccessiblePrefix(Address, sizeof(Request), PF_R) != sizeof(Request)) return Fault;
-    if (!CopyIn(Address, &Request, sizeof(Request))) return Fault;
+    if (Compat) {
+      const auto Read = [&]<typename Layout>() {
+        Layout Small {};
+        if (!ReadStruct(Address, Small)) return false;
+        Request = {Small.Type, Small.Whence, 0, Small.Start, Small.Length, Small.PID, 0};
+        return true;
+      };
+      if (!(Wide ? Read.template operator()<Compat32::Flock64>() : Read.template operator()<Compat32::Flock32>())) return Fault;
+    } else if (!ReadStruct(Address, Request)) return Fault;
     if (Request.Type < ReadLock || Request.Type > Unlock ||
         (Query && Request.Type == Unlock) || (OFD && Request.PID)) return Invalid;
 
@@ -13685,6 +14424,12 @@ private:
         Request.PID = Conflict->PID;
       }
       if (Locks.empty()) RecordLocks.erase(File.Inode);
+      if (Compat) {
+        if (Wide) return CopyOut(Address, Compat32::Flock64 {Request.Type, Request.Whence, Request.Start, Request.Length, Request.PID});
+        if (!Compat32::FitsSigned32(Request.Start, Request.Length)) return -75;
+        return CopyOut(Address, Compat32::Flock32 {Request.Type, Request.Whence,
+                                                   static_cast<int32_t>(Request.Start), static_cast<int32_t>(Request.Length), Request.PID});
+      }
       if (AccessiblePrefix(Address, sizeof(Request), PF_W) != sizeof(Request)) return Fault;
       CopyOutBytes(Address, &Request, sizeof(Request));
       return 0;
@@ -13753,7 +14498,7 @@ private:
     return Capacity;
   }
 
-  int64_t FileControl(uint32_t FD, uint32_t Command, uint64_t Arg) {
+  int64_t FileControl(uint32_t FD, uint32_t Command, uint64_t Arg, bool Compat = false, bool Fcntl64 = false) {
     auto* File = GetFile(FD);
     if (!File) return BadFile;
     if (Command == 1) return Descriptors().Flags[FD];
@@ -13773,7 +14518,11 @@ private:
       if (File->Inet) File->Inet->Nonblocking = Arg & 04000; // the host descriptor stays nonblocking
       return 0;
     }
-    if ((Command >= 5 && Command <= 7) || (Command >= 36 && Command <= 38)) return FileRecordLock(FD, Command, Arg);
+    const bool WideLock = Compat && Fcntl64 && Command >= 12 && Command <= 14;
+    if (WideLock) Command -= 7;
+    const bool OfdLock = Command >= 36 && Command <= 38;
+    if (OfdLock && Compat && !Fcntl64) return Invalid;
+    if ((Command >= 5 && Command <= 7) || OfdLock) return FileRecordLock(FD, Command, Arg, Compat, WideLock || (OfdLock && Fcntl64));
     if (File->Memory && Command == 1034) return File->Memory->Seals; // F_GET_SEALS
     if (File->Memory && Command == 1033) { // F_ADD_SEALS
       constexpr auto SealWrite = GuestMemoryFile::SealWrite;
@@ -14667,13 +15416,26 @@ private:
   };
   static_assert(sizeof(LinuxStatFS) == 120);
 
+  enum class StatFsLayout { Native, Compat, CompatWide };
+
+  int64_t CopyStatFs(uint64_t Output, const LinuxStatFS& Info, StatFsLayout Layout) {
+    if (Layout == StatFsLayout::Native) return CopyOut(Output, Info);
+    if (Layout == StatFsLayout::CompatWide) {
+      Compat32::StatFs64 Wide {};
+      Compat32::MakeStatFs(Info, Wide);
+      return CopyOut(Output, Wide);
+    }
+    Compat32::StatFs32 Small {};
+    return Compat32::MakeStatFs(Info, Small) ? CopyOut(Output, Small) : -75;
+  }
+
   // statfs of the SD card; a bind mount or remount of a directory of it shows its own mount's flags.
-  int64_t StatSdFilesystem(uint64_t Output, const Switch2Guest::Mounts::Mount* Mount = nullptr) {
-    if (Available(Output, PF_W) < sizeof(LinuxStatFS)) return Fault;
+  int64_t StatSdFilesystem(uint64_t Output, const Switch2Guest::Mounts::Mount* Mount = nullptr, StatFsLayout Layout = StatFsLayout::Native) {
+    if (Layout == StatFsLayout::Native && Available(Output, PF_W) < sizeof(LinuxStatFS)) return Fault;
     LinuxStatFS Info {};
     if (const auto Error = QuerySdFilesystem(Info); Error) return Error;
     if (Mount) Info.Flags |= Switch2Guest::Mounts::StatfsFlags(*Mount);
-    return CopyOut(Output, Info);
+    return CopyStatFs(Output, Info, Layout);
   }
 
   int64_t QuerySdFilesystem(LinuxStatFS& Info) {
@@ -14698,7 +15460,7 @@ private:
   }
 
   // ustat(2) reports free blocks and inodes for a mounted device number.
-  int64_t UstatGuest(uint64_t Device, uint64_t Output) {
+  int64_t UstatGuest(uint64_t Device, uint64_t Output, bool Compat = false) {
     struct LinuxUstat {
       int32_t FreeBlocks;
       uint64_t FreeInodes;
@@ -14713,6 +15475,16 @@ private:
       Result.FreeInodes = Info.FreeFiles;
     } else if (Dev != ProcDevice && Dev != DevDevice) {
       return Invalid;
+    }
+    if (Compat) {
+      // struct compat_ustat: compat_ino_t f_tinode keeps the low 32 bits.
+      struct [[gnu::packed]] {
+        int32_t FreeBlocks;
+        uint32_t FreeInodes;
+        char Name[6], Pack[6];
+      } Small {Result.FreeBlocks, static_cast<uint32_t>(Result.FreeInodes), {}, {}};
+      static_assert(sizeof(Small) == 20);
+      return CopyOut(Output, Small);
     }
     return CopyOut(Output, Result);
   }
@@ -14843,8 +15615,8 @@ private:
     return FilesystemType::Devpts;
   }
 
-  int64_t StatFilesystem(FilesystemType Type, uint64_t Output) {
-    if (Type == FilesystemType::Sd) return StatSdFilesystem(Output);
+  int64_t StatFilesystem(FilesystemType Type, uint64_t Output, StatFsLayout Layout = StatFsLayout::Native) {
+    if (Type == FilesystemType::Sd) return StatSdFilesystem(Output, nullptr, Layout);
 
     LinuxStatFS Info {};
     Info.Type = static_cast<int64_t>(Type);
@@ -14853,10 +15625,10 @@ private:
     Info.Flags = 0x20; // ST_VALID
     if (Type == FilesystemType::Proc || Type == FilesystemType::Sysfs || Type == FilesystemType::Cgroup2) Info.Flags |= 0xe; // NOSUID | NODEV | NOEXEC
     if (Type == FilesystemType::Cgroup2) Info.Flags |= 1; // ST_RDONLY: the cgroup2 root is mounted read-only
-    return CopyOut(Output, Info);
+    return CopyStatFs(Output, Info, Layout);
   }
 
-  int64_t StatFilesystemPath(uint64_t Address, uint64_t Output) {
+  int64_t StatFilesystemPath(uint64_t Address, uint64_t Output, StatFsLayout Layout = StatFsLayout::Native) {
     const auto Name = GuestString(Address);
     if (!Name) return Name.Error;
     LinuxStat Info {};
@@ -14864,19 +15636,19 @@ private:
     if (Error) return Error;
     if (StatMount && StatMount->Sb->Dev >= 40 && StatMount->Sb->Type != "proc" && StatMount->Sb->Type != "sysfs" &&
         StatMount->Sb->Type != "cgroup2") {
-      return StatMountedFilesystem(*StatMount, Output);
+      return StatMountedFilesystem(*StatMount, Output, Layout);
     }
-    if (Info.Device == ProcDevice) return StatFilesystem(FilesystemType::Proc, Output);
-    if (Info.Device == SysDevice) return StatFilesystem(FilesystemType::Sysfs, Output);
-    if (Info.Device == CgroupDevice) return StatFilesystem(FilesystemType::Cgroup2, Output);
-    if (Info.Device == UdevDevice && StatMount) return StatMountedFilesystem(*StatMount, Output);
-    if (Info.Device == DevDevice || Info.Device == ShmDevice) return StatFilesystem(FilesystemType::Tmpfs, Output);
-    return StatSdFilesystem(Output, StatMount.get());
+    if (Info.Device == ProcDevice) return StatFilesystem(FilesystemType::Proc, Output, Layout);
+    if (Info.Device == SysDevice) return StatFilesystem(FilesystemType::Sysfs, Output, Layout);
+    if (Info.Device == CgroupDevice) return StatFilesystem(FilesystemType::Cgroup2, Output, Layout);
+    if (Info.Device == UdevDevice && StatMount) return StatMountedFilesystem(*StatMount, Output, Layout);
+    if (Info.Device == DevDevice || Info.Device == ShmDevice) return StatFilesystem(FilesystemType::Tmpfs, Output, Layout);
+    return StatSdFilesystem(Output, StatMount.get(), Layout);
   }
 
   // statfs of a file system made by mount(2): its magic number, its limits and the mount's flags (ST_RDONLY 1,
   // ST_NOSUID 2, ST_NODEV 4, ST_NOEXEC 8, ST_NOATIME 0x400, ST_NODIRATIME 0x800, ST_RELATIME 0x1000).
-  int64_t StatMountedFilesystem(const Switch2Guest::Mounts::Mount& M, uint64_t Output) {
+  int64_t StatMountedFilesystem(const Switch2Guest::Mounts::Mount& M, uint64_t Output, StatFsLayout Layout = StatFsLayout::Native) {
     namespace Mn = Switch2Guest::Mounts;
     LinuxStatFS Info {};
     const auto& Type = M.Sb->Type;
@@ -14889,16 +15661,16 @@ private:
     Info.Files = Info.FreeFiles = M.Sb->NrInodes ? M.Sb->NrInodes : Blocks;
     Info.Flags = 0x20;
     Info.Flags |= Switch2Guest::Mounts::StatfsFlags(M);
-    return CopyOut(Output, Info);
+    return CopyStatFs(Output, Info, Layout);
   }
 
-  int64_t StatFilesystemDescriptor(uint64_t FD, uint64_t Output) {
+  int64_t StatFilesystemDescriptor(uint64_t FD, uint64_t Output, StatFsLayout Layout = StatFsLayout::Native) {
     const auto* File = GetFile(FD);
     if (!File) return BadFile;
-    if (File->Mount && File->Mount->Sb->Dev == UdevDevice) return StatMountedFilesystem(*File->Mount, Output);
-    if (File->Mount && File->Mount->Sb->Dev >= 40 && File->Mount->Sb->Type != "proc") return StatMountedFilesystem(*File->Mount, Output);
-    if (File->Mount && DescriptorFilesystem(*File) == FilesystemType::Sd) return StatSdFilesystem(Output, File->Mount.get());
-    return StatFilesystem(DescriptorFilesystem(*File), Output);
+    if (File->Mount && File->Mount->Sb->Dev == UdevDevice) return StatMountedFilesystem(*File->Mount, Output, Layout);
+    if (File->Mount && File->Mount->Sb->Dev >= 40 && File->Mount->Sb->Type != "proc") return StatMountedFilesystem(*File->Mount, Output, Layout);
+    if (File->Mount && DescriptorFilesystem(*File) == FilesystemType::Sd) return StatSdFilesystem(Output, File->Mount.get(), Layout);
+    return StatFilesystem(DescriptorFilesystem(*File), Output, Layout);
   }
 
   int64_t SyncSdFilesystem() {
@@ -15979,6 +16751,7 @@ private:
     size_t Total {};
     uint64_t Name {}, NameLength {};       // sendmsg: the destination; recvmsg: where the sender goes
     uint64_t Control {}, ControlLength {}; // ancillary data buffer
+    bool CompatControl {};
   };
 
   struct SocketResult {
@@ -15997,6 +16770,8 @@ private:
     uint32_t Flags, FlagsPadding;
   };
 
+  using CompatMessage = Compat32::Message32;
+
   struct LinuxControl {
     uint64_t Length;
     int32_t Level, Type;
@@ -16004,10 +16779,14 @@ private:
 
   // iovec array of a message: UIO_MAXIOV is EMSGSIZE, a bad array or buffer EFAULT. The total is
   // clipped to MAX_RW_COUNT as Linux does.
-  int64_t ReadVectors(const LinuxMessage& Message, bool Writing, SocketIo& Io) {
+  int64_t ReadVectors(const LinuxMessage& Message, bool Writing, SocketIo& Io, bool Compat) {
     if (Message.VectorCount > UioMaxIov) return -90;
     Io.Vectors.resize(Message.VectorCount);
-    if (!CopyIn(Message.Vectors, Io.Vectors.data(), Io.Vectors.size() * sizeof(SocketVector))) return Fault;
+    if (Compat) {
+      std::vector<std::array<uint64_t, 2>> Vectors;
+      if (const auto Error = ReadIovecs(Message.Vectors, Message.VectorCount, Vectors, true)) return Error;
+      for (size_t I = 0; I < Vectors.size(); ++I) Io.Vectors[I] = {Vectors[I][0], Vectors[I][1]};
+    } else if (!CopyIn(Message.Vectors, Io.Vectors.data(), Io.Vectors.size() * sizeof(SocketVector))) return Fault;
     Io.Total = 0;
     for (auto& Vector : Io.Vectors) {
       Vector.Length = std::min<uint64_t>(Vector.Length, MaxRWCount - Io.Total);
@@ -16074,15 +16853,20 @@ private:
   int64_t ReadControl(const SocketIo& Io, SendControl& Out) {
     if (Io.ControlLength > 20480) return -105; // net.core.optmem_max
     if (Io.ControlLength > Available(Io.Control, PF_R)) return Fault;
-    constexpr size_t Alignment = 8;
-    for (size_t Offset = 0; Io.ControlLength - Offset >= sizeof(LinuxControl);) {
+    const size_t Alignment = Io.CompatControl ? 4 : 8;
+    const size_t HeaderSize = Io.CompatControl ? sizeof(Compat32::Cmsg32) : sizeof(LinuxControl);
+    for (size_t Offset = 0; Io.ControlLength - Offset >= HeaderSize;) {
       LinuxControl Header {};
-      if (!ReadStruct(Io.Control + Offset, Header)) return Fault;
-      if (Header.Length < sizeof(Header) || Header.Length > Io.ControlLength - Offset) return Invalid;
-      const auto Data = Io.Control + Offset + sizeof(Header);
+      if (Io.CompatControl) {
+        Compat32::Cmsg32 Small {};
+        if (!ReadStruct(Io.Control + Offset, Small)) return Fault;
+        Header = {Small.Length, Small.Level, Small.Type};
+      } else if (!ReadStruct(Io.Control + Offset, Header)) return Fault;
+      if (Header.Length < HeaderSize || Header.Length > Io.ControlLength - Offset) return Invalid;
+      const auto Data = Io.Control + Offset + HeaderSize;
       if (Header.Level == 1) {
         if (Header.Type == 1) {
-          const auto Count = (Header.Length - sizeof(Header)) / sizeof(int32_t);
+          const auto Count = (Header.Length - HeaderSize) / sizeof(int32_t);
           if (Count > 253 - Out.Files.size()) return Invalid;
           for (size_t Index = 0; Index < Count; ++Index) {
             int32_t FD {};
@@ -16091,7 +16875,7 @@ private:
             Out.Files.push_back(Descriptors().Files[FD]);
           }
         } else if (Header.Type == 2) {
-          if (Header.Length != sizeof(Header) + sizeof(int32_t) * 3) return Invalid;
+          if (Header.Length != HeaderSize + sizeof(int32_t) * 3) return Invalid;
           int32_t Parts[3];
           if (!CopyIn(Data, Parts, sizeof(Parts))) return Fault;
           // scm_check_creds: the claimed pid, uid and gid are of the caller's namespaces.
@@ -16108,7 +16892,7 @@ private:
         }
       }
       const auto Next = Offset + ((Header.Length + Alignment - 1) & ~(Alignment - 1));
-      if (Io.ControlLength - std::min<uint64_t>(Next, Io.ControlLength) < sizeof(LinuxControl)) break;
+      if (Io.ControlLength - std::min<uint64_t>(Next, Io.ControlLength) < HeaderSize) break;
       Offset = Next;
     }
     return 0;
@@ -16118,23 +16902,33 @@ private:
   struct ControlWriter {
     uint64_t Address, Space, Used {};
     uint32_t* Flags;
+    bool Compat;
+
+    size_t HeaderSize() const { return Compat ? sizeof(Compat32::Cmsg32) : sizeof(LinuxControl); }
   };
 
   void PutControl(ControlWriter& Writer, int32_t Level, int32_t Type, const void* Data, size_t Size) {
     const auto Left = Writer.Space - Writer.Used;
-    if (Left < sizeof(LinuxControl)) {
+    const auto HeaderSize = Writer.HeaderSize();
+    if (Left < HeaderSize) {
       *Writer.Flags |= MsgCtrunc;
       return;
     }
-    auto Length = sizeof(LinuxControl) + Size;
+    auto Length = HeaderSize + Size;
     if (Length > Left) {
       *Writer.Flags |= MsgCtrunc;
       Length = Left;
     }
-    const LinuxControl Header {Length, Level, Type};
-    CopyOutBytes(Writer.Address + Writer.Used, &Header, sizeof(Header));
-    CopyOutBytes(Writer.Address + Writer.Used + sizeof(Header), Data, Length - sizeof(Header));
-    Writer.Used += std::min<uint64_t>((Length + 7) & ~uint64_t {7}, Left);
+    const auto Start = Writer.Address + Writer.Used;
+    if (Writer.Compat) {
+      const Compat32::Cmsg32 Header {static_cast<uint32_t>(Length), Level, Type};
+      CopyOut(Start, Header);
+    } else {
+      CopyOut(Start, LinuxControl {Length, Level, Type});
+    }
+    CopyOutBytes(Start + HeaderSize, Data, Length - HeaderSize);
+    const uint64_t AlignMask = Writer.Compat ? 3 : 7;
+    Writer.Used += std::min<uint64_t>((Length + AlignMask) & ~AlignMask, Left);
   }
 
   // scm_detach_fds: installs the descriptors that fit and puts them in one SCM_RIGHTS message; the
@@ -16142,7 +16936,7 @@ private:
   void PutRights(ControlWriter& Writer, const std::vector<std::shared_ptr<OpenFile>>& Files, bool CloseOnExec) {
     if (Files.empty()) return;
     const auto Left = Writer.Space - Writer.Used;
-    const auto Fit = Left > sizeof(LinuxControl) ? (Left - sizeof(LinuxControl)) / sizeof(int32_t) : 0;
+    const auto Fit = Left > Writer.HeaderSize() ? (Left - Writer.HeaderSize()) / sizeof(int32_t) : 0;
     std::vector<int32_t> Installed;
     for (const auto& File : Files) {
       const auto FD = FreeDescriptor();
@@ -16257,7 +17051,7 @@ private:
       if (Socket.PassCred || HadRights) Out.Flags |= MsgCtrunc;
       return;
     }
-    ControlWriter Writer {Io.Control, Io.ControlLength, 0, &Out.Flags};
+    ControlWriter Writer {Io.Control, Io.ControlLength, 0, &Out.Flags, Io.CompatControl};
     if (Socket.PassCred) {
       // The sender's credentials in the receiver's namespaces (0 and 65534 when it is not visible or mapped).
       const int32_t Parts[3] {static_cast<int32_t>(PidOut(static_cast<uint32_t>(Cred.Pid))), static_cast<int32_t>(Cred.Uid == Switch2Guest::NoId ? Cred.Uid : UidOut(Cred.Uid)),
@@ -17223,21 +18017,27 @@ private:
   }
 
   // One message of sendmsg, recvmsg, sendmmsg and recvmmsg.
-  int64_t SocketMessage(bool Send, uint64_t FD, uint64_t Address, uint64_t Flags) {
+  int64_t SocketMessage(bool Send, uint64_t FD, uint64_t Address, uint64_t Flags, bool Compat = false) {
     Flags &= 0xffffffff;
     if (Flags & MsgCmsgCompat) return Invalid;
     int64_t Error {};
     auto* File = LookupSocket(FD, Error);
     if (!File) return Error;
     LinuxMessage Message {};
-    if (!Send && AccessiblePrefix(Address, sizeof(Message), PF_W) != sizeof(Message)) return Fault;
-    if (!CopyIn(Address, &Message, sizeof(Message))) return Fault;
+    const auto MessageSize = Compat ? sizeof(CompatMessage) : sizeof(Message);
+    if (!Send && AccessiblePrefix(Address, MessageSize, PF_W) != MessageSize) return Fault;
+    CompatMessage Small {};
+    if (Compat) {
+      if (!ReadStruct(Address, Small)) return Fault;
+      Message = {Small.Name, Small.NameLength, 0, Small.Vectors, Small.VectorCount, Small.Control, Small.ControlLength, Small.Flags, 0};
+    } else if (!ReadStruct(Address, Message)) return Fault;
     SocketIo Io;
-    if (const auto Result = ReadVectors(Message, !Send, Io); Result) return Result;
+    if (const auto Result = ReadVectors(Message, !Send, Io, Compat); Result) return Result;
     Io.Name = Message.Name;
     Io.NameLength = Message.Name ? Message.NameLength : 0;
     Io.Control = Message.Control;
     Io.ControlLength = Message.ControlLength;
+    Io.CompatControl = Compat;
     if (Send) return File->Inet ? SendInet(*File->Inet, Io, Flags) : SendUnix(*File->Socket, Io, Flags);
 
     if (Message.ControlLength && Available(Message.Control, PF_W) < Message.ControlLength) return Fault;
@@ -17265,14 +18065,19 @@ private:
     }
     Message.Flags = Result.Flags;
     Message.ControlLength = Result.ControlUsed;
-    CopyOut(Address, Message);
+    if (Compat) {
+      Small.NameLength = Message.NameLength;
+      Small.Flags = Message.Flags;
+      Small.ControlLength = Message.ControlLength;
+      if (CopyOut(Address, Small)) return Fault;
+    } else if (CopyOut(Address, Message)) return Fault;
     return Status;
   }
 
   // sendmmsg (307) and recvmmsg (299). Each entry is a message and a 32-bit msg_len.
   static constexpr uint64_t MultiMessageSize = sizeof(LinuxMessage) + 8;
 
-  int64_t SendMultiple(uint64_t FD, uint64_t Vector, uint64_t Count, uint64_t Flags) {
+  int64_t SendMultiple(uint64_t FD, uint64_t Vector, uint64_t Count, uint64_t Flags, bool Compat) {
     Flags &= 0xffffffff;
     if (Flags & MsgCmsgCompat) return Invalid;
     int64_t Error {};
@@ -17288,13 +18093,15 @@ private:
       return Result;
     };
     for (; Done < Count; ++Done) {
-      const auto Entry = Vector + Done * MultiMessageSize;
-      if (Available(Entry, PF_R | PF_W) < MultiMessageSize) {
+      const auto MessageSize = Compat ? sizeof(CompatMessage) : sizeof(LinuxMessage);
+      const auto Stride = Compat ? MessageSize + sizeof(uint32_t) : MultiMessageSize;
+      const auto Entry = Vector + Done * Stride;
+      if (Available(Entry, PF_R | PF_W) < Stride) {
         Failure = Fault;
         break;
       }
-      Current->BatchEntry = Entry + sizeof(LinuxMessage);
-      const auto Result = SocketMessage(true, FD, Entry, Flags);
+      Current->BatchEntry = Entry + MessageSize;
+      const auto Result = SocketMessage(true, FD, Entry, Flags, Compat);
       if (Result == RetrySyscall) {
         // Linux sleeps inside the call until the message is queued.
         Current->BatchDone = Done;
@@ -17304,7 +18111,7 @@ private:
         Failure = Result;
         break;
       }
-      CopyOut(Entry + sizeof(LinuxMessage), static_cast<uint32_t>(Result));
+      CopyOut(Entry + MessageSize, static_cast<uint32_t>(Result));
       // Each message gets the whole SO_SNDTIMEO.
       Current->Deadline = 0;
       Current->TimedSocketWait = false;
@@ -17312,12 +18119,12 @@ private:
     return Finish(Done ? static_cast<int64_t>(Done) : Failure);
   }
 
-  int64_t ReceiveMultiple(uint64_t FD, uint64_t Vector, uint64_t Count, uint64_t Flags, uint64_t Timeout) {
+  int64_t ReceiveMultiple(uint64_t FD, uint64_t Vector, uint64_t Count, uint64_t Flags, uint64_t Timeout, bool Compat, bool Narrow) {
     Flags &= 0xffffffff;
     uint64_t Duration {};
     if (Timeout) {
-      if (Available(Timeout, PF_R) < 2 * sizeof(int64_t)) return Fault;
-      if (!ReadTimespec(Timeout, Duration)) return Invalid;
+      if (Available(Timeout, PF_R) < (Narrow ? 8 : 16)) return Fault;
+      if (!ReadTimespec(Timeout, Duration, Narrow)) return Invalid;
     }
     if (Flags & MsgCmsgCompat) return Invalid;
     int64_t Error {};
@@ -17330,15 +18137,23 @@ private:
     auto Finish = [&](int64_t Result) {
       Current->BatchDone = 0;
       Current->BatchEntry = 0;
-      Current->MultiMessageEnd = 0;
+      const auto End = std::exchange(Current->MultiMessageEnd, 0);
+      if (Compat && End && Result > 0) {
+        const auto Now = MonotonicNs();
+        const auto Remaining = ToGuestTimespec(End > Now ? End - Now : 0);
+        if (Narrow) return CopyOut(Timeout, Compat32::Timespec32 {static_cast<int32_t>(Remaining.Seconds), static_cast<int32_t>(Remaining.Nanoseconds)}) ? Fault : Result;
+        if (CopyOut(Timeout, Remaining)) return Fault;
+      }
       return Result;
     };
+    const auto MessageSize = Compat ? sizeof(CompatMessage) : sizeof(LinuxMessage);
+    const auto Stride = Compat ? sizeof(CompatMessage) + sizeof(uint32_t) : MultiMessageSize;
     for (; Done < Count; ++Done) {
-      const auto Entry = Vector + Done * MultiMessageSize;
-      if (Available(Entry, PF_R | PF_W) < MultiMessageSize) return Finish(Done ? static_cast<int64_t>(Done) : Fault);
-      Current->BatchEntry = Entry + sizeof(LinuxMessage);
+      const auto Entry = Vector + Done * Stride;
+      if (Available(Entry, PF_R | PF_W) < Stride) return Finish(Done ? static_cast<int64_t>(Done) : Fault);
+      Current->BatchEntry = Entry + MessageSize;
       const bool OneIsEnough = (Flags & MsgWaitForOne) && Done;
-      const auto Result = SocketMessage(false, FD, Entry, OneIsEnough ? Flags | MsgDontWait : Flags);
+      const auto Result = SocketMessage(false, FD, Entry, OneIsEnough ? Flags | MsgDontWait : Flags, Compat);
       if (Result == RetrySyscall) {
         Current->BatchDone = Done;
         return Result;
@@ -17349,7 +18164,7 @@ private:
         if (Result != -11) (File->Inet ? File->Inet->PendingError : File->Socket->PendingError) = static_cast<int32_t>(-Result);
         return Finish(Done);
       }
-      CopyOut(Entry + sizeof(LinuxMessage), static_cast<uint32_t>(Result));
+      CopyOut(Entry + MessageSize, static_cast<uint32_t>(Result));
       // Each message gets the whole SO_RCVTIMEO.
       Current->Deadline = 0;
       Current->TimedSocketWait = false;
@@ -17361,13 +18176,29 @@ private:
 
   // ----- Socket options -----
 
+  static bool CompatSocketTimeout(uint64_t Level, uint64_t Name, bool Compat) {
+    return Compat && Level == 1 && (Name == SockOpt::RcvTimeoOld || Name == SockOpt::SndTimeoOld);
+  }
+
   // setsockopt (54).
-  int64_t SetSocketOptionCall(uint64_t FD, uint64_t Level, uint64_t Name, uint64_t Value, uint64_t Length) {
+  int64_t SetSocketOptionCall(uint64_t FD, uint64_t Level, uint64_t Name, uint64_t Value, uint64_t Length, bool Compat) {
     const auto OptLen = static_cast<int32_t>(Length);
     if (OptLen < 0) return Invalid;
     int64_t Error {};
     auto* File = LookupSocket(FD, Error);
     if (!File) return Error;
+    if (CompatSocketTimeout(Level, Name, Compat)) {
+      Compat32::Timeval32 Narrow {};
+      if (static_cast<size_t>(OptLen) < sizeof(Narrow)) return Invalid;
+      if (!ReadStruct(Value, Narrow)) return Fault;
+      const int64_t Wide[] {Narrow.Seconds, Narrow.Nanoseconds};
+      auto& Options = File->Inet ? static_cast<Switch2Guest::SocketOptions&>(*File->Inet) :
+                                   static_cast<Switch2Guest::SocketOptions&>(*File->Socket);
+      const auto Status = Switch2Guest::SetSocketOption(Options, Name, reinterpret_cast<const uint8_t*>(Wide), sizeof(Wide),
+                                                       Task->Creds.Capable(CapNetAdmin));
+      if (!Status) ++IOEpoch;
+      return Status;
+    }
     if (File->Inet) return SetInetOption(*File->Inet, Level, Name, Value, OptLen);
     if (static_cast<int32_t>(Level) != 1) return -95;
     const auto Option = static_cast<int>(static_cast<int32_t>(Name));
@@ -17382,10 +18213,25 @@ private:
   }
 
   // getsockopt (55). Options of a family come before the shared SOL_SOCKET ones.
-  int64_t GetSocketOptionCall(uint64_t FD, uint64_t Level, uint64_t Name, uint64_t Value, uint64_t Length) {
+  int64_t GetSocketOptionCall(uint64_t FD, uint64_t Level, uint64_t Name, uint64_t Value, uint64_t Length, bool Compat) {
     int64_t Error {};
     auto* File = LookupSocket(FD, Error);
     if (!File) return Error;
+    if (CompatSocketTimeout(Level, Name, Compat)) {
+      int32_t Space {};
+      if (Available(Length, PF_R | PF_W) < sizeof(Space) || !ReadStruct(Length, Space)) return Fault;
+      if (Space < 0) return Invalid;
+      const auto& Options = File->Inet ? static_cast<const Switch2Guest::SocketOptions&>(*File->Inet) :
+                                         static_cast<const Switch2Guest::SocketOptions&>(*File->Socket);
+      Switch2Guest::OptionValue Raw {};
+      if (const auto Result = Switch2Guest::GetSocketOption(Options, Name, Raw)) return Result;
+      int64_t Wide[2];
+      std::memcpy(Wide, Raw.Data.data(), sizeof(Wide));
+      const Compat32::Timeval32 Narrow {static_cast<int32_t>(Wide[0]), static_cast<int32_t>(Wide[1])};
+      const auto Size = std::min<size_t>(Space, sizeof(Narrow));
+      if (Size && !CopyOutBytes(Value, &Narrow, Size)) return Fault;
+      return CopyOut(Length, static_cast<uint32_t>(Size));
+    }
     if (File->Inet) return GetInetOptionCall(*File->Inet, Level, Name, Value, Length);
     if (static_cast<int32_t>(Level) != 1) return -95;
     if (Available(Length, PF_R | PF_W) < sizeof(int32_t)) return Fault;
@@ -17497,22 +18343,22 @@ private:
   }
 
   // Linux poll_select_finish: timed calls write back the time left.
-  void WriteRemaining(uint64_t Address, uint64_t Duration, bool Timeval) {
+  void WriteRemaining(uint64_t Address, uint64_t Duration, bool Timeval, bool Narrow) {
     const auto Now = MonotonicNs();
     const auto Left = !Current->Deadline ? Duration : Current->Deadline > Now ? Current->Deadline - Now : 0;
-    if (Timeval) CopyOut(Address, GuestTimeval {static_cast<int64_t>(Left / 1'000'000'000), static_cast<int64_t>(Left % 1'000'000'000 / 1000)});
-    else CopyOut(Address, ToGuestTimespec(Left));
+    const auto Time = ToGuestTimespec(Left);
+    WriteSignedWords(Address, Narrow, Time.Seconds, Timeval ? Time.Nanoseconds / 1000 : Time.Nanoseconds);
   }
 
-  int64_t PollGuestWithTimespec(uint64_t Address, uint64_t Count, uint64_t Time, uint64_t Mask, uint64_t MaskSize) {
+  int64_t PollGuestWithTimespec(uint64_t Address, uint64_t Count, uint64_t Time, uint64_t Mask, uint64_t MaskSize, bool Narrow = false) {
     uint64_t Duration {};
-    if (Time && Available(Time, PF_R) < 2 * sizeof(int64_t)) return Fault;
-    if (Time && !ReadTimespec(Time, Duration)) return Invalid;
+    if (Time && Available(Time, PF_R) < (Narrow ? 8 : 16)) return Fault;
+    if (Time && !ReadTimespec(Time, Duration, Narrow)) return Invalid;
     std::optional<uint64_t> WaitMask;
     if (const auto Error = ReadWaitMask(Mask, MaskSize, WaitMask)) return Error;
     InstallWaitMask(WaitMask);
     const auto Result = PollGuest(Address, Count, Time ? std::optional {Duration} : std::nullopt);
-    if (Result != RetrySyscall && Time) WriteRemaining(Time, Duration, false);
+    if (Result != RetrySyscall && Time) WriteRemaining(Time, Duration, false, Narrow);
     return Result;
   }
 
@@ -17597,46 +18443,49 @@ private:
   }
 
   // select (timeval) and pselect6 (timespec and a signal mask).
-  int64_t SelectTimeval(uint64_t Count, uint64_t Read, uint64_t Write, uint64_t Except, uint64_t Timeout) {
+  int64_t SelectTimeval(uint64_t Count, uint64_t Read, uint64_t Write, uint64_t Except, uint64_t Timeout, bool Narrow = false) {
     uint64_t Duration {};
     if (Timeout) {
-      GuestTimeval Value {};
-      if (Available(Timeout, PF_R) < sizeof(Value)) return Fault;
-      if (!CopyIn(Timeout, &Value, sizeof(Value))) return Fault;
+      int64_t Words[2];
+      if (!ReadSignedWords(Timeout, Words, Narrow)) return Fault;
+      const GuestTimeval Value {Words[0], Words[1]};
       // poll_select_set_timeout after normalizing the microseconds.
       const GuestTimespec Time {Value.Seconds + Value.Microseconds / 1'000'000, Value.Microseconds % 1'000'000 * 1000};
       if (!ValidTimespec(Time)) return Invalid;
       Duration = TimespecNs(Time);
     }
-    const auto Result = SelectCore(Count, Read, Write, Except, Timeout ? std::optional {Duration} : std::nullopt);
-    if (Result != RetrySyscall && Timeout) WriteRemaining(Timeout, Duration, true);
+    const auto Result = SelectCore(Count, Read, Write, Except, Timeout ? std::optional {Duration} : std::nullopt, Narrow);
+    if (Result != RetrySyscall && Timeout) WriteRemaining(Timeout, Duration, true, Narrow);
     return Result;
   }
 
-  int64_t SelectGuest(uint64_t Count, uint64_t Read, uint64_t Write, uint64_t Except, uint64_t Timeout, uint64_t SigData) {
+  int64_t SelectGuest(uint64_t Count, uint64_t Read, uint64_t Write, uint64_t Except, uint64_t Timeout, uint64_t SigData, bool Compat = false, bool Narrow = false) {
     uint64_t Duration {};
-    if (Timeout && !ReadTimespec(Timeout, Duration)) return Available(Timeout, PF_R) < 16 ? Fault : Invalid;
+    if (Timeout && !ReadTimespec(Timeout, Duration, Narrow)) return Available(Timeout, PF_R) < (Narrow ? 8 : 16) ? Fault : Invalid;
     std::optional<uint64_t> WaitMask;
     if (SigData) {
-      uint64_t SignalMaskArgs[2];
-      if (Available(SigData, PF_R) < sizeof(SignalMaskArgs)) return Fault;
-      if (!CopyIn(SigData, SignalMaskArgs, sizeof(SignalMaskArgs))) return Fault;
+      uint64_t SignalMaskArgs[2] {};
+      if (Compat) {
+        uint32_t Small[2];
+        if (!CopyIn(SigData, Small, sizeof(Small))) return Fault;
+        std::copy(std::begin(Small), std::end(Small), SignalMaskArgs);
+      } else if (!CopyIn(SigData, SignalMaskArgs, sizeof(SignalMaskArgs))) return Fault;
       if (const auto Error = ReadWaitMask(SignalMaskArgs[0], SignalMaskArgs[1], WaitMask)) return Error;
     }
     InstallWaitMask(WaitMask);
-    const auto Result = SelectCore(Count, Read, Write, Except, Timeout ? std::optional {Duration} : std::nullopt);
-    if (Result != RetrySyscall && Timeout) WriteRemaining(Timeout, Duration, false);
+    const auto Result = SelectCore(Count, Read, Write, Except, Timeout ? std::optional {Duration} : std::nullopt, Compat);
+    if (Result != RetrySyscall && Timeout) WriteRemaining(Timeout, Duration, false, Narrow);
     return Result;
   }
 
   // core_sys_select: n above the descriptor table is clamped, negative n is EINVAL.
-  int64_t SelectCore(uint64_t CountArgument, uint64_t Read, uint64_t Write, uint64_t Except, std::optional<uint64_t> Duration) {
+  int64_t SelectCore(uint64_t CountArgument, uint64_t Read, uint64_t Write, uint64_t Except, std::optional<uint64_t> Duration, bool Compat) {
     PumpEvdev();
     if (static_cast<int32_t>(CountArgument) < 0) return Invalid;
     const size_t Count = std::min<size_t>(static_cast<uint32_t>(CountArgument), Descriptors().Files.size());
     using Mask = std::array<uint64_t, DescriptorCount / 64>;
     static_assert(std::tuple_size_v<Mask> * 64 == DescriptorCount);
-    const auto Size = (Count + 63) / 64 * sizeof(uint64_t);
+    const auto Size = Compat ? (Count + 31) / 32 * sizeof(uint32_t) : (Count + 63) / 64 * sizeof(uint64_t);
     const uint64_t Addresses[] {Read, Write, Except};
     std::array<Mask, 3> Requested {};
     for (size_t Set = 0; Set < Requested.size(); ++Set) {
@@ -17697,26 +18546,30 @@ private:
   }
 
 
+  struct GuestSignalFP {
+    uint16_t Control, Status, Tag, Opcode;
+    uint64_t IP, DP;
+    uint32_t MXCSR, MXCSRMask;
+    uint64_t ST[8][2];
+    uint64_t XMM[16][2];
+    uint8_t Reserved[96];
+  };
+  static_assert(sizeof(GuestSignalFP) == 512);
+  static_assert(offsetof(GuestSignalFP, Reserved) + 48 == SignalXstateSoftwareOffset);
+  static_assert(sizeof(Compat32::SignalFP32) == SignalCompatFsaveBytes + sizeof(GuestSignalFP));
+
   struct GuestSignalFrame {
     uint64_t Restorer;
     struct {
       uint64_t Flags, Link;
       struct { uint64_t Pointer, Flags, Size; } Stack;
       struct { uint64_t Registers[23], FP, Reserved[8]; } Machine;
-      uint64_t Mask[16];
+      uint64_t Mask[1];
     } Context;
     SigInfo Info;
-    uint64_t FPPadding;
-    struct {
-      uint16_t Control, Status, Tag, Opcode;
-      uint64_t IP, DP;
-      uint32_t MXCSR, MXCSRMask;
-      uint64_t ST[8][2];
-      uint64_t XMM[16][2];
-      uint8_t Reserved[96];
-    } FP;
-    static_assert(sizeof(FP) == 512);
   };
+  static_assert(offsetof(GuestSignalFrame, Context) == 8);
+  static_assert(offsetof(GuestSignalFrame, Info) == 312);
 
   static constexpr auto SignalRegisters = [] {
     using namespace FEXCore::X86State;
@@ -17726,6 +18579,32 @@ private:
 
   static constexpr uint64_t SaNoCldStop = 0x1, SaNoCldWait = 0x2, SaSigInfo = 0x4, SaOnStack = 0x08000000, SaRestart = 0x10000000, SaNoDefer = 0x40000000,
                             SaResetHand = 0x80000000;
+  static constexpr uint64_t SaCompat = 1ULL << 32, SaRestorer = 0x04000000;
+  static constexpr uint64_t StackDisabled = 2, StackAutodisarm = 0x80000000;
+
+  static bool OnSignalStack(const std::array<uint64_t, 3>& Stack, uint64_t SP) {
+    return Stack[1] == 0 && SP >= Stack[0] && SP - Stack[0] < Stack[2];
+  }
+
+  // do_sigaltstack: the mode (flags without SS_AUTODISARM) is 0, SS_ONSTACK (1, taken as 0) or SS_DISABLE, else EINVAL;
+  // an enabled stack below MINSIGSTKSZ is ENOMEM. The kept flags are SS_DISABLE, 0 or SS_AUTODISARM.
+  static int64_t MakeSignalStack(std::array<uint64_t, 3>& Stack, uint64_t Pointer, uint64_t Flags, uint64_t Size) {
+    const auto Mode = Flags & ~StackAutodisarm;
+    if (Mode != 0 && Mode != 1 && Mode != StackDisabled) return -22;
+    if (Mode == StackDisabled) {
+      Stack = {0, StackDisabled, 0};
+    } else {
+      if (Size < 2048) return -12;
+      Stack = {Pointer, Flags & StackAutodisarm, Size};
+    }
+    return 0;
+  }
+
+  static void RestoreSignalStack(std::array<uint64_t, 3>& Stack, uint64_t Pointer, uint64_t Flags, uint64_t Size) {
+    auto New = Stack;
+    if (!MakeSignalStack(New, Pointer, Flags & UINT32_MAX, Size)) Stack = New;
+  }
+
   static constexpr uint64_t SigDefault = 0, SigIgnore = 1;
 
   // Linux sig_handler_ignored: SIG_IGN, or SIG_DFL with an ignore default
@@ -17918,10 +18797,10 @@ private:
 
   // rt_sigqueueinfo and rt_tgsigqueueinfo. Only a thread signalling itself
   // may claim a kernel or kill() origin.
-  int64_t QueueSignalInfo(uint64_t TGID, uint64_t TID, uint64_t Signal, uint64_t Address, bool ThreadDirected) {
+  int64_t QueueSignalInfo(uint64_t TGID, uint64_t TID, uint64_t Signal, uint64_t Address, bool ThreadDirected, bool Compat) {
     if (ThreadDirected && (static_cast<int32_t>(TGID) <= 0 || static_cast<int32_t>(TID) <= 0)) return Invalid;
     SigInfo Info;
-    if (!ReadStruct(Address, Info)) return Fault;
+    if (!ReadSignalInfo(Address, Info, Compat)) return Fault;
     if ((Info.Code >= 0 || Info.Code == SiTkill) && static_cast<uint32_t>(TID) != PidOut(Current->TID)) return -1;
     Info.Signo = static_cast<int32_t>(Signal);
     const auto Saved = std::exchange(RawSigInfo, true);
@@ -17963,6 +18842,10 @@ private:
     if (Size != sizeof(uint64_t)) return Invalid;
     uint64_t Mask {};
     if (!ReadStruct(Address, Mask)) return Fault;
+    return SuspendMaskGuest(Mask);
+  }
+
+  int64_t SuspendMaskGuest(uint64_t Mask) {
     if (!Current->SuspendMask) {
       Current->SuspendMask = Current->SignalMask;
       Current->SignalMask = Mask & ~Unblockable;
@@ -17970,18 +18853,18 @@ private:
     return PauseGuest();
   }
 
-  int64_t TimedWaitSignal(uint64_t SetAddress, uint64_t InfoAddress, uint64_t Timeout, uint64_t Size) {
+  int64_t TimedWaitSignal(uint64_t SetAddress, uint64_t InfoAddress, uint64_t Timeout, uint64_t Size, bool Compat, bool Narrow) {
     if (Size != sizeof(uint64_t)) return Invalid;
     uint64_t Set {};
     if (!ReadStruct(SetAddress, Set)) return Fault;
     Set &= ~Unblockable;
     uint64_t Duration {};
-    if (Timeout && Available(Timeout, PF_R) < 2 * sizeof(int64_t)) return Fault;
-    if (Timeout && !ReadTimespec(Timeout, Duration)) return Invalid;
+    if (Timeout && Available(Timeout, PF_R) < (Narrow ? 8 : 16)) return Fault;
+    if (Timeout && !ReadTimespec(Timeout, Duration, Narrow)) return Invalid;
     auto Info = TakeSignal(*Current, Set);
     if (Info) {
       Current->WaitSignals = 0;
-      if (InfoAddress && CopyOut(InfoAddress, *Info)) return Fault;
+      if (InfoAddress && (Compat ? CopyOut(InfoAddress, CompatSignalInfo(*Info)) : CopyOut(InfoAddress, *Info))) return Fault;
       return Info->Signo;
     }
     if (Timeout) {
@@ -18004,7 +18887,7 @@ private:
       return false;
     // semop and semtimedop never restart; msgsnd and msgrcv return -ERESTARTNOHAND, which a handler turns into EINTR.
     // mq_timedsend and mq_timedreceive wait with -ERESTARTSYS and restart under SA_RESTART.
-    case 65: case 220: case 69: case 70:
+    case 65: case 220: case 69: case 70: case Compat32::NoNative:
       return false;
     default: return true;
     }
@@ -18070,7 +18953,8 @@ private:
         break;
       }
       // The syscall instruction has not completed: rerun or fail it.
-      if (!Restart || !RestartableSyscall(State.gregs[REG_RAX]) || Thread.TimedSocketWait) {
+      if (!Restart || !RestartableSyscall(CompatSyscall(State) && static_cast<uint32_t>(State.gregs[REG_RAX]) < Compat32::SyscallCount
+                                          ? Compat32::Routes[static_cast<uint32_t>(State.gregs[REG_RAX])].Native : State.gregs[REG_RAX]) || Thread.TimedSocketWait) {
         State.gregs[REG_RAX] = -4;
         State.rip += 2;
       }
@@ -18234,24 +19118,399 @@ private:
     if (!EnterSignalHandler(Frame, Info, &Fault)) TerminateForSignal(SigSegv);
   }
 
+  // Positive si_code selects a signal-specific payload. SI_KERNEL has no
+  // user-supplied payload. Negative codes carry a sender and value.
+  static bool FaultSignalInfo(const SigInfo& Info) {
+    return Info.Code > 0 && Info.Code != SiKernel &&
+           (Info.Signo == 4 || Info.Signo == 5 || Info.Signo == 7 || Info.Signo == 8 || Info.Signo == 11);
+  }
+
+  static Compat32::SigInfo32 CompatSignalInfo(const SigInfo& Info) {
+    Compat32::SigInfo32 Out {Info.Signo, Info.Errno, Info.Code, {}};
+    auto& Data = Out.Payload;
+    if (Info.Signo == SigSys && Info.Code == 1) {
+      uint64_t CallAddress;
+      std::memcpy(&CallAddress, Info.Raw, sizeof(CallAddress));
+      Data[0] = CallAddress;
+      std::memcpy(Data + 1, Info.Raw + 8, 8);
+    } else if (FaultSignalInfo(Info)) {
+      Data[0] = Info.Fault.Address;
+      const auto ReadWide = [&](size_t Offset) {
+        uint64_t Value {};
+        std::memcpy(&Value, Info.Raw + Offset, sizeof(Value));
+        return static_cast<uint32_t>(Value);
+      };
+      if (Info.Signo == SigBus && (Info.Code == 4 || Info.Code == 5)) Data[1] = ReadWide(8) & UINT16_MAX;
+      if (Info.Signo == SigSegv && Info.Code == 3) {
+        Data[2] = ReadWide(16);
+        Data[3] = ReadWide(24);
+      } else if (Info.Signo == SigSegv && Info.Code == 4) {
+        Data[2] = ReadWide(16);
+      } else if (Info.Signo == SigTrap && Info.Code == 6) {
+        Data[1] = ReadWide(8);
+        std::memcpy(Data + 2, Info.Raw + 16, 8);
+      }
+    } else if (Info.Code == -5 || (Info.Signo == 29 && Info.Code > 0 && Info.Code <= 6)) {
+      int64_t Band {};
+      std::memcpy(&Band, Info.Raw, sizeof(Band));
+      Data[0] = Band;
+      std::memcpy(Data + 1, Info.Raw + 8, 4);
+    } else if (Info.Code == SiTimer) {
+      Data[0] = Info.Timer.Tid;
+      Data[1] = Info.Timer.Overrun;
+      Data[2] = Info.Timer.Value;
+    } else if (Info.Signo == SigChld && Info.Code > 0 && Info.Code <= CldContinued) {
+      Data[0] = Info.Child.Pid;
+      Data[1] = Info.Child.Uid;
+      Data[2] = Info.Child.Status;
+      Data[3] = Info.Child.Utime;
+      Data[4] = Info.Child.Stime;
+    } else {
+      Data[0] = Info.Kill.Pid;
+      Data[1] = Info.Kill.Uid;
+      Data[2] = Info.Kill.Value;
+    }
+    return Out;
+  }
+
+  bool ReadSignalInfo(uint64_t Address, SigInfo& Info, bool Compat) {
+    if (!Compat) return ReadStruct(Address, Info);
+    Compat32::SigInfo32 In {};
+    if (!ReadStruct(Address, In)) return false;
+    Info.Signo = In.Signo;
+    Info.Errno = In.Errno;
+    Info.Code = In.Code;
+    const auto& Data = In.Payload;
+    if (Info.Signo == SigSys && Info.Code == 1) {
+      const uint64_t CallAddress = Data[0];
+      std::memcpy(Info.Raw, &CallAddress, sizeof(CallAddress));
+      std::memcpy(Info.Raw + 8, Data + 1, 8);
+    } else if (FaultSignalInfo(Info)) {
+      Info.Fault.Address = Data[0];
+      const auto WriteWide = [&](size_t Offset, uint64_t Value) { std::memcpy(Info.Raw + Offset, &Value, sizeof(Value)); };
+      if (Info.Signo == SigBus && (Info.Code == 4 || Info.Code == 5)) WriteWide(8, Data[1] & UINT16_MAX);
+      if (Info.Signo == SigSegv && Info.Code == 3) {
+        WriteWide(16, Data[2]);
+        WriteWide(24, Data[3]);
+      } else if (Info.Signo == SigSegv && Info.Code == 4) {
+        WriteWide(16, Data[2]);
+      } else if (Info.Signo == SigTrap && Info.Code == 6) {
+        WriteWide(8, Data[1]);
+        std::memcpy(Info.Raw + 16, Data + 2, 8);
+      }
+    } else if (Info.Code == -5 || (Info.Signo == 29 && Info.Code > 0 && Info.Code <= 6)) {
+      const int64_t Band = static_cast<int32_t>(Data[0]);
+      std::memcpy(Info.Raw, &Band, sizeof(Band));
+      std::memcpy(Info.Raw + 8, Data + 1, 4);
+    } else if (Info.Code == SiTimer) Info.Timer = {static_cast<int32_t>(Data[0]), static_cast<int32_t>(Data[1]), Data[2]};
+    else if (Info.Signo == SigChld && Info.Code > 0 && Info.Code <= CldContinued)
+      Info.Child = {Data[0], Data[1], static_cast<int32_t>(Data[2]), 0, static_cast<int32_t>(Data[3]), static_cast<int32_t>(Data[4])};
+    else Info.Kill = {Data[0], Data[1], Data[2]};
+    return true;
+  }
+
+  int64_t LegacySignal(uint64_t Number, uint64_t Handler) {
+    if (!Number || Number > SigMax || Number == SigKill || Number == SigStop) return Invalid;
+    auto& Action = Task->SignalActions[Number - 1];
+    const auto Previous = Action[0];
+    Action = {Handler, SaCompat | SaResetHand | SaNoDefer, 0, 0};
+    if (SignalIgnored(*Task, Number)) {
+      Task->SharedPending.Discard(SignalBit(Number));
+      for (auto& Thread : Threads) {
+        if (Thread.Core && Thread.PID == Task->PID) Thread.Pending.Discard(SignalBit(Number));
+      }
+    }
+    return Previous;
+  }
+
+  static constexpr auto CompatSignalRegisters = [] {
+    using namespace FEXCore::X86State;
+    return std::array {REG_RDI, REG_RSI, REG_RBP, REG_RSP, REG_RBX, REG_RDX, REG_RCX, REG_RAX};
+  }();
+
+  void ResetSignalFP(CoreFrame* Frame) {
+    using namespace FEXCore::X86State;
+    auto& State = Frame->State;
+    const std::array<__uint128_t, 16> Registers {};
+    Current->Core->CTX->SetXMMRegistersFromState(Current->Core, Registers.data(), Registers.data());
+    State.mxcsr = 0x1f80;
+    State.FCW = 0x037f;
+    State.FIP = 0;
+    State.AbridgedFTW = 0;
+    State.flags[X87FLAG_TOP_LOC] = 0;
+    for (const auto& Flag : X87SignalFlags) State.flags[Flag.first] = 0;
+    std::memset(State.mm, 0, sizeof(State.mm));
+  }
+
+  template<typename FPState>
+  bool WriteSignalXstate(uint64_t Address, FPState& FP, const std::array<__uint128_t, 16>& YMM, bool Compat) {
+    using namespace Switch2Guest;
+    const auto Metadata = SignalXstateMetadata(Compat);
+    std::memcpy(reinterpret_cast<uint8_t*>(&FP) + sizeof(FP) - sizeof(Metadata), &Metadata, sizeof(Metadata));
+    SignalXstateExtension Extension {};
+    Extension.Features = 3;
+    if (std::ranges::any_of(YMM, [](auto Value) { return Value != 0; })) Extension.Features |= 4;
+    Extension.YMM = YMM;
+    Extension.Magic = SignalXstateMagic2;
+    return !CopyOut(Address, FP) &&
+           CopyOutBytes(Address + sizeof(FP), &Extension, SignalXstateBytes - 512);
+  }
+
+  template<typename FPState>
+  bool ReadSignalXstate(uint64_t Address, FPState& FP, std::array<__uint128_t, 16>& YMM, uint64_t& Features, bool Compat) {
+    using namespace Switch2Guest;
+    if (!ReadStruct(Address, FP)) return false;
+    SignalXstateSoftware Metadata;
+    std::memcpy(&Metadata, reinterpret_cast<const uint8_t*>(&FP) + sizeof(FP) - sizeof(Metadata), sizeof(Metadata));
+    Features = 3;
+    if (Metadata.Magic != SignalXstateMagic1) return true;
+    uint32_t Magic;
+    if (!ReadStruct(Address + sizeof(FP) + SignalXstateSize - 512, Magic)) return false;
+    if (Magic != SignalXstateMagic2) return true;
+    if ((Address + (Compat ? SignalCompatFsaveBytes : 0)) % 64) return false;
+    SignalXstateExtension Extension {};
+    if (!CopyIn(Address + sizeof(FP), &Extension, SignalXstateSize - 512) || !Extension.HasValidHeader()) return false;
+    Features = Extension.Features & Metadata.Features;
+    if (Features & 4) YMM = Extension.YMM;
+    return true;
+  }
+
+  bool EnterCompatSignal(CoreFrame* Frame, const SigInfo& Info, const std::array<uint64_t, 4>& Action,
+                         const CoreFrame::SynchronousFaultDataStruct* Fault) {
+    using namespace FEXCore::X86State;
+    auto& State = Frame->State;
+    const bool RT = Action[1] & SaSigInfo;
+    const auto SP = static_cast<uint32_t>(State.gregs[REG_RSP]);
+    const auto& Alt = Current->AltStack;
+    const bool OnAlt = OnSignalStack(Alt, SP);
+    const auto Top = (Action[1] & SaOnStack) && Alt[1] != StackDisabled && !OnAlt ? Alt[0] + Alt[2] : SP;
+    const auto FrameSize = RT ? sizeof(Compat32::RtSignalFrame32) : sizeof(Compat32::SignalFrame32);
+    if (Top < Switch2Guest::SignalXstateBytes + Switch2Guest::SignalCompatFsaveBytes + FrameSize + 83 || Top > (uint64_t {1} << 32) ||
+        !(Task->Memory.Query(Action[0]).Flags & PF_X)) return false;
+    const auto FPAddress = static_cast<uint32_t>(((Top - Switch2Guest::SignalXstateBytes) & ~uint64_t {63}) - Switch2Guest::SignalCompatFsaveBytes);
+    const auto Address = static_cast<uint32_t>(((FPAddress - FrameSize) & ~uint64_t {15}) - 4);
+    if ((OnAlt || Top != SP) && Address < Alt[0]) return false;
+    uint32_t Restorer = Action[2];
+    if (!(Action[1] & SaRestorer)) {
+      const auto& Ranges = Task->Vmas.Ranges();
+      const auto Vdso = std::ranges::find_if(Ranges, [](const auto& Range) {
+        return Range.Special == Switch2Guest::Vma::Vdso && Range.Start < Switch2Guest::CompatTaskSize;
+      });
+      if (Vdso != Ranges.end()) Restorer = Vdso->Start + (RT ? GuestVdso32RtSigreturn : GuestVdso32Sigreturn);
+      else if (!RT) Restorer = Address + offsetof(Compat32::SignalFrame32, Code);
+      else return false;
+    }
+    const auto Mask = Current->SuspendMask.value_or(Current->SignalMask);
+    Compat32::SignalContext32 Context {};
+    Context.GS = State.gs_idx;
+    Context.FS = State.fs_idx;
+    Context.ES = State.es_idx;
+    Context.DS = State.ds_idx;
+    Context.CS = State.cs_idx;
+    Context.SS = State.ss_idx;
+    Context.IP = State.rip;
+    Context.Flags = Current->Core->CTX->ReconstructCompactedEFLAGS(Current->Core, false, nullptr, 0);
+    Context.SignalSP = SP;
+    Context.Mask = Mask;
+    Context.FP = FPAddress;
+    uint32_t Registers[8];
+    for (size_t I = 0; I < CompatSignalRegisters.size(); ++I) Registers[I] = State.gregs[CompatSignalRegisters[I]];
+    std::memcpy(&Context.DI, Registers, sizeof(Registers));
+    if (Fault) {
+      Context.Trap = Fault->TrapNo;
+      Context.Error = Fault->err_code;
+      if (Fault->TrapNo == X86_TRAPNO_PF) Context.CR2 = Fault->FaultAddress;
+    }
+
+    Compat32::SignalFP32 FP {};
+    std::array<__uint128_t, 16> XMM {}, YMM {};
+    Current->Core->CTX->ReconstructXMMRegisters(Current->Core, XMM.data(), YMM.data());
+    std::memcpy(FP.XMM, XMM.data(), sizeof(FP.XMM));
+    // The 64-bit Linux kernel saves XMM8–15 in the reserved part of the compat FXSAVE image.
+    std::memcpy(FP.Padding, XMM.data() + 8, sizeof(FP.XMM));
+    FP.MXCSR = State.mxcsr;
+    FP.Control = State.FCW | 0xffff0000;
+    FP.IP = State.FIP;
+    FP.CS = State.cs_idx;
+    FP.DS = State.ds_idx | 0xffff0000;
+    const auto TopRegister = State.flags[X87FLAG_TOP_LOC] & 7;
+    FP.SavedStatus = TopRegister << 11;
+    for (const auto [Flag, Bit] : X87SignalFlags) FP.SavedStatus |= (State.flags[Flag] & 1) << Bit;
+    FP.Status = FP.SavedStatus | 0xffff0000;
+    FP.Tag = 0xffff0000;
+    for (size_t I = 0; I < 8; ++I) {
+      const auto Physical = (I + TopRegister) % 8;
+      std::memcpy(FP.ST[I], State.mm[Physical], sizeof(FP.ST[I]));
+      std::memcpy(FP.FXST[I], State.mm[Physical], sizeof(State.mm[0]));
+      uint64_t Significand;
+      uint16_t Exponent;
+      std::memcpy(&Significand, FP.ST[I], sizeof(Significand));
+      std::memcpy(&Exponent, FP.ST[I] + 8, sizeof(Exponent));
+      Exponent &= 0x7fff;
+      unsigned Tag = 3;
+      if (State.AbridgedFTW & (1u << Physical))
+        Tag = !Exponent && !Significand ? 1 : (!Exponent || Exponent == 0x7fff || !(Significand >> 63)) ? 2 : 0;
+      FP.Tag |= Tag << (2 * Physical);
+    }
+    FP.FXEnv[0] = State.FCW | (uint32_t {FP.SavedStatus} << 16);
+    FP.FXEnv[1] = State.AbridgedFTW;
+    FP.FXEnv[2] = FP.IP;
+    FP.FXEnv[3] = FP.CS;
+    FP.Reserved = 0xffc0;
+    if (!WriteSignalXstate(FPAddress, FP, YMM, true)) return false;
+
+    uint32_t InfoPointer {}, ContextPointer {};
+    if (RT) {
+      Compat32::RtSignalFrame32 Guest {};
+      Guest.Restorer = Restorer;
+      Guest.Signal = Info.Signo;
+      Guest.InfoPointer = InfoPointer = Address + offsetof(Compat32::RtSignalFrame32, Info);
+      Guest.ContextPointer = ContextPointer = Address + offsetof(Compat32::RtSignalFrame32, Context);
+      Guest.Info = CompatSignalInfo(Info);
+      Guest.Context.Flags = Switch2Guest::SignalUcFpXstate;
+      Guest.Context.Stack = {static_cast<uint32_t>(Alt[0]), OnAlt ? 1u : static_cast<uint32_t>(Alt[1]), static_cast<uint32_t>(Alt[2])};
+      Guest.Context.Machine = Context;
+      Guest.Context.Mask[0] = Mask;
+      Guest.Context.Mask[1] = Mask >> 32;
+      constexpr uint8_t Code[] {0xb8, 173, 0, 0, 0, 0xcd, 0x80, 0};
+      std::memcpy(Guest.Code, Code, sizeof(Code));
+      if (CopyOut(Address, Guest)) return false;
+    } else {
+      Compat32::SignalFrame32 Guest {};
+      Guest.Restorer = Restorer;
+      Guest.Signal = Info.Signo;
+      Guest.Machine = Context;
+      Guest.ExtraMask = Mask >> 32;
+      constexpr uint8_t Code[] {0x58, 0xb8, 119, 0, 0, 0, 0xcd, 0x80};
+      std::memcpy(Guest.Code, Code, sizeof(Code));
+      if (CopyOut(Address, Guest)) return false;
+    }
+
+    if (Alt[1] & StackAutodisarm) Current->AltStack = {0, StackDisabled, 0};
+    Current->SuspendMask.reset();
+    Current->SignalMask |= Action[3] | ((Action[1] & SaNoDefer) ? 0 : SignalBit(Info.Signo));
+    Current->SignalMask &= ~Unblockable;
+    if (Action[1] & SaResetHand) Task->SignalActions[Info.Signo - 1][0] = SigDefault;
+    State.gregs[REG_RSP] = Address;
+    State.gregs[REG_RAX] = Info.Signo;
+    State.gregs[REG_RDX] = InfoPointer;
+    State.gregs[REG_RCX] = ContextPointer;
+    State.cs_idx = Compat32::SelectorUser32Code;
+    State.ds_idx = State.es_idx = State.ss_idx = Compat32::SelectorUserData;
+    Current->Core->CTX->SetFlagsFromCompactedEFLAGS(Current->Core, Context.Flags & ~(0x100u | 0x400u | 0x10000u));
+    ResetSignalFP(Frame);
+    State.rip = Action[0];
+    return true;
+  }
+
+  bool ReturnCompatSignal(CoreFrame* Frame, bool RT) {
+    using namespace FEXCore::X86State;
+    auto& State = Frame->State;
+    const auto SP = static_cast<uint32_t>(State.gregs[REG_RSP]);
+    const uint32_t RestorerPop = RT ? 4 : 8;
+    if (SP < RestorerPop) return false;
+    const auto Address = SP - RestorerPop;
+    Compat32::SignalContext32 Context;
+    uint64_t Mask;
+    auto Alt = Current->AltStack;
+    if (RT) {
+      Compat32::RtSignalFrame32 Guest {};
+      if (!ReadStruct(Address, Guest)) return false;
+      Context = Guest.Context.Machine;
+      Mask = Guest.Context.Mask[0] | (uint64_t {Guest.Context.Mask[1]} << 32);
+      const auto Stack = Guest.Context.Stack;
+      RestoreSignalStack(Alt, Stack.Pointer, Stack.Flags, Stack.Size);
+    } else {
+      Compat32::SignalFrame32 Guest {};
+      if (!ReadStruct(Address, Guest)) return false;
+      Context = Guest.Machine;
+      Mask = Context.Mask | (uint64_t {Guest.ExtraMask} << 32);
+    }
+    Context.CS |= 3;
+    Context.SS |= 3;
+    if (Context.CS != Compat32::SelectorUser32Code && Context.CS != Compat32::SelectorUser64Code) return false;
+    const auto DataSegment = [&](uint16_t Selector) -> bool {
+      if (Selector < 4) return true;
+      const auto& Entry = *FEXCore::Core::CPUState::GetSegmentFromIndex(State, Selector);
+      return (Selector & 3) == 3 && Entry.P && (!(Entry.Type & 8) || (Entry.Type & 2));
+    };
+    if (!DataSegment(Context.DS) || !DataSegment(Context.ES) || !DataSegment(Context.FS) || !DataSegment(Context.GS)) return false;
+    const auto& StackSegment = *FEXCore::Core::CPUState::GetSegmentFromIndex(State, Context.SS);
+    if (!StackSegment.P || (StackSegment.Type & 0xA) != 2) return false;
+    if (Context.FP) {
+      Compat32::SignalFP32 FP {};
+      std::array<__uint128_t, 16> XMM {}, YMM {};
+      uint64_t Features;
+      if (!ReadSignalXstate(Context.FP, FP, YMM, Features, true)) return false;
+      if (Features & 2) {
+        std::memcpy(XMM.data(), FP.XMM, sizeof(FP.XMM));
+        std::memcpy(XMM.data() + 8, FP.Padding, sizeof(FP.XMM));
+      }
+      Current->Core->CTX->SetXMMRegistersFromState(Current->Core, XMM.data(), YMM.data());
+      State.mxcsr = FP.MXCSR & 0xffc0;
+      State.FCW = FP.Control;
+      State.FIP = FP.IP;
+      State.AbridgedFTW = 0;
+      const auto TopRegister = (FP.Status >> 11) & 7;
+      State.flags[X87FLAG_TOP_LOC] = TopRegister;
+      for (const auto [Flag, Bit] : X87SignalFlags) State.flags[Flag] = (FP.Status >> Bit) & 1;
+      for (size_t I = 0; I < 8; ++I) {
+        const auto Physical = (I + TopRegister) % 8;
+        if (((FP.Tag >> (2 * Physical)) & 3) != 3) State.AbridgedFTW |= 1u << Physical;
+        std::memcpy(State.mm[Physical], FP.ST[I], sizeof(FP.ST[I]));
+      }
+    } else {
+      ResetSignalFP(Frame);
+    }
+    uint32_t Registers[8];
+    std::memcpy(Registers, &Context.DI, sizeof(Registers));
+    for (size_t I = 0; I < CompatSignalRegisters.size(); ++I) State.gregs[CompatSignalRegisters[I]] = Registers[I];
+    State.cs_idx = Context.CS;
+    State.ss_idx = Context.SS;
+    State.ds_idx = Context.DS;
+    State.es_idx = Context.ES;
+    State.fs_idx = Context.FS;
+    State.gs_idx = Context.GS;
+    const auto Base = [&](uint16_t Selector) {
+      return FEXCore::Core::CPUState::CalculateGDTBase(*FEXCore::Core::CPUState::GetSegmentFromIndex(State, Selector));
+    };
+    State.ds_cached = Base(Context.DS);
+    State.es_cached = Base(Context.ES);
+    State.ss_cached = Base(Context.SS);
+    State.fs_cached = Base(Context.FS);
+    State.gs_cached = Base(Context.GS);
+    State.rip = Context.IP;
+    Current->SignalMask = Mask & ~Unblockable;
+    Current->AltStack = Alt;
+    const auto Flags = Current->Core->CTX->ReconstructCompactedEFLAGS(Current->Core, false, nullptr, 0);
+    constexpr uint32_t UserFlags = 0x50dd5; // OF, DF, TF, SF, ZF, AF, PF, CF, RF, AC
+    Current->Core->CTX->SetFlagsFromCompactedEFLAGS(Current->Core, (Flags & ~UserFlags) | (Context.Flags & UserFlags));
+    return true;
+  }
+
   bool EnterSignalHandler(CoreFrame* Frame, const SigInfo& Info,
                           const CoreFrame::SynchronousFaultDataStruct* Fault = nullptr) {
     using namespace FEXCore::X86State;
     auto& State = Frame->State;
     const auto Signal = static_cast<uint32_t>(Info.Signo);
     const auto Action = Task->SignalActions[Signal - 1];
+    if (Action[1] & SaCompat) return EnterCompatSignal(Frame, Info, Action, Fault);
     const uint64_t Mask = SignalBit(Signal);
     const auto SP = State.gregs[REG_RSP];
     const auto& Alt = Current->AltStack;
-    const bool OnAlt = Alt[1] == 0 && SP >= Alt[0] && SP - Alt[0] < Alt[2];
-    const bool UseAlt = (Action[1] & SaOnStack) && Alt[1] == 0 && !OnAlt;
+    const bool OnAlt = OnSignalStack(Alt, SP);
+    const bool UseAlt = (Action[1] & SaOnStack) && Alt[1] != StackDisabled && !OnAlt;
     const auto Top = UseAlt ? Alt[0] + Alt[2] : SP;
-    if (Top < sizeof(GuestSignalFrame) + 152 || !Action[2] ||
+    const auto RedZone = UseAlt ? 0u : 128u;
+    if (Top < sizeof(GuestSignalFrame) + RedZone + Switch2Guest::SignalXstateBytes + 86 || !(Action[1] & SaRestorer) || !Action[2] ||
         !(Task->Memory.Query(Action[0]).Flags & PF_X)) return false;
-    const auto Address = ((Top - 128 - sizeof(GuestSignalFrame)) & ~uint64_t {15}) - 8;
+    const auto FPAddress = (Top - RedZone - Switch2Guest::SignalXstateBytes) & ~uint64_t {63};
+    const auto Address = ((FPAddress - sizeof(GuestSignalFrame)) & ~uint64_t {15}) - 8;
+    if ((OnAlt || UseAlt) && Address < Alt[0]) return false;
     GuestSignalFrame Guest {};
     Guest.Restorer = Action[2];
     Guest.Info = Info;
+    Guest.Context.Flags = Switch2Guest::SignalUcFpXstate;
     Guest.Context.Stack.Pointer = Alt[0];
     Guest.Context.Stack.Flags = OnAlt ? 1 : Alt[1];
     Guest.Context.Stack.Size = Alt[2];
@@ -18260,27 +19519,29 @@ private:
     auto& Context = Guest.Context.Machine;
     for (size_t I = 0; I < SignalRegisters.size(); ++I) Context.Registers[I] = State.gregs[SignalRegisters[I]];
     Context.Registers[16] = State.rip;
+    Context.Registers[18] = State.cs_idx | (uint64_t {State.ss_idx} << 48);
     Context.Registers[17] = Current->Core->CTX->ReconstructCompactedEFLAGS(Current->Core, false, nullptr, 0);
     if (Fault) {
       Context.Registers[19] = Fault->err_code;
       Context.Registers[20] = Fault->TrapNo;
       if (Fault->TrapNo == X86_TRAPNO_PF) Context.Registers[22] = Fault->FaultAddress;
     }
-    Context.FP = Address + offsetof(GuestSignalFrame, FP);
+    Context.FP = FPAddress;
+    GuestSignalFP FP {};
     std::array<__uint128_t, 16> XMM {}, YMM {};
     Current->Core->CTX->ReconstructXMMRegisters(Current->Core, XMM.data(), YMM.data());
-    std::memcpy(Guest.FP.XMM, XMM.data(), sizeof(XMM));
-    Guest.FP.MXCSR = State.mxcsr;
-    Guest.FP.MXCSRMask = 0xffc0;
-    Guest.FP.Control = State.FCW;
-    Guest.FP.Tag = State.AbridgedFTW;
-    Guest.FP.IP = State.FIP;
+    std::memcpy(FP.XMM, XMM.data(), sizeof(XMM));
+    FP.MXCSR = State.mxcsr;
+    FP.MXCSRMask = 0xffc0;
+    FP.Control = State.FCW;
+    FP.Tag = State.AbridgedFTW;
+    FP.IP = State.FIP;
     const auto TopRegister = State.flags[X87FLAG_TOP_LOC] & 7;
-    Guest.FP.Status = TopRegister << 11;
-    for (const auto [Flag, Bit] : X87SignalFlags) Guest.FP.Status |= (State.flags[Flag] & 1) << Bit;
-    for (size_t I = 0; I < 8; ++I) std::memcpy(Guest.FP.ST[I], State.mm[(I + TopRegister) % 8], sizeof(State.mm[0]));
-    if (CopyOut(Address, Guest)) return false;
-    Current->SignalFrames.push_back({Address, YMM});
+    FP.Status = TopRegister << 11;
+    for (const auto [Flag, Bit] : X87SignalFlags) FP.Status |= (State.flags[Flag] & 1) << Bit;
+    for (size_t I = 0; I < 8; ++I) std::memcpy(FP.ST[I], State.mm[(I + TopRegister) % 8], sizeof(State.mm[0]));
+    if (!WriteSignalXstate(FPAddress, FP, YMM, false) || CopyOut(Address, Guest)) return false;
+    if (Alt[1] & StackAutodisarm) Current->AltStack = {0, StackDisabled, 0};
     Current->SuspendMask.reset();
     Current->SignalMask |= Action[3] | ((Action[1] & SaNoDefer) ? 0 : Mask);
     Current->SignalMask &= ~Unblockable;
@@ -18290,46 +19551,90 @@ private:
     State.gregs[REG_RSI] = Address + offsetof(GuestSignalFrame, Info);
     State.gregs[REG_RDX] = Address + offsetof(GuestSignalFrame, Context);
     State.gregs[REG_RAX] = 0;
+    State.cs_idx = Compat32::SelectorUser64Code;
+    State.ss_idx = Compat32::SelectorUserData;
+    Current->Core->CTX->SetFlagsFromCompactedEFLAGS(Current->Core,
+      Context.Registers[17] & ~(0x100u | 0x400u | 0x10000u));
+    ResetSignalFP(Frame);
     State.rip = Action[0];
     return true;
   }
 
   bool ReturnGuestSignal(CoreFrame* Frame) {
     using namespace FEXCore::X86State;
-    if (Current->SignalFrames.empty()) return false;
-    const auto& Saved = Current->SignalFrames.back();
-    if (Frame->State.gregs[REG_RSP] != Saved.FrameAddress + 8) return false;
+    const auto SP = Frame->State.gregs[REG_RSP];
+    if (SP < 8) return false;
     GuestSignalFrame Guest {};
-    if (!CopyIn(Saved.FrameAddress, &Guest, sizeof(Guest))) return false;
+    if (!ReadStruct(SP - 8, Guest)) return false;
     auto& State = Frame->State;
-    std::array<__uint128_t, 16> XMM {};
-    std::memcpy(XMM.data(), Guest.FP.XMM, sizeof(XMM));
-    Current->Core->CTX->SetXMMRegistersFromState(Current->Core, XMM.data(), Saved.YMM.data());
-    State.mxcsr = Guest.FP.MXCSR & Guest.FP.MXCSRMask & 0xffc0;
-    State.FCW = Guest.FP.Control;
-    State.AbridgedFTW = Guest.FP.Tag;
-    State.FIP = Guest.FP.IP;
-    const auto TopRegister = (Guest.FP.Status >> 11) & 7;
+    GuestSignalFP FP {};
+    std::array<__uint128_t, 16> XMM {}, YMM {};
+    uint64_t Features {};
+    const auto FPAddress = Guest.Context.Machine.FP;
+    if (FPAddress && !ReadSignalXstate(FPAddress, FP, YMM, Features, false)) return false;
+    if (Features & 2) std::memcpy(XMM.data(), FP.XMM, sizeof(XMM));
+    Current->Core->CTX->SetXMMRegistersFromState(Current->Core, XMM.data(), YMM.data());
+    State.mxcsr = FPAddress ? FP.MXCSR & 0xffc0 : 0x1f80;
+    State.FCW = Features & 1 ? FP.Control : 0x37f;
+    State.AbridgedFTW = Features & 1 ? FP.Tag : 0;
+    State.FIP = Features & 1 ? FP.IP : 0;
+    const auto Status = Features & 1 ? FP.Status : 0;
+    const auto TopRegister = (Status >> 11) & 7;
     State.flags[X87FLAG_TOP_LOC] = TopRegister;
-    for (const auto [Flag, Bit] : X87SignalFlags) State.flags[Flag] = (Guest.FP.Status >> Bit) & 1;
-    for (size_t I = 0; I < 8; ++I) std::memcpy(State.mm[(I + TopRegister) % 8], Guest.FP.ST[I], sizeof(State.mm[0]));
-    Current->SignalFrames.pop_back();
+    for (const auto [Flag, Bit] : X87SignalFlags) State.flags[Flag] = (Status >> Bit) & 1;
+    for (size_t I = 0; I < 8; ++I) {
+      auto& Register = State.mm[(I + TopRegister) % 8];
+      if (Features & 1) std::memcpy(Register, FP.ST[I], sizeof(Register));
+      else std::memset(Register, 0, sizeof(Register));
+    }
     const auto& Context = Guest.Context.Machine;
     for (size_t I = 0; I < SignalRegisters.size(); ++I) State.gregs[SignalRegisters[I]] = Context.Registers[I];
+    const auto CS = static_cast<uint16_t>(Context.Registers[18]);
+    if (CS != Compat32::SelectorUser64Code && CS != Compat32::SelectorUser32Code) return false;
+    State.cs_idx = CS;
+    State.ss_idx = Compat32::SelectorUserData;
     State.rip = Context.Registers[16];
-    Current->SignalMask = Guest.Context.Mask[0] & ~((1ULL << 8) | (1ULL << 18));
+    Current->SignalMask = Guest.Context.Mask[0] & ~Unblockable;
+    const auto& Stack = Guest.Context.Stack;
+    RestoreSignalStack(Current->AltStack, Stack.Pointer, Stack.Flags, Stack.Size);
     Current->Core->CTX->SetFlagsFromCompactedEFLAGS(Current->Core, Context.Registers[17]);
     return true;
   }
 
-  int64_t SignalAction(uint64_t Number, uint64_t Input, uint64_t Output, uint64_t Size) {
+  // Compat32Layout: the i386 struct sigaction (4-byte handler, flags and restorer, then the 8-byte mask).
+  int64_t SignalAction(uint64_t Number, uint64_t Input, uint64_t Output, uint64_t Size, bool Compat32Layout = false, bool Legacy = false) {
     if (Size != 8 || !Number || Number > Task->SignalActions.size() || (Input && (Number == 9 || Number == 19))) return Invalid;
     auto& Action = Task->SignalActions[Number - 1];
     auto New = Action;
     if (Input) {
-      if (!ReadStruct(Input, New)) return Fault;
+      if (Legacy) {
+        Compat32::LegacySigAction32 Small {};
+        if (!ReadStruct(Input, Small)) return Fault;
+        New = {Small.Handler, Small.Flags | SaCompat, Small.Restorer, Small.Mask};
+      } else if (Compat32Layout) {
+        Compat32::SigAction32 Small {};
+        if (!CopyIn(Input, &Small, sizeof(Small))) return Fault;
+        New = {Small.Handler, Small.Flags | SaCompat, Small.Restorer, Small.Mask};
+      } else {
+        if (!ReadStruct(Input, New)) return Fault;
+        New[1] &= UINT32_MAX;
+      }
     }
-    if (Output && CopyOut(Output, Action)) return Fault;
+    if (Output) {
+      if (Legacy) {
+        const Compat32::LegacySigAction32 Small {static_cast<uint32_t>(Action[0]), static_cast<uint32_t>(Action[3]),
+                                                 static_cast<uint32_t>(Action[1]), static_cast<uint32_t>(Action[2])};
+        if (CopyOut(Output, Small)) return Fault;
+      } else if (Compat32Layout) {
+        const Compat32::SigAction32 Small {static_cast<uint32_t>(Action[0]), static_cast<uint32_t>(Action[1]),
+                                           static_cast<uint32_t>(Action[2]), Action[3]};
+        if (CopyOut(Output, Small)) return Fault;
+      } else {
+        auto Old = Action;
+        Old[1] &= UINT32_MAX;
+        if (CopyOut(Output, Old)) return Fault;
+      }
+    }
     New[3] &= ~Unblockable; // sigdelsetmask(SIGKILL, SIGSTOP)
     Action = New;
     // Linux do_sigaction: a newly ignored signal leaves every pending queue.
@@ -18343,43 +19648,66 @@ private:
   }
 
   int64_t SignalMask(uint64_t How, uint64_t Input, uint64_t Output, uint64_t Size) {
-    if (Size != 8 || (Input && How > 2)) return Invalid;
+    if ((Size != 8 && Size != 4) || (Input && How > 2)) return Invalid;
     auto& Mask = Current->SignalMask;
     uint64_t New {};
     if (Input) {
-      if (!ReadStruct(Input, New)) return Fault;
+      if (!CopyIn(Input, &New, Size)) return Fault;
+      if (Size == 4 && How == 2) New |= Mask & ~uint64_t {UINT32_MAX};
       if (How == 0) New |= Mask;
       if (How == 1) New = Mask & ~New;
       New &= ~((1ULL << 8) | (1ULL << 18));
     }
-    if (Output && CopyOut(Output, Mask)) return Fault;
+    const auto Old = Mask;
     if (Input) Mask = New;
+    if (Output && !CopyOutBytes(Output, &Old, Size)) return Fault;
     return 0;
   }
 
-  int64_t AltStack(uint64_t Input, uint64_t Output) {
+  int64_t AltStack(CoreFrame* Frame, uint64_t Input, uint64_t Output, bool Compat) {
     auto& Stack = Current->AltStack;
     auto New = Stack;
+    const auto SP = Frame->State.gregs[FEXCore::X86State::REG_RSP];
+    const bool OnStack = OnSignalStack(Stack, SP);
     if (Input) {
-      if (!ReadStruct(Input, New)) return Fault;
-      New[1] &= UINT32_MAX;
-      if (New[1] != 0 && New[1] != 2) return Invalid;
-      if (New[1] == 0 && New[2] < 2048) return -12;
-      if (New[1] == 2) New = {0, 2, 0};
+      if (OnStack) return -1;
+      if (Compat) {
+        Compat32::SignalStack32 Small {};
+        if (!ReadStruct(Input, Small)) return Fault;
+        New = {Small.Pointer, Small.Flags, Small.Size};
+      } else if (!ReadStruct(Input, New)) return Fault;
+      const auto [Pointer, Flags, Size] = New;
+      if (const auto Error = MakeSignalStack(New, Pointer, Flags & UINT32_MAX, Size); Error) return Error;
     }
-    if (Output && CopyOut(Output, Stack)) return Fault;
+    if (Output) {
+      auto Old = Stack;
+      if (OnStack) Old[1] = 1;
+      if (Compat) {
+        const Compat32::SignalStack32 Small {static_cast<uint32_t>(Old[0]), static_cast<uint32_t>(Old[1]), static_cast<uint32_t>(Old[2])};
+        if (CopyOut(Output, Small)) return Fault;
+      } else if (CopyOut(Output, Old)) return Fault;
+    }
     Stack = New;
     return 0;
   }
 
   // uname: the host and domain name of the caller's UTS namespace, zero padded to 64 bytes as Linux copies them.
-  int64_t UnameGuest(uint64_t Address) {
+  int64_t UnameGuest(uint64_t Address, size_t LegacyWidth = 0) {
+    // override_architecture: only PER_LINUX32 (personality 8, set by setarch i386 or linux32) reports i686; a 32-bit program
+    // started without it sees x86_64, as on a 64-bit kernel.
     char Names[6][65] {"Linux", "", "", "", "x86_64", ""};
+    if ((Task->Personality & 0xff) == 8) std::strcpy(Names[4], "i686");
     std::memcpy(Names[2], UnameRelease.data(), UnameRelease.size());
     std::memcpy(Names[3], UnameVersion.data(), UnameVersion.size());
     const auto& Uts = *Task->Ns.Uts;
     std::memcpy(Names[1], Uts.Hostname.data(), std::min<size_t>(Uts.Hostname.size(), 64));
     std::memcpy(Names[5], Uts.Domainname.data(), std::min<size_t>(Uts.Domainname.size(), 64));
+    if (LegacyWidth == 9) {
+      char Old[5][9] {};
+      for (size_t I = 0; I < 5; ++I) std::memcpy(Old[I], Names[I], 8);
+      return CopyOut(Address, Old);
+    }
+    if (LegacyWidth == 65) return CopyOutBytes(Address, Names, 5 * 65) ? 0 : Fault;
     return CopyOut(Address, Names);
   }
 
@@ -18413,12 +19741,15 @@ private:
   }
 
   // getrlimit (97), setrlimit (160) and prlimit64 (302).
-  int64_t PrLimit(uint64_t Pid, uint64_t Resource, uint64_t Input, uint64_t Output) {
+  int64_t PrLimit(uint64_t Pid, uint64_t Resource, uint64_t Input, uint64_t Output, uint32_t CompatInfinity = 0) {
     std::array<uint64_t, 2> New {};
     if (Input) {
-      if (Available(Input, PF_R) < sizeof(New)) return Fault;
-      if (!CopyIn(Input, New.data(), sizeof(New))) return Fault;
-    }
+      if (CompatInfinity) {
+        Compat32::Rlimit32 Small {};
+        if (!ReadStruct(Input, Small)) return Fault;
+        New = {Compat32::WidenRlimit(Small.Current), Compat32::WidenRlimit(Small.Maximum)};
+      } else if (!ReadStruct(Input, New)) return Fault;
+    } else if (CompatInfinity && !Output) return Fault;
     GuestProcess* Target = Task;
     const auto Id = Pid ? PidIn(static_cast<uint32_t>(Pid)) : 0;
     if (Id && Id != Task->PID) {
@@ -18446,6 +19777,9 @@ private:
       if (Resource == ResourceNofile && New[1] > DescriptorCount) return -1;
       if (New[1] > Limit[1] && !Task->Creds.Capable(CapSysResource)) return -1;
       Limit = New;
+    }
+    if (Output && CompatInfinity) {
+      return CopyOut(Output, Compat32::NarrowRlimit(Old[0], Old[1], CompatInfinity));
     }
     if (Output && CopyOut(Output, Old)) return Fault;
     return 0;
@@ -18476,7 +19810,7 @@ private:
     }
   }
 
-  int64_t SystemInfo(uint64_t Address) {
+  int64_t SystemInfo(uint64_t Address, bool Narrow = false) {
     // Linux x86-64 sysinfo has 64-bit counts and a fixed 112-byte layout.
     struct Info {
       int64_t Uptime;
@@ -18495,6 +19829,18 @@ private:
     // Linux reports nr_threads.
     Data.Processes = std::count_if(Threads.begin(), Threads.end(), [](const auto& Thread) { return Thread.Core && !Thread.Exited; });
     Data.MemUnit = 1;
+    if (Narrow) {
+      Compat32::Sysinfo32 Small {};
+      if (!Compat32::FitsSigned32(Data.Uptime)) return -75;
+      Small.Uptime = static_cast<int32_t>(Data.Uptime);
+      Small.Processes = Data.Processes;
+      unsigned Shift = 0;
+      if (Data.TotalRAM > UINT32_MAX) Shift = std::countr_zero(static_cast<unsigned>(GuestPageSize));
+      Small.MemUnit = 1U << Shift;
+      Small.TotalRAM = Data.TotalRAM >> Shift;
+      Small.FreeRAM = Data.FreeRAM >> Shift;
+      return CopyOut(Address, Small);
+    }
     return CopyOut(Address, Data);
   }
 
@@ -18570,14 +19916,14 @@ private:
     return CopyOut(ParamAddress, Priority) ? Fault : 0;
   }
 
-  int64_t SchedRrInterval(uint64_t PidArgument, uint64_t Address) {
+  int64_t SchedRrInterval(uint64_t PidArgument, uint64_t Address, bool Narrow = false) {
     const auto Pid = static_cast<int32_t>(PidArgument);
     if (Pid < 0) return Invalid;
     const auto* Thread = SchedTarget(Pid);
     if (!Thread) return -3;
     const auto Ns = Switch2Guest::Sched::RrInterval(Thread->Sched);
     const int64_t Time[] {static_cast<int64_t>(Ns / 1'000'000'000), static_cast<int64_t>(Ns % 1'000'000'000)};
-    return CopyOut(Address, Time) ? Fault : 0;
+    return WriteSignedWords(Address, Narrow, Time[0], Time[1]);
   }
 
   int64_t SchedSetAttr(uint64_t PidArgument, uint64_t Address, uint64_t Flags) {
@@ -18633,10 +19979,11 @@ private:
     return 0;
   }
 
-  int64_t GetAffinity(uint64_t Tid, uint64_t Size, uint64_t Address) {
+  int64_t GetAffinity(uint64_t Tid, uint64_t Size, uint64_t Address, bool Compat) {
     using namespace Switch2Guest::Sched;
     const auto Count = HostCpuCount();
-    const auto Bytes = AffinityBytes(Size, Count);
+    const auto Bytes = Compat ? (Size < (Count + 7) / 8 || (Size & 3) ? ErrInval : int64_t {(Count + 31) / 32 * 4}) :
+                                AffinityBytes(Size, Count);
     if (Bytes < 0) return Bytes;
     const auto* Thread = SchedTarget(static_cast<int32_t>(Tid));
     if (!Thread) return -3;
@@ -18824,28 +20171,28 @@ private:
   static constexpr int64_t NotPermitted = -1;
   static constexpr int64_t NotSupported = -95;
 
-  int64_t ClockGuest(uint64_t ClockId, uint64_t Address) {
+  int64_t ClockGuest(uint64_t ClockId, uint64_t Address, bool Narrow = false) {
     uint64_t Ns {};
     if (const auto Error = ReadClock(Switch2Guest::DecodeClock(static_cast<int32_t>(ClockId)), Ns)) return Error;
     const int64_t Time[] {static_cast<int64_t>(Ns / 1'000'000'000), static_cast<int64_t>(Ns % 1'000'000'000)};
-    return CopyOut(Address, Time);
+    return WriteSignedWords(Address, Narrow, Time[0], Time[1]);
   }
 
-  int64_t ClockResolution(uint64_t ClockId, uint64_t Address) {
+  int64_t ClockResolution(uint64_t ClockId, uint64_t Address, bool Narrow = false) {
     const auto Clock = Switch2Guest::DecodeClock(static_cast<int32_t>(ClockId));
     if (Clock.Kind == Switch2Guest::ClockKind::Invalid) return Invalid;
     if ((Clock.Kind == Switch2Guest::ClockKind::ProcessCpu || Clock.Kind == Switch2Guest::ClockKind::ThreadCpu) &&
         static_cast<int32_t>(ClockId) < 0 && !CpuClockValid(Clock)) return Invalid;
     if (!Address) return 0;
     const int64_t Time[] {0, static_cast<int64_t>(Switch2Guest::ResolutionNs(Clock))};
-    return CopyOut(Address, Time);
+    return WriteSignedWords(Address, Narrow, Time[0], Time[1]);
   }
 
-  int64_t GetTimeOfDay(uint64_t TimeValue, uint64_t Timezone) {
+  int64_t GetTimeOfDay(uint64_t TimeValue, uint64_t Timezone, bool Narrow = false) {
     if (TimeValue) {
       const auto Ns = RealTimeNs();
       const int64_t Value[] {static_cast<int64_t>(Ns / 1'000'000'000), static_cast<int64_t>(Ns % 1'000'000'000 / 1000)};
-      if (CopyOut(TimeValue, Value)) return Fault;
+      if (const auto Error = WriteSignedWords(TimeValue, Narrow, Value[0], Value[1])) return Error;
     }
     if (Timezone) {
       const int32_t Zone[] {TimezoneMinutesWest, TimezoneDstTime};
@@ -18854,9 +20201,10 @@ private:
     return 0;
   }
 
-  int64_t TimeGuest(uint64_t Address) {
+  int64_t TimeGuest(uint64_t Address, bool Narrow = false) {
     const int64_t Seconds = RealTimeNs() / 1'000'000'000;
-    if (Address && CopyOut(Address, Seconds)) return Fault;
+    if (Narrow && !Compat32::FitsSigned32(Seconds)) return -75;
+    if (Address && WriteSignedWords(Address, Narrow, Seconds)) return Fault;
     return Seconds;
   }
 
@@ -18871,12 +20219,11 @@ private:
     return 0;
   }
 
-  int64_t SetTimeOfDay(uint64_t TimeValue, uint64_t Timezone) {
+  int64_t SetTimeOfDay(uint64_t TimeValue, uint64_t Timezone, bool Narrow = false) {
     int64_t Value[2] {};
     int32_t Zone[2] {};
     if (TimeValue) {
-      if (Available(TimeValue, PF_R) < sizeof(Value)) return Fault;
-      if (!CopyIn(TimeValue, Value, sizeof(Value))) return Fault;
+      if (!ReadSignedWords(TimeValue, Value, Narrow)) return Fault;
       if (static_cast<uint64_t>(Value[1]) >= 1'000'000) return Invalid;
     }
     if (Timezone) {
@@ -18895,14 +20242,14 @@ private:
     return TimeValue ? SetRealtime(Value[0], Value[1] * 1000) : 0;
   }
 
-  int64_t ClockSetTime(uint64_t ClockId, uint64_t Address) {
+  int64_t ClockSetTime(uint64_t ClockId, uint64_t Address, bool Narrow = false) {
     const auto Clock = Switch2Guest::DecodeClock(static_cast<int32_t>(ClockId));
     // Dynamic CPU clocks validate their target, then can never be set. Every other clock but
     // CLOCK_REALTIME has no set operation (the static CPU clock ids included).
     if (static_cast<int32_t>(ClockId) < 0 && Clock.Kind != Switch2Guest::ClockKind::Invalid) return CpuClockValid(Clock) ? NotPermitted : Invalid;
     if (Clock.Kind != Switch2Guest::ClockKind::Realtime) return Invalid;
     int64_t Time[2] {};
-    if (!CopyIn(Address, Time, sizeof(Time))) return Fault;
+    if (!ReadSignedWords(Address, Time, Narrow)) return Fault;
     return SetRealtime(Time[0], Time[1]);
   }
 
@@ -18922,14 +20269,23 @@ private:
   // adjtimex and clock_adjtime(CLOCK_REALTIME). The validation and error order follow Linux
   // (timekeeping_validate_timex); the NTP discipline itself is not run: write modes store their
   // fields for read-back without steering the clock, except ADJ_SETOFFSET and ADJ_TAI.
-  int64_t AdjustTime(uint64_t Address) {
+  int64_t AdjustTime(uint64_t Address, bool Narrow = false) {
     constexpr uint32_t AdjOffset = 0x1, AdjFrequency = 0x2, AdjMaxError = 0x4, AdjEstError = 0x8, AdjStatus = 0x10,
                        AdjTimeConstant = 0x20, AdjTai = 0x80, AdjSetOffset = 0x100, AdjMicro = 0x1000, AdjNano = 0x2000,
                        AdjTick = 0x4000, AdjAdjtime = 0x8000, AdjSingleShot = 0x1, AdjReadOnly = 0x2000;
     constexpr int32_t StaNano = 0x2000, StaReadOnly = 0xff00, StaUnsync = 0x40;
     constexpr int64_t MaxFrequency = 500 * 65536, MaxPhase = 500'000'000;
     GuestTimex Request {};
-    if (!ReadStruct(Address, Request)) return Fault;
+    if (Narrow) {
+      Compat32::Timex32 Small {};
+      if (!ReadStruct(Address, Small)) return Fault;
+      Request = {Small.Modes, Small.Offset, Small.Frequency, Small.MaxError,
+                 Small.EstError, Small.Status, Small.Constant, Small.Precision,
+                 Small.Tolerance, Small.TimeSeconds, Small.TimeSub, Small.Tick,
+                 Small.PpsFrequency, Small.Jitter, Small.Shift, Small.Stability,
+                 Small.JitterCount, Small.CalibrationCount, Small.ErrorCount, Small.StabilityCount,
+                 Small.Tai, {}};
+    } else if (!ReadStruct(Address, Request)) return Fault;
     const bool CanSet = Task->Creds.Capable(Switch2Guest::CapSysTime);
     const auto Modes = Request.Modes;
     if (Modes & AdjAdjtime) {
@@ -18985,15 +20341,32 @@ private:
     Reply.Tolerance = MaxFrequency / 1;
     Reply.Tick = Ntp.Tick;
     Reply.Tai = static_cast<int32_t>(Realtime.TaiOffsetNs / 1'000'000'000);
-    if (CopyOut(Address, Reply)) return Fault;
+    if (Narrow) {
+      if (!Compat32::FitsSigned32(Reply.Offset, Reply.Frequency, Reply.MaxError,
+          Reply.EstError, Reply.Status, Reply.Constant,
+          Reply.Precision, Reply.Tolerance, Reply.TimeSeconds,
+          Reply.TimeSub, Reply.Tick, Reply.PpsFrequency,
+          Reply.Jitter, Reply.Shift, Reply.Stability,
+          Reply.JitterCount, Reply.CalibrationCount, Reply.ErrorCount,
+          Reply.StabilityCount, Reply.Tai)) return -75;
+      const Compat32::Timex32 Small {
+          Reply.Modes, static_cast<int32_t>(Reply.Offset), static_cast<int32_t>(Reply.Frequency),
+          static_cast<int32_t>(Reply.MaxError), static_cast<int32_t>(Reply.EstError), static_cast<int32_t>(Reply.Status),
+          static_cast<int32_t>(Reply.Constant), static_cast<int32_t>(Reply.Precision), static_cast<int32_t>(Reply.Tolerance),
+          static_cast<int32_t>(Reply.TimeSeconds), static_cast<int32_t>(Reply.TimeSub), static_cast<int32_t>(Reply.Tick),
+          static_cast<int32_t>(Reply.PpsFrequency), static_cast<int32_t>(Reply.Jitter), static_cast<int32_t>(Reply.Shift),
+          static_cast<int32_t>(Reply.Stability), static_cast<int32_t>(Reply.JitterCount), static_cast<int32_t>(Reply.CalibrationCount),
+          static_cast<int32_t>(Reply.ErrorCount), static_cast<int32_t>(Reply.StabilityCount), static_cast<int32_t>(Reply.Tai), {}};
+      if (CopyOut(Address, Small)) return Fault;
+    } else if (CopyOut(Address, Reply)) return Fault;
     return (Ntp.Status & StaUnsync) ? 5 : 0; // TIME_ERROR while unsynchronised, else TIME_OK
   }
 
-  int64_t ClockAdjustTime(uint64_t ClockId, uint64_t Address) {
+  int64_t ClockAdjustTime(uint64_t ClockId, uint64_t Address, bool Narrow = false) {
     const auto Clock = Switch2Guest::DecodeClock(static_cast<int32_t>(ClockId));
     if (Clock.Kind == Switch2Guest::ClockKind::Invalid) return Invalid;
     if (Clock.Kind != Switch2Guest::ClockKind::Realtime) return NotSupported;
-    return AdjustTime(Address);
+    return AdjustTime(Address, Narrow);
   }
 
   enum class XattrOp { Set, Get, List, Remove };
@@ -19181,7 +20554,7 @@ private:
 
   // The ioctl entry (vfs_ioctl): the requests every file answers, then those of its kind (anonymous inode, socket,
   // regular file, random device), and last the terminal requests, which answer ENOTTY for everything that is not one.
-  int64_t Ioctl(uint64_t FD, uint64_t Command, uint64_t Argument) {
+  int64_t Ioctl(uint64_t FD, uint64_t Command, uint64_t Argument, bool Compat = false) {
     auto* File = GetFile(FD);
     if (!File || File->PathOnly()) return BadFile;
     if (File->InputClient) PumpEvdev();
@@ -19195,7 +20568,7 @@ private:
       if (!CopyIn(Argument, &Enable, sizeof(Enable))) return Fault;
       return FileControl(FD, 4, (File->StatusFlags & ~04000u) | (Enable ? 04000u : 0));
     }
-    if (File->InputClient) return InputIoctl(*File, Command, Argument);
+    if (File->InputClient) return InputIoctl(*File, Command, Argument, Compat);
     if (File->AnonName) return AnonymousIoctl(*const_cast<OpenFile*>(File), Command, Argument);
     if (File->Inet && (Command == 0x541b || Command == 0x5411)) { // FIONREAD (SIOCINQ) and SIOCOUTQ
       // Deliberate: the host reports no send queue, so SIOCOUTQ is 0.
@@ -19845,10 +21218,19 @@ private:
     return (InputReady ? 1 : 0) | 4;
   }
 
-  int64_t ArchPrctl(FEXCore::Core::CpuStateFrame* Frame, uint64_t Code, uint64_t Value) {
+  int64_t ArchPrctl(FEXCore::Core::CpuStateFrame* Frame, uint64_t Code, uint64_t Value, bool Compat) {
+    if (Code == 0x1011) return 1; // ARCH_GET_CPUID
+    if (Code == 0x1012) return -19; // ARCH_SET_CPUID, no CPUID faulting
+    if (Compat) return Invalid;
     switch (Code) {
-    case 0x1001: Frame->State.gs_cached = Value; return 0;
-    case 0x1002: Frame->State.fs_cached = Value; return 0;
+    case 0x1001:
+      Frame->State.gs_idx = 0;
+      Frame->State.gs_cached = Value;
+      return 0;
+    case 0x1002:
+      Frame->State.fs_idx = 0;
+      Frame->State.fs_cached = Value;
+      return 0;
     case 0x1003:
     case 0x1004: {
       if (sizeof(uint64_t) > Available(Value, PF_W)) return Fault;
@@ -20077,18 +21459,18 @@ private:
     return OffsetError ? Fault : Written;
   }
 
-  int64_t VmspliceGuest(uint64_t FD, uint64_t Address, uint64_t Count, uint64_t Flags) {
+  int64_t VmspliceGuest(uint64_t FD, uint64_t Address, uint64_t Count, uint64_t Flags, bool Compat) {
     if (Flags & ~0xfULL) return Invalid;
     const auto* File = GetFile(FD);
     if (!File || !File->Pipe) return BadFile;
-    if ((File->StatusFlags & 3) == 0) return VectorIO(FD, Address, Count, false, std::nullopt, 0, true, Flags & 2);
+    if ((File->StatusFlags & 3) == 0) return VectorIO(FD, Address, Count, false, std::nullopt, 0, true, Flags & 2, Compat);
     struct IoVector { uint64_t Base, Size; };
     if (Count > 1024) return Invalid;
-    if (AccessiblePrefix(Address, Count * sizeof(IoVector), PF_R) != Count * sizeof(IoVector)) return Fault;
+    std::vector<std::array<uint64_t, 2>> Vectors;
+    if (const auto Error = ReadIovecs(Address, Count, Vectors, Compat)) return Error;
     int64_t Written {};
-    for (uint64_t Index = 0; Index < Count; ++Index) {
-      IoVector Vector {};
-      if (!CopyIn(Address + Index * sizeof(Vector), &Vector, sizeof(Vector))) return Fault;
+    for (const auto& Entry : Vectors) {
+      IoVector Vector {Entry[0], Entry[1]};
       while (Vector.Size) {
         const auto Boundary = StreamSocket::PipePage - Vector.Base % StreamSocket::PipePage;
         const auto Length = std::min<uint64_t>(Vector.Size, Boundary);
@@ -20122,14 +21504,22 @@ private:
     return Written;
   }
 
-  int64_t SendFile(uint64_t OutputFD, uint64_t InputFD, uint64_t OffsetAddress, uint64_t Length) {
+  int64_t SendFile(uint64_t OutputFD, uint64_t InputFD, uint64_t OffsetAddress, uint64_t Length, bool Narrow) {
     int64_t Offset {};
     if (OffsetAddress) {
-      if (Available(OffsetAddress, PF_R) < sizeof(Offset)) return Fault;
-      if (!CopyIn(OffsetAddress, &Offset, sizeof(Offset))) return Fault;
+      if (Narrow) {
+        int32_t Small {};
+        if (!ReadStruct(OffsetAddress, Small)) return Fault;
+        Offset = Small;
+        if (Offset >= 0 && Length > static_cast<uint64_t>(INT32_MAX - Offset)) {
+          if (Offset == INT32_MAX && Length) return -75;
+          Length = INT32_MAX - Offset;
+        }
+      } else if (!ReadStruct(OffsetAddress, Offset)) return Fault;
     }
     const auto Result = TransferSendFile(OutputFD, InputFD, OffsetAddress ? &Offset : nullptr, Length);
-    if (Result != RetrySyscall && OffsetAddress && CopyOut(OffsetAddress, Offset)) return Fault;
+    if (Result != RetrySyscall && OffsetAddress &&
+        (Narrow ? CopyOut(OffsetAddress, static_cast<int32_t>(Offset)) : CopyOut(OffsetAddress, Offset))) return Fault;
     return Result;
   }
 
@@ -20220,6 +21610,33 @@ private:
     return InputError || OutputError ? Fault : Written;
   }
 
+  // A write far beyond the end of a dense SD file (pwrite at 4 GiB into an empty file) would zero-fill the whole gap on the
+  // card, which takes minutes to hours and blocks the runtime meanwhile. Linux leaves a hole there. Convert the file to
+  // packed extents (the same representation fallocate uses), so the gap consumes no backing bytes and reads as zeros.
+  // Converting copies the existing data once, so it is used only when the gap is large and larger than that data.
+  // Returns 1 when the write went through packed extents, 0 to use the dense path, or a negative errno.
+  static constexpr uint64_t SparseWriteGap = 1 << 20;
+  int64_t SparseExtendingWrite(const OpenFile& File, const void* Buffer, uint64_t Count, uint64_t Offset) {
+    if (!File.RealFile || !InodeStoreAvailable || Offset < SparseWriteGap) return 0;
+    s64 Allocated {}, Visible {};
+    if (const auto Error = DiskAllocation(File, Allocated); Error) return Error;
+    if (const auto Error = DiskSize(File, Visible); Error) return Error;
+    const auto DataEnd = static_cast<uint64_t>(std::min(Allocated, Visible));
+    if (Offset <= DataEnd || Offset - DataEnd < SparseWriteGap || Offset - DataEnd <= DataEnd) return 0;
+    if (const auto Error = EnsureLogicalDiskSize(File, static_cast<uint64_t>(Visible)); Error) return Error;
+    // Bytes between DataEnd and the old allocation end are stale (Linux reads zeros there), so they are not carried over.
+    const auto Dense = DataEnd ? PackedFileExtents({{0, DataEnd}}) : PackedFileExtents({});
+    const auto End = Offset + Count;
+    const auto Error = ReplacePackedBacking(File, Dense, AllocatePackedRange(Dense, Offset, End),
+      std::max<uint64_t>(static_cast<uint64_t>(Visible), End),
+      [&](uint64_t Position, std::span<char> Chunk) {
+        const auto Begin = std::max(Position, Offset);
+        const auto Limit = std::min(Position + Chunk.size(), End);
+        if (Begin < Limit) std::memcpy(Chunk.data() + Begin - Position, static_cast<const char*>(Buffer) + Begin - Offset, Limit - Begin);
+      });
+    return Error ? Error : 1;
+  }
+
   int64_t WriteFileAt(OpenFile& File, const void* Buffer, uint64_t Count, uint64_t Offset, AppendMode Append = AppendMode::Descriptor, bool Synchronous = false, int64_t* Position = nullptr) {
     // A store through a shared mapping must not be lost to this write.
     if (!SharedFileViews.empty() && File.RealFile && HasWritableView(File.Inode)) FlushSharedFileViews(File.Inode);
@@ -20257,7 +21674,9 @@ private:
           });
         if (Error) return Error;
       }
-    } else if (Count) {
+    } else if (const auto Sparse = Count ? SparseExtendingWrite(File, Buffer, Count, Offset) : 0; Sparse < 0) {
+      return Sparse;
+    } else if (Count && !Sparse) {
       InvalidateReadCache(File.Inode);
       const auto WriteOption = Synchronous || (File.StatusFlags & DataSyncFlag) ? FsWriteOption_Flush : FsWriteOption_None;
       const auto Result = WithDiskFile(File, FsOpenMode_Write | FsOpenMode_Append, [&](FsFile& Native) {
@@ -20300,7 +21719,7 @@ private:
     return Address < GuestUserLimit && Count <= GuestUserLimit - Address;
   }
 
-  int64_t WriteGuest(uint64_t FD, uint64_t Address, uint64_t Count, std::optional<uint64_t> Offset = std::nullopt) {
+  int64_t WriteGuest(uint64_t FD, uint64_t Address, uint64_t Count, std::optional<uint64_t> Offset = std::nullopt, bool Compat = false) {
     if (Offset && *Offset > INT64_MAX) return Invalid;
     auto* File = GetFile(FD);
     if (!File || File->PathOnly()) return BadFile;
@@ -20312,13 +21731,14 @@ private:
       if (Offset) return -29;
       PumpEvdev();
       if (File->InputClient->Revoked) return Enodev;
-      if (Count && Count < InputEventSize) return Invalid;
-      const auto Transfer = std::min<uint64_t>(Count, MaxRWCount) / InputEventSize * InputEventSize;
+      const auto EventSize = Compat ? sizeof(Compat32::InputEvent32) : InputEventSize;
+      if (Count && Count < EventSize) return Invalid;
+      const auto Transfer = std::min<uint64_t>(Count, MaxRWCount) / EventSize * EventSize;
       const auto Accessible = Transfer ? AccessiblePrefix(Address, Transfer, PF_R) : 0;
-      if (Transfer && Accessible < InputEventSize) return Fault;
+      if (Transfer && Accessible < EventSize) return Fault;
       const auto* Host = Task->Memory.Borrow(Address, Accessible, PF_R);
       if (Accessible && !Host) return Fault;
-      return WriteEvdev(*File, Host, Accessible);
+      return WriteEvdev(*File, Host, Accessible, Compat);
     }
     if (File->ProcWrite && File->ProcWrite->Kind == OpenFile::ProcWriter::KernelTree) return WriteKernelFile(*File, Address, Count);
     if (File->ProcMemPid) {
@@ -20524,6 +21944,42 @@ private:
     return OpenNamed(Directory, *Name, Flags, CreationMode, Resolve);
   }
 
+  // Opening the caller's own /proc/self/fd/N (also /proc/thread-self/fd/N and /dev/fd/N) when N is an anonymous pipe:
+  // proc_fd_link reaches the pipe inode and fifo_open gives a new open file description on the same pipe, with the
+  // access mode of the open. Bash process substitution (`< <(cmd)`, `> >(cmd)`) opens /dev/fd/63 this way. The pipe
+  // ends here are connected stream sockets: a read open shares the read end, a write open the write end. Incomplete:
+  // O_RDWR (both ends in one description) is EACCES, and O_NONBLOCK stays per pipe end, not per description.
+  // Returns nullopt for every other name, which then resolves as a path.
+  std::optional<int64_t> ReopenPipeLink(std::string_view Name, uint64_t Flags, uint64_t FD) {
+    std::string_view Digits;
+    for (const std::string_view Prefix : {"/dev/fd/", "/proc/self/fd/", "/proc/thread-self/fd/"}) {
+      if (Name.starts_with(Prefix)) Digits = Name.substr(Prefix.size());
+    }
+    if (Digits.empty() || (Digits.size() > 1 && Digits.front() == '0')) return std::nullopt;
+    uint64_t Number {};
+    const auto [End, Parse] = std::from_chars(Digits.data(), Digits.data() + Digits.size(), Number);
+    if (Parse != std::errc {} || End != Digits.data() + Digits.size() || Number > INT32_MAX) return std::nullopt;
+    const auto* Target = GetFile(Number);
+    if (!Target || !Target->Pipe || Target->Fifo || !Target->Socket) return std::nullopt;
+    constexpr uint64_t CloseOnExec = 02000000, Nonblocking = 04000, Create = 0100, Exclusive = 0200;
+    if ((Flags & Create) && (Flags & Exclusive)) return -17;
+    if (Flags & 0200000) return -20; // O_DIRECTORY
+    const auto Access = Flags & 3;
+    if (Access != 0 && Access != 1) return -13;
+    // The end this descriptor holds, and the other end through the connection.
+    const bool HoldsRead = !WriteAccess(Target->StatusFlags);
+    auto Wanted = (Access == 0) == HoldsRead ? Target->Socket : Target->Socket->Peer.lock();
+    if (!Wanted) return -6; // the other end is gone: no pipe object to open (ENXIO)
+    auto File = std::make_shared<OpenFile>();
+    File->Pipe = true;
+    File->Socket = std::move(Wanted);
+    File->Inode = Target->Inode;
+    File->StatusFlags = Access | (Flags & Nonblocking);
+    Descriptors().Files[FD] = std::move(File);
+    Descriptors().Flags[FD] = (Flags & CloseOnExec) != 0;
+    return static_cast<int64_t>(FD);
+  }
+
   // Opens a validated name. Flags have already been masked for O_PATH.
   int64_t OpenNamed(uint64_t Directory, std::optional<std::string_view> Name, uint64_t Flags, uint64_t CreationMode,
                     uint64_t Resolve = 0) {
@@ -20540,6 +21996,9 @@ private:
     // A blocked FIFO open already resolved an inode. Retrying by name
     // could land on a different inode after another thread renames it.
     if (Current->PendingFifo) return OpenFifo(Current->PendingFifo, FD, Flags & CloseOnExec);
+    if (!PathOnly && !(Flags & NoFollow)) {
+      if (const auto Reopened = ReopenPipeLink(*Name, Flags, FD); Reopened) return *Reopened;
+    }
     auto File = std::make_shared<OpenFile>();
     File->StatusFlags = PathOnly ? Flags & (PathOnlyFlag | DirectoryOnly | NoFollow)
                                  : Flags & (Nonblocking | LargeFile | Append | SyncFlag | NoAtimeFlag | 3);
@@ -20873,7 +22332,7 @@ private:
 
   int64_t VectorIO(uint64_t FD, uint64_t Address, uint64_t Count, bool Writing,
                    std::optional<uint64_t> Offset = std::nullopt, uint32_t Flags = 0,
-                   bool PipeTransfer = false, bool Nonblocking = false) {
+                   bool PipeTransfer = false, bool Nonblocking = false, bool Compat32Entries = false) {
     constexpr uint32_t Hipri = 1, Sync = 0x6, Nowait = 8, Append = 0x10, NoAppend = 0x20;
     struct IoVector { uint64_t Base; uint64_t Size; };
     if (Offset && *Offset > INT64_MAX) return Invalid;
@@ -20888,10 +22347,21 @@ private:
     }
     if (Count > 1024) return Invalid;
     if (!Count) return 0;
-    const auto VectorBytes = Count * sizeof(IoVector);
+    // An i386 caller's iovec entries are two 32-bit words (struct compat_iovec).
+    const auto EntrySize = Compat32Entries ? sizeof(Compat32::Iovec32) : sizeof(IoVector);
+    const auto VectorBytes = Count * EntrySize;
     if (AccessiblePrefix(Address, VectorBytes, PF_R) != VectorBytes) return Fault;
     std::vector<IoVector> Vectors(Count);
-    if (!CopyIn(Address, Vectors.data(), VectorBytes)) return Fault;
+    if (Compat32Entries) {
+      std::vector<Compat32::Iovec32> Small(Count);
+      if (!CopyIn(Address, Small.data(), VectorBytes)) return Fault;
+      for (size_t Index = 0; Index < Count; ++Index) {
+        if (Small[Index].Length > INT32_MAX) return Invalid;
+        Vectors[Index] = {Small[Index].Base, Small[Index].Length};
+      }
+    } else if (!CopyIn(Address, Vectors.data(), VectorBytes)) {
+      return Fault;
+    }
     size_t RequestedTotal = 0;
     for (const auto& Vector : Vectors) {
       if (Vector.Size > INT64_MAX) return Invalid;
@@ -20934,7 +22404,8 @@ private:
       }
     }
     Vectors.resize(Used);
-    if (File->InputClient && BufferFault && Total < Switch2Guest::Evdev::InputEventSize) return Fault;
+    const auto EventSize = Compat32Entries ? sizeof(Compat32::InputEvent32) : Switch2Guest::Evdev::InputEventSize;
+    if (File->InputClient && BufferFault && Total < EventSize) return Fault;
     if (!Total) return Writing ? Fault : ReadBufferFault(*File, Offset.value_or(File->Offset));
     std::unique_ptr<char[]> Buffer {new (std::nothrow) char[Total]};
     if (!Buffer) return -12;
@@ -20949,7 +22420,9 @@ private:
         Copied += Vector.Size;
       }
       int64_t Written;
-      if (File->Inet) {
+      if (File->InputClient) {
+        Written = WriteEvdev(*File, Buffer.get(), Total, Compat32Entries);
+      } else if (File->Inet) {
         Written = WriteInet(*File, Buffer.get(), Total, (Flags & Nowait) ? MsgDontWait : 0);
       } else if (File->Socket) {
         Written = WriteSocket(File->WriteEndpoint(), Buffer.get(), Total, (Flags & Nowait) || File->Nonblocking(), File->Pipe, true,
@@ -20961,7 +22434,8 @@ private:
       }
       return Written;
     }
-    const auto Read = File->Inet && (Flags & Nowait) ? ReadInet(*File, Buffer.get(), Total, MsgDontWait) :
+    const auto Read = File->InputClient ? ReadEvdev(*File, Buffer.get(), Total, Compat32Entries) :
+                      File->Inet && (Flags & Nowait) ? ReadInet(*File, Buffer.get(), Total, MsgDontWait) :
                       PipeTransfer || (File->Socket && (Flags & Nowait)) ?
                         ReadSocket(*File->Socket, Buffer.get(), Total, Nonblocking || (Flags & Nowait) || File->Nonblocking()) :
                       Offset ? ReadFileAt(*File, Buffer.get(), Total, *Offset) :
@@ -20985,7 +22459,7 @@ private:
     return Offset >= static_cast<uint64_t>(Size) ? 0 : Fault;
   }
 
-  int64_t ReadGuest(uint64_t FD, uint64_t Address, uint64_t Count, std::optional<uint64_t> Offset = std::nullopt) {
+  int64_t ReadGuest(uint64_t FD, uint64_t Address, uint64_t Count, std::optional<uint64_t> Offset = std::nullopt, bool Compat = false) {
     if (Offset && *Offset > INT64_MAX) return Invalid;
     auto* File = GetFile(FD);
     if (!File || File->PathOnly()) return BadFile;
@@ -20997,13 +22471,14 @@ private:
       if (Offset) return -29;
       PumpEvdev();
       if (File->InputClient->Revoked) return Enodev;
-      if (Count && Count < InputEventSize) return Invalid;
-      const auto Transfer = std::min<uint64_t>(Count, MaxRWCount) / InputEventSize * InputEventSize;
-      if (!Transfer || !File->InputClient->Readable()) return ReadEvdev(*File, nullptr, Transfer);
+      const auto EventSize = Compat ? sizeof(Compat32::InputEvent32) : InputEventSize;
+      if (Count && Count < EventSize) return Invalid;
+      const auto Transfer = std::min<uint64_t>(Count, MaxRWCount) / EventSize * EventSize;
+      if (!Transfer || !File->InputClient->Readable()) return ReadEvdev(*File, nullptr, Transfer, Compat);
       const auto Accessible = AccessiblePrefix(Address, Transfer, PF_W);
-      if (Accessible < InputEventSize) return Fault;
+      if (Accessible < EventSize) return Fault;
       auto* Host = Task->Memory.Borrow(Address, Accessible, PF_W);
-      return Host ? ReadEvdev(*File, Host, Accessible) : Fault;
+      return Host ? ReadEvdev(*File, Host, Accessible, Compat) : Fault;
     }
     if (File->AnonName) {
       // Anonymous descriptors check the size themselves; a zero count is not special.
@@ -21292,10 +22767,17 @@ private:
   }
 
   // Stores a read-like syscall made through a guest iovec array.
-  void InvalidateExecutableIovecs(uint64_t Array, uint64_t Count, uint64_t Bytes) {
+  void InvalidateExecutableIovecs(uint64_t Array, uint64_t Count, uint64_t Bytes, bool Compat32Entries = false) {
     for (uint64_t Index = 0; Index < std::min<uint64_t>(Count, 1024) && Bytes; ++Index) {
       uint64_t Entry[2] {};
-      if (!CopyIn(Array + Index * sizeof(Entry), Entry, sizeof(Entry))) return;
+      if (Compat32Entries) {
+        Compat32::Iovec32 Small {};
+        if (!CopyIn(Array + Index * sizeof(Small), &Small, sizeof(Small))) return;
+        Entry[0] = Small.Base;
+        Entry[1] = Small.Length;
+      } else if (!CopyIn(Array + Index * sizeof(Entry), Entry, sizeof(Entry))) {
+        return;
+      }
       const auto Part = std::min<uint64_t>(Entry[1], Bytes);
       InvalidateExecutableStores(Entry[0], Part);
       Bytes -= Part;
@@ -21311,7 +22793,7 @@ private:
 
   // Whether the range touches the brk reservation (which is private memory).
   bool OverlapsHeapReservation(uint64_t Address, size_t Size) const {
-    return Task->HeapStart && Address < Task->HeapStart + HeapLimit && Task->HeapStart < Address + Size;
+    return Task->HeapStart && Address < Task->HeapStart + HeapSpan() && Task->HeapStart < Address + Size;
   }
 
   // Arena memory for a shared file view: reserved and committed together.
@@ -21433,7 +22915,7 @@ private:
   // The syscall has left translated code. Wait for siblings to reach a
   // dispatch boundary before changing mappings or flags read by the provider.
   // This also covers the lifetime of pointers borrowed by generated atomics.
-  std::optional<int64_t> RunMappingSyscall(CoreFrame* Frame, uint64_t Number, const uint64_t (&Args)[6]) {
+  std::optional<int64_t> RunMappingSyscall(CoreFrame* Frame, uint64_t Number, const uint64_t (&Args)[6], bool Compat) {
     std::optional<ProcessStop> Hold;
     if (Task->CheckedMemory) {
       Hold.emplace(*this, Task->PID, Current, 0, true);
@@ -21450,7 +22932,7 @@ private:
     case 12: return SetHeapEnd(A);
     case 25: return RemapGuest(Frame, A, B, C, D, E);
     case 28: return AdviseGuest(Frame, A, B, C);
-    case 30: return ShmAttachGuest(A, B, C);
+    case 30: return ShmAttachGuest(Frame, A, B, C, Compat);
     case 67: return ShmDetachGuest(Frame, A);
     case 149: return LockMemory(A, B, false);
     case 150: return LockMemory(A, B, true);
@@ -21545,6 +23027,9 @@ private:
     };
 
     if (!IsAnonymous && IsShared && !File->Memory) {
+      // Shared views of SD files use identity arena addresses above 4 GiB: not available to an i386 process yet (Partial in
+      // Compat32Inventory.md).
+      if (Task->Is32Bit) return -19;
       if ((Flags & Bits32) && !IsFixed) return -12;
       // A shared view of an SD file: filled from the file, written back at
       // msync, munmap, fsync, exit and exec (dirty pages cannot be found).
@@ -21635,7 +23120,9 @@ private:
       if (Memory.MarkAllocated(Offset, Offset + Rounded)) return -12;
       const auto Host = Memory.Base() + Offset;
       auto Base = Host;
-      if (Task->CheckedMemory && ((Flags & Bits32) || Task->Memory.AnyMapped(Host, Rounded))) {
+      if (Task->Is32Bit || InCompatCall()) {
+        Base = Task->Memory.FindFreeBelow(Rounded, Switch2Guest::CompatMmapTop);
+      } else if (Task->CheckedMemory && ((Flags & Bits32) || Task->Memory.AnyMapped(Host, Rounded))) {
         Base = Task->Memory.FindFree32(Rounded);
       }
       if (!Base || !Task->Memory.RegisterSharedFile(Base, Rounded, Access, Memory.Storage, MayWrite, File->Memory,
@@ -21658,7 +23145,18 @@ private:
     };
     if (!IsFixed) {
       constexpr uint64_t LowLimit = 0x80000000;
-      if (Flags & Bits32) {
+      if (Task->Is32Bit || InCompatCall()) {
+        // An i386 process (mmap2), or an i386 call of a 64-bit process (int 0x80 or a 32-bit code segment: Linux picks the
+        // compat mmap base with in_32bit_syscall()): a free hint is taken as it is, anything else goes top-down below the
+        // mmap base. MAP_32BIT is x86-64 only; the whole address space is below 4 GiB anyway.
+        const auto Hint = Address & ~(GuestPageSize - 1);
+        if (Hint >= 0x10000 && Hint < Switch2Guest::CompatTaskSize && Rounded <= Switch2Guest::CompatTaskSize - Hint &&
+            Task->Memory.AllocateGuestAt(Hint, Rounded, Initial, IsShared)) {
+          Address = Hint;
+        } else {
+          Address = Task->Memory.AllocateBelow(Rounded, Initial, IsShared, Switch2Guest::CompatMmapTop);
+        }
+      } else if (Flags & Bits32) {
         Address = Task->Memory.Allocate32(Rounded, Initial, IsShared);
       } else {
         Address &= ~(GuestPageSize - 1);
@@ -21683,8 +23181,9 @@ private:
       // Free arena address space can be claimed outright. Anything else (a
       // fixed address outside the arena) cannot be provided: deliberate difference.
       if (Task->Memory.AnyMapped(Address, Rounded)) return -12;
-      constexpr uint64_t LowLimit = 0x80000000;
+      const uint64_t LowLimit = Task->Is32Bit ? Switch2Guest::CompatTaskSize : 0x80000000;
       const bool Low = Task->CheckedMemory && Address >= 0x10000 && Address < LowLimit && Rounded <= LowLimit - Address;
+      if (Task->Is32Bit && !Low) return -12; // beyond TASK_SIZE of a compat task
       if (!(Low ? Task->Memory.AllocateGuestAt(Address, Rounded, Initial, IsShared)
                 : Task->Memory.AllocateAt(Address, Rounded, Initial, IsShared))) return -12;
       if (Fill(Address)) {
@@ -21792,22 +23291,22 @@ private:
   int64_t SetHeapEnd(uint64_t Requested) {
     if (!Task->HeapStart) {
       uint64_t LinkedEnd = 0;
-      if (Task->CheckedMemory && Task->Image && !Task->Image->Program.Base) {
+      if (Task->CheckedMemory && Task->Image && (Task->Is32Bit || !Task->Image->Program.Base)) {
         for (const auto& Segment : Task->Image->Program.GetSegments()) {
           LinkedEnd = std::max(LinkedEnd, Segment.Start + Segment.Size);
         }
         LinkedEnd = Task->Memory.RoundUp(LinkedEnd);
       }
-      Task->HeapStart = Task->Memory.ReserveUnmapped(HeapLimit, LinkedEnd);
+      Task->HeapStart = Task->Memory.ReserveUnmapped(HeapSpan(), LinkedEnd);
       Task->HeapEnd = Task->HeapStart;
     }
-    if (!Task->HeapStart || Requested < Task->HeapStart || Requested - Task->HeapStart > HeapLimit ||
+    if (!Task->HeapStart || Requested < Task->HeapStart || Requested - Task->HeapStart > HeapSpan() ||
         Requested - Task->HeapStart > Task->Limits[ResourceData][0]) return Task->HeapEnd;
     const size_t OldSize = Task->Memory.RoundUp(Task->HeapEnd - Task->HeapStart);
     const size_t NewSize = Task->Memory.RoundUp(Requested - Task->HeapStart);
     if (NewSize > OldSize) {
       // Linux keeps one page between the new break and the next mapping.
-      const size_t Probe = std::min<size_t>(NewSize - OldSize + GuestPageSize, HeapLimit - OldSize);
+      const size_t Probe = std::min<size_t>(NewSize - OldSize + GuestPageSize, HeapSpan() - OldSize);
       if (Task->Memory.AnyMapped(Task->HeapStart + OldSize, Probe)) return Task->HeapEnd;
       if (Task->Memory.SetPages(Task->HeapStart + OldSize, NewSize - OldSize, PF_R | PF_W, true) != GuestAddressSpace::SetStatus::Ok) {
         return Task->HeapEnd;
@@ -21838,7 +23337,9 @@ private:
     if (OldSize > UINT64_MAX - GuestPageSize) return -12;
     const auto OldRounded = Task->Memory.RoundUp(OldSize), NewRounded = Task->Memory.RoundUp(NewSize);
     constexpr uint64_t TaskSize = (1ull << 47) - 4096; // x86-64 TASK_SIZE_MAX; a longer mapping cannot exist: EINVAL
-    if (NewRounded > TaskSize) return Invalid;
+    const auto Top = Task->Is32Bit ? Switch2Guest::CompatTaskSize : TaskSize;
+    if (NewRounded > Top) return Invalid;
+    if ((Flags & FixedMove) && NewAddress > Top - NewRounded) return Invalid;
     if ((Flags & FixedMove) && NewAddress % GuestPageSize) return Invalid;
     if (!OldRounded) return Invalid; // duplicating a shared mapping needs two views
     if (OldAddress + OldRounded < OldAddress) return Invalid;
@@ -21851,7 +23352,9 @@ private:
     FlushSharedFileViews(0, OldAddress, OldRounded);
     uint64_t Result {};
     switch (Task->Memory.Remap(OldAddress, OldRounded, NewRounded, Flags & MayMove, Flags & DontUnmap,
-                               (Flags & FixedMove) ? std::optional {NewAddress} : std::nullopt, Result)) {
+                               (Flags & FixedMove) ? std::optional {NewAddress} : std::nullopt, Result,
+                               // A moved mapping of an i386 call goes below 4 GiB (get_unmapped_area, in_32bit_syscall()).
+                               Task->Is32Bit || InCompatCall() ? Switch2Guest::CompatTaskSize : UINT64_MAX)) {
     case GuestAddressSpace::RemapStatus::Ok: break;
     case GuestAddressSpace::RemapStatus::Fault: return Fault;
     case GuestAddressSpace::RemapStatus::Invalid: return Invalid;
@@ -22008,9 +23511,18 @@ private:
   // ---- process_vm_readv / process_vm_writev ----------------------------------
 
   // Reads the iovec array at Address (count already limited to 1024).
-  int64_t ReadIovecs(uint64_t Address, uint64_t Count, std::vector<std::array<uint64_t, 2>>& Out) {
+  int64_t ReadIovecs(uint64_t Address, uint64_t Count, std::vector<std::array<uint64_t, 2>>& Out, bool Compat = false) {
     if (!Count) return 0;
     Out.resize(Count);
+    if (Compat) {
+      std::vector<Compat32::Iovec32> Small(Count);
+      if (!CopyIn(Address, Small.data(), Count * sizeof(Small.front()))) return Fault;
+      for (size_t I = 0; I < Count; ++I) {
+        if (Small[I].Length > INT32_MAX) return Invalid;
+        Out[I] = {Small[I].Base, Small[I].Length};
+      }
+      return 0;
+    }
     return CopyIn(Address, Out.data(), Out.size() * sizeof(Out.front())) ? 0 : Fault;
   }
 
@@ -22024,13 +23536,13 @@ private:
   }
 
   int64_t ProcessVm(bool Writing, uint64_t PID, uint64_t LocalAddress, uint64_t LocalCount, uint64_t RemoteAddress,
-                    uint64_t RemoteCount, uint64_t Flags) {
+                    uint64_t RemoteCount, uint64_t Flags, bool Compat) {
     constexpr uint64_t MaxVectors = 1024;
     if (Flags) return Invalid;
     if (LocalCount > MaxVectors || RemoteCount > MaxVectors) return Invalid;
     std::vector<std::array<uint64_t, 2>> Local, Remote;
-    if (const auto Error = ReadIovecs(LocalAddress, LocalCount, Local); Error) return Error;
-    if (const auto Error = ReadIovecs(RemoteAddress, RemoteCount, Remote); Error) return Error;
+    if (const auto Error = ReadIovecs(LocalAddress, LocalCount, Local, Compat); Error) return Error;
+    if (const auto Error = ReadIovecs(RemoteAddress, RemoteCount, Remote, Compat); Error) return Error;
     uint64_t Wanted {};
     for (const auto& Entry : Local) {
       if (Entry[1] > INT64_MAX || Wanted > INT64_MAX - Entry[1]) return Invalid;
@@ -22150,10 +23662,13 @@ private:
     const auto Bits = MaxNode - 1; // get_nodes drops one from maxnode (0 wraps and is rejected)
     if (!Bits || !Address) return 0;
     if (Bits > GuestPageSize * 8) return Invalid;
-    const auto Words = (Bits + 63) / 64;
-    std::vector<uint64_t> Mask(Words);
-    if (AccessiblePrefix(Address, Words * 8, PF_R) < Words * 8) return Fault;
-    if (!CopyIn(Address, Mask.data(), Words * 8)) return Fault;
+    // An i386 caller's mask is an array of 32-bit longs (compat_get_bitmap): read whole 32-bit words only. On a
+    // little-endian machine the bits sit where 64-bit words would put them.
+    const uint64_t Unit = InCompatCall() ? 32 : 64;
+    const auto Bytes = (Bits + Unit - 1) / Unit * (Unit / 8);
+    std::vector<uint64_t> Mask((Bytes + 7) / 8);
+    if (AccessiblePrefix(Address, Bytes, PF_R) < Bytes) return Fault;
+    if (!CopyIn(Address, Mask.data(), Bytes)) return Fault;
     if (Bits % 64) Mask.back() &= (uint64_t {1} << (Bits % 64)) - 1;
     for (size_t Index = 1; Index < Mask.size(); ++Index) {
       if (Mask[Index]) return Invalid;
@@ -22202,6 +23717,8 @@ private:
     if (NodeMask) {
       // copy_nodes_to_user: ALIGN(maxnode - 1, 64) / 8 bytes; past the one
       // word of nodes the rest is cleared, and more than a page is EINVAL.
+      // An i386 caller gets the same bytes: copy_nodes_to_user aligns to 64 bits in compat mode too, and
+      // compat_put_bitmap writes the node word where a 64-bit store puts it on a little-endian machine.
       const uint64_t Bytes = (MaxNode - 1 + 63) / 64 * 8;
       if (Bytes > GuestPageSize) return Invalid;
       if (Bytes) {
@@ -22261,11 +23778,13 @@ private:
     GuestProcess* Target {};
     if (const auto Error = NumaTarget(PID, Target); Error) return Error;
     if (Count > INT32_MAX) return Invalid;
-    if (Count && (AccessiblePrefix(Pages, Count * 8, PF_R) < Count * 8 || AccessiblePrefix(Status, Count * 4, PF_W) < Count * 4 ||
+    // An i386 caller passes an array of 32-bit pointers.
+    const uint64_t PointerSize = InCompatCall() ? 4 : 8;
+    if (Count && (AccessiblePrefix(Pages, Count * PointerSize, PF_R) < Count * PointerSize || AccessiblePrefix(Status, Count * 4, PF_W) < Count * 4 ||
                   (Nodes && AccessiblePrefix(Nodes, Count * 4, PF_R) < Count * 4))) return Fault;
     for (uint64_t Index = 0; Index < Count; ++Index) {
       uint64_t Page {};
-      if (!CopyIn(Pages + Index * 8, &Page, 8)) return Fault;
+      if (!CopyIn(Pages + Index * PointerSize, &Page, PointerSize)) return Fault;
       int32_t Node {};
       if (Nodes && !CopyIn(Nodes + Index * 4, &Node, 4)) return Fault;
       int32_t Result = 0;
@@ -22284,7 +23803,7 @@ private:
     // one past the user address space EFAULT, and the total is clamped to MAX_RW_COUNT.
     if (Count > 1024) return Invalid;
     std::vector<std::array<uint64_t, 2>> Parts;
-    if (const auto Error = ReadIovecs(Vectors, Count, Parts); Error) return Error;
+    if (const auto Error = ReadIovecs(Vectors, Count, Parts, InCompatCall()); Error) return Error;
     uint64_t Total {};
     for (auto& Part : Parts) {
       if (Part[1] > INT64_MAX) return Invalid;
@@ -22336,8 +23855,11 @@ private:
   }
 
   static constexpr size_t HeapLimit = 1024 * 1024 * 1024; // brk address space; committed as the break grows
+  // An i386 process has 4 GiB to share between brk, the libraries, mappings and the stack: its brk area is a quarter of that.
+  size_t HeapSpan() const { return Task->Is32Bit ? HeapLimit / 4 : HeapLimit; }
   std::string RootPath;
   std::array<GuestThread, GuestThreadCount> Threads {};
+  static_assert(PreemptSlots >= GuestThreadCount, "every thread slot needs a preemption entry");
   GuestThread* Current {};
   Mutex RuntimeLock {};
   Mutex MapLock {};               // the guest memory maps and the slot table, for FEX's compile-time queries (see LockRuntime)

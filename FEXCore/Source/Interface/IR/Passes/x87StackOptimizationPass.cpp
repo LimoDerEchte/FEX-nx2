@@ -153,7 +153,7 @@ class X87StackOptimization final : public Pass {
 public:
   X87StackOptimization(const FEXCore::HostFeatures& Features, OpSize GPROpSize)
     : Features(Features)
-    , GPROpSize(GPROpSize) {
+    , DefaultGPROpSize(GPROpSize) {
     FEX_CONFIG_OPT(ReducedPrecision, X87REDUCEDPRECISION);
     ReducedPrecisionMode = ReducedPrecision;
   }
@@ -161,7 +161,9 @@ public:
 
 private:
   const FEXCore::HostFeatures& Features;
-  const OpSize GPROpSize;
+  const OpSize DefaultGPROpSize;
+  // The compiled code's GPR size: the pass manager's when it has one (32-bit and 64-bit code share a context).
+  OpSize GPROpSize;
   bool ReducedPrecisionMode;
   FEX_CONFIG_OPT(DisableVixlIndirectCalls, DISABLE_VIXL_INDIRECT_RUNTIME_CALLS);
 
@@ -706,6 +708,7 @@ Ref X87StackOptimization::SynchronizeStackValues() {
 }
 
 void X87StackOptimization::Run(IREmitter* Emit) {
+  GPROpSize = Manager ? Manager->GetGuestGPRSize() : DefaultGPROpSize;
   FEXCORE_PROFILE_SCOPED("PassManager::x87StackOpt");
 
   auto CurrentIR = Emit->ViewIR();

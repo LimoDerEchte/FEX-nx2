@@ -12,9 +12,9 @@ SECTIONS {
   .gnu.version_d : { *(.gnu.version_d) }
   .gnu.version_r : { *(.gnu.version_r) }
   .dynamic : { *(.dynamic) } :text :dynamic
-  .rodata : { *(.rodata*) } :text
+  .rodata : { *(.rodata*) *(.got) *(.got.plt) } :text
   .text : { *(.text*) } :text
-  /DISCARD/ : { *(.note.*) *(.eh_frame*) *(.got) *(.got.plt) *(.data .data.*) *(.bss .bss.*) *(.comment) }
+  /DISCARD/ : { *(.note.*) *(.eh_frame*) *(.data .data.*) *(.bss .bss.*) *(.comment) }
 }
 PHDRS {
   text PT_LOAD FLAGS(5) FILEHDR PHDRS;

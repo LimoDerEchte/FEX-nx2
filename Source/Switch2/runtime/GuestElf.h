@@ -12,6 +12,11 @@
 namespace Switch2Guest {
 constexpr size_t PageSize = 4096;
 constexpr size_t MaxElfSize = 16 * 1024 * 1024;
+// The guest address space of a 32-bit (compat) process, as Linux lays it out on x86-64: TASK_SIZE for compat tasks, the base of
+// an i386 PIE executable, and the top of the mmap area (the stack sits above it, below TASK_SIZE).
+constexpr uint64_t CompatTaskSize = 0xFFFFE000;
+constexpr uint64_t CompatPieBase = 0x56555000;
+constexpr uint64_t CompatMmapTop = 0xF7FFE000;
 
 class GuestArena;
 class GuestMemoryView;
@@ -33,6 +38,7 @@ struct ElfImage {
   uint64_t Base {};
   uint64_t ProgramHeaders {};
   uint16_t ProgramHeaderCount {};
+  bool Is32 {}; // ELFCLASS32 / EM_386: placed below 4 GiB, 4-byte auxv words and program headers
   std::string Interpreter;
   std::string Path;
   uint64_t Inode {};

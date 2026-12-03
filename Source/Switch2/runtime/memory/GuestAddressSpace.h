@@ -178,6 +178,33 @@ public:
     return 0;
   }
 
+  // The highest free guest interval of Size bytes that ends at or below Ceiling (Linux's top-down mmap placement; the area
+  // of a 32-bit process below 4 GiB). 0 when none is left above Floor.
+  uint64_t FindFreeBelow(size_t Size, uint64_t Ceiling, uint64_t Floor = 0x10000) const {
+    Size = RoundUp(Size);
+    Ceiling &= ~(PageSize - 1);
+    if (!Size || Size > Ceiling || Ceiling - Size < Floor) return 0;
+    uint64_t Base = Ceiling - Size;
+    for (bool Moved = true; Moved;) {
+      Moved = false;
+      for (const auto& Region : Regions) {
+        if (Base < Region.Base + Region.Size && Region.Base < Base + Size) {
+          if (Region.Base < Size || Region.Base - Size < Floor) return 0;
+          Base = (Region.Base - Size) & ~(PageSize - 1);
+          Moved = true;
+        }
+      }
+    }
+    return Base;
+  }
+
+  // Maps Size bytes of guest address space picked by FindFreeBelow (backing comes from the arena).
+  uint64_t AllocateBelow(size_t Size, uint8_t Flags, bool Shared, uint64_t Ceiling, uint64_t Floor = 0x10000) {
+    Changed();
+    const auto Base = FindFreeBelow(Size, Ceiling, Floor);
+    return Base && AllocateGuestAt(Base, RoundUp(Size), Flags, Shared) ? Base : 0;
+  }
+
   uint64_t Allocate32(size_t Size, uint8_t Flags, bool Shared) {
     Changed();
     const auto Base = FindFree32(Size);
@@ -625,7 +652,7 @@ public:
   // multiples. FixedStart moves onto owned address space. NewAddress receives
   // the result. Shared and file-backed mappings shrink in place only.
   RemapStatus Remap(uint64_t OldStart, size_t OldSize, size_t NewSize, bool MayMove, bool DontUnmap,
-                    std::optional<uint64_t> FixedStart, uint64_t& NewAddress) {
+                    std::optional<uint64_t> FixedStart, uint64_t& NewAddress, uint64_t Ceiling = UINT64_MAX) {
     Changed();
     const auto Run = Query(OldStart);
     if (!OldSize || OldStart % PageSize || OldSize % PageSize || OldSize > UINT64_MAX - OldStart || !Run.Size ||
@@ -656,7 +683,7 @@ public:
       NewAddress = OldStart;
       return RemapStatus::Ok;
     }
-    if (!FixedStart && !DontUnmap && NewSize > OldSize) {
+    if (!FixedStart && !DontUnmap && NewSize > OldSize && OldStart <= Ceiling && NewSize <= Ceiling - OldStart) {
       // Grow in place into unmapped pages of the same reservation, or into
       // free address space right after it.
       const auto Extra = NewSize - OldSize;
@@ -677,7 +704,12 @@ public:
           return RemapStatus::Ok;
         }
       }
-      if (Extendable && Arena && Arena->ReserveAt(OldEnd, Extra)) {
+      if (Extendable && Ceiling != UINT64_MAX && AllocateGuestAt(OldEnd, Extra, Head & ProtMask, Head & SharedPage)) {
+        Regions.back().Pages.assign(Extra / PageSize, Inherited(Head) | (Head & ProtMask) | (Head & ProtMask ? Resident : 0));
+        NewAddress = OldStart;
+        return RemapStatus::Ok;
+      }
+      if (Extendable && Ceiling == UINT64_MAX && Arena && Arena->ReserveAt(OldEnd, Extra)) {
         if ((Head & ProtMask) && !Arena->Commit(OldEnd, Extra)) {
           Arena->Release(OldEnd, Extra);
           return RemapStatus::NoMemory;
@@ -697,13 +729,14 @@ public:
     bool FreshTarget {};
     if (FixedStart) {
       Target = *FixedStart;
-      if (Target % PageSize) return RemapStatus::NoMemory;
+      if (Target % PageSize || Target > Ceiling || NewSize > Ceiling - Target) return RemapStatus::NoMemory;
       if (Target < OldEnd && OldStart < Target + NewSize) return RemapStatus::Invalid;
       if (!Owns(Target, NewSize, true)) {
         // Free arena address space is claimed outright; anything else (an
         // image page or space outside the arena) cannot be replaced.
         if (AnyMapped(Target, NewSize) || NewSize > UINT64_MAX - Target ||
-            !AllocateAt(Target, NewSize, static_cast<uint8_t>(Head & ProtMask))) {
+            !(Ceiling == UINT64_MAX ? AllocateAt(Target, NewSize, Head & ProtMask) :
+                                     AllocateGuestAt(Target, NewSize, Head & ProtMask, false))) {
           return RemapStatus::NoMemory;
         }
         for (auto& Page : Regions.back().Pages) Page = Inherited(Head) | (Head & ProtMask) | (Head & ProtMask ? Resident : 0);
@@ -718,7 +751,8 @@ public:
       }
     }
     if (!FixedStart) {
-      Target = Allocate(NewSize, Head & ProtMask, false);
+      if (!MayMove) return RemapStatus::NoMemory;
+      Target = Ceiling == UINT64_MAX ? Allocate(NewSize, Head & ProtMask, false) : AllocateBelow(NewSize, Head & ProtMask, false, Ceiling);
       if (!Target) return RemapStatus::NoMemory;
       for (auto& Page : Regions.back().Pages) Page = Inherited(Head) | (Head & ProtMask) | (Head & ProtMask ? Resident : 0);
     } else if (!FreshTarget && SetPages(Target, NewSize, static_cast<uint8_t>(Head & ProtMask), true) != SetStatus::Ok) {

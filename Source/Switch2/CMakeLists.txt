@@ -60,7 +60,7 @@ add_subdirectory("${FEX_ROOT}/FEXHeaderUtils" headerutils)
 add_subdirectory("${FEX_ROOT}/CodeEmitter" codeemitter)
 add_subdirectory("${FEX_ROOT}/FEXCore" fexcore)
 
-add_library(fex_switch2_host OBJECT host/HostMemory.cpp)
+add_library(fex_switch2_host OBJECT host/HostMemory.cpp host/HostCompileStack.cpp)
 target_link_libraries(fex_switch2_host PRIVATE FEXCore_Base)
 
 # Use the devkit driver for its startup objects, newlib, libstdc++ and Switch specs.
@@ -107,13 +107,14 @@ else()
   set(FEX_BUILD_NUMBER "unknown")
 endif()
 
-# The guest x86-64 vDSO (runtime/vdso), built with the build machine's compiler into a generated header (M8 Perf 4).
+# The guest x86-64 and i386 vDSOs are built with the build machine's compiler and embedded via a generated header.
 find_package(Python3 REQUIRED COMPONENTS Interpreter)
 set(VDSO_GEN "${CMAKE_BINARY_DIR}/vdso-gen")
 add_custom_command(OUTPUT "${VDSO_GEN}/GuestVdsoImage.h"
   COMMAND "${Python3_EXECUTABLE}" -I "${CMAKE_CURRENT_SOURCE_DIR}/tools/MakeVdso.py"
     "${CMAKE_CURRENT_SOURCE_DIR}/runtime/vdso" "${VDSO_GEN}" "${VDSO_GEN}/GuestVdsoImage.h"
-  DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/runtime/vdso/GuestVdso.c" "${CMAKE_CURRENT_SOURCE_DIR}/runtime/vdso/GuestVdsoData.h"
+  DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/runtime/vdso/GuestVdso32.S" "${CMAKE_CURRENT_SOURCE_DIR}/runtime/vdso/GuestVdso32.map"
+    "${CMAKE_CURRENT_SOURCE_DIR}/runtime/vdso/GuestVdso.c" "${CMAKE_CURRENT_SOURCE_DIR}/runtime/vdso/GuestVdsoData.h"
     "${CMAKE_CURRENT_SOURCE_DIR}/runtime/vdso/GuestVdso.lds" "${CMAKE_CURRENT_SOURCE_DIR}/runtime/vdso/GuestVdso.map" "${CMAKE_CURRENT_SOURCE_DIR}/tools/MakeVdso.py"
   VERBATIM)
 
@@ -148,7 +149,7 @@ set(GUEST_NACP "${CMAKE_CURRENT_BINARY_DIR}/fex-switch2-guest.nacp")
 set(GUEST_NRO "${CMAKE_CURRENT_BINARY_DIR}/fex-switch2-guest.nro")
 set(GUEST_ICON "${CMAKE_CURRENT_SOURCE_DIR}/launcher/FexIcon.jpg")
 add_custom_command(OUTPUT "${GUEST_NACP}"
-  COMMAND "${DKP}/tools/bin/nacptool" --create "FEX for Switch 2" "FEX Team, Limo (nx2)" "0.20.77" "${GUEST_NACP}"
+  COMMAND "${DKP}/tools/bin/nacptool" --create "FEX for Switch 2" "FEX Team, Limo (nx2)" "0.22.22" "${GUEST_NACP}"
   DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/CMakeLists.txt"
   VERBATIM)
 add_custom_command(OUTPUT "${GUEST_NRO}"

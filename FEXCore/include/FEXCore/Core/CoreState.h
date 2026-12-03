@@ -220,7 +220,11 @@ struct alignas(64) CPUState {
   uint16_t FCW {0x37F};
   uint8_t AbridgedFTW {};
 
-  uint8_t _pad2[5];
+  // How the last syscall from 64-bit code entered: 0 the `syscall` instruction (x86-64 table), 1 `int 0x80` (the i386
+  // table, as Linux does for int 0x80 from a 64-bit code segment). Code in a 32-bit code segment always uses the i386
+  // table, so the JIT stores it only for 64-bit blocks.
+  uint8_t SyscallEntry {};
+  uint8_t _pad2[4];
   uint64_t FIP {};
 
   // Debug registers 0-3 are addresses.
